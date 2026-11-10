@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "extensions": {
+    "fixit": {
+      "version": "1.0.0",
+      "source": "local",
+      "manifest_hash": "sha256:cd7575705b5b8ad6c421840e3bd7dcf3260523b7f7709500bb16afef03515a30",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "hermes": [
+          "speckit.fixit.run"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-11-10T22:58:45.630960+00:00"
+    },
+    "issue": {
+      "version": "1.0.0",
+      "source": "local",
+      "manifest_hash": "sha256:33da4b7ddf4cf77a57aa4822738f261c81033189cacea2934051ad964d451fea",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "hermes": [
+          "speckit.issue.import",
+          "speckit.issue.link",
+          "speckit.issue.sync"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-11-10T22:58:45.771862+00:00"
+    },
+    "refine": {
+      "version": "1.0.0",
+      "source": "local",
+      "manifest_hash": "sha256:f81d942a057a69e00d223e0c2154de0e1040b33f80f9acfc1a15a6e3762ae22b",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "hermes": [
+          "speckit.refine.update",
+          "speckit.refine.propagate",
+          "speckit.refine.diff",
+          "speckit.refine.status"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-11-10T22:59:32.707215+00:00"
+    }
+  }
+}
