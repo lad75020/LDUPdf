@@ -1,0 +1,138 @@
+{
+  "scope": "task structure/coverage/dependency checks only; no application execution",
+  "all_checks_pass": false,
+  "errors": [
+    "Invalid checklist: - [X] T001 Record actual Git revision, clean/dirty baseline, macOS/arm64 hardware, Swift 6",
+    "Invalid checklist: - [X] T002 Create LDUPdf app, LDUPdfDocumentWorker XPC service, LDUPdfTests and LDUPdfUITe",
+    "Invalid checklist: - [X] T003 [P] Create approved synthetic fixture manifest and generation recipe: 100 repre",
+    "Invalid checklist: - [X] T004 [P] Pin and license-qualify independent PDF structure/text/render and OOXML con",
+    "Invalid checklist: - [X] T005 Resolve PDFium candidate URL/tag/asset/checksum exactly from research.md, prese",
+    "Invalid checklist: - [X] T006 Integrate only qualified binaries into the signed sandboxed worker, test public",
+    "Invalid checklist: - [X] T007 [P] Write failing domain/contract cases for stable page identity, ordered range",
+    "Invalid checklist: - [X] T008 [P] Write failing integration cases for grant denial/revocation, source alias/c",
+    "Invalid checklist: - [X] T009 Implement Sendable domain IDs, DocumentSession/Revision, FileGrant, PageGeometr",
+    "Invalid checklist: - [X] T010 [P] Implement leased security-scoped bookmarks, coordinated source snapshot/has",
+    "Invalid checklist: - [X] T011 [P] Implement actor-owned immutable revisions, stable PageID mapping, atomic ex",
+    "Invalid checklist: - [X] T099 Reconcile the refined single-worker/serial-operation design in `research.md`, `",
+    "Invalid checklist: - [X] T012 Implement one signed worker connection and one active operation with versioned ",
+    "Invalid checklist: - [X] T100 Apply the owner-approved unsandboxed main-app/sandboxed-worker boundary and sim",
+    "Invalid checklist: - [X] T013 Implement the simplest app-only Save As new-copy publisher/coordinator using or",
+    "Invalid checklist: - [X] T014 Implement a bounded sequential operation queue with one active operation, monot",
+    "Invalid checklist: - [X] T015 Implement shared PermissionAuthorizer and mutation preflight before every worke",
+    "T023: description/manifest drift",
+    "T029: description/manifest drift",
+    "T082: description/manifest drift",
+    "T086: description/manifest drift",
+    "T087: description/manifest drift",
+    "T088: description/manifest drift",
+    "T089: description/manifest drift",
+    "T093: description/manifest drift",
+    "T096: description/manifest drift",
+    "T097: description/manifest drift",
+    "IDs are not contiguous/exactly manifest order",
+    "T002: forward/self/missing predecessor",
+    "T003: forward/self/missing predecessor",
+    "T004: forward/self/missing predecessor",
+    "T005: forward/self/missing predecessor",
+    "T006: forward/self/missing predecessor",
+    "T007: forward/self/missing predecessor",
+    "T008: forward/self/missing predecessor",
+    "T009: forward/self/missing predecessor",
+    "T010: forward/self/missing predecessor",
+    "T011: forward/self/missing predecessor",
+    "T012: forward/self/missing predecessor",
+    "T013: forward/self/missing predecessor",
+    "T014: forward/self/missing predecessor",
+    "T015: forward/self/missing predecessor",
+    "T016: forward/self/missing predecessor",
+    "T017: forward/self/missing predecessor",
+    "T018: forward/self/missing predecessor",
+    "T019: forward/self/missing predecessor",
+    "T020: forward/self/missing predecessor",
+    "T022: forward/self/missing predecessor",
+    "FR-001: invalid owners",
+    "FR-006: invalid owners"
+  ],
+  "total_tasks": 83,
+  "per_story": {
+    "US1": 7,
+    "US2": 8,
+    "US3": 7,
+    "US4": 7,
+    "US5": 15,
+    "US6": 7,
+    "US7": 7,
+    "US8": 8
+  },
+  "per_phase": {
+    "Phase 2: Foundational (WP0 qualification + WP1)": 8,
+    "Phase 3: User Story 1 - Open, read, and navigate PDFs (P1, MVP)": 7,
+    "Phase 4: User Story 2 - Edit PDF content and presentation (P1)": 8,
+    "Phase 5: User Story 3 - Annotate and review a PDF (P1)": 7,
+    "Phase 6: User Story 4 - Organize, combine, and compare pages (P1)": 7,
+    "Phase 7: User Story 5 - Create, convert, and OCR PDFs (P2)": 15,
+    "Phase 8: User Story 6 - Fill, create, and sign PDF forms (P2)": 7,
+    "Phase 9: User Story 7 - Protect, redact, and sanitize PDFs (P2)": 7,
+    "Phase 10: User Story 8 - Compress, batch process, and print PDFs (P2)": 8,
+    "Phase 11: Polish & Cross-Cutting Release Gates (WP10)": 9
+  },
+  "parallel_tasks": 45,
+  "parallel_waves": {
+    "1": [
+      "T026",
+      "T027"
+    ],
+    "2": [
+      "T033",
+      "T034",
+      "T035",
+      "T036"
+    ],
+    "3": [
+      "T041",
+      "T042"
+    ],
+    "4": [
+      "T048",
+      "T049"
+    ],
+    "5": [
+      "T057",
+      "T058",
+      "T059",
+      "T060",
+      "T061",
+      "T062"
+    ],
+    "6": [
+      "T070",
+      "T071"
+    ],
+    "7": [
+      "T077",
+      "T078"
+    ],
+    "8": [
+      "T084",
+      "T085"
+    ]
+  },
+  "active_FR_count": 43,
+  "success_criteria_count": 8,
+  "hooks": {
+    "before_tasks": {
+      "registered": 0,
+      "executable": []
+    },
+    "after_tasks": {
+      "registered": 0,
+      "executable": []
+    }
+  },
+  "independent_review": "deleg_f92c87a7; findings addressed in foundation preflight and explicit RTF/TXT directions; see task-review.md",
+  "sha256": {
+    "tasks.md": "a92cc325b6716757bc3cba9c1a06125d7de1ec3b5efe46e73e10bede29583a67",
+    "task-manifest.json": "1b1ea6a34e536ede00a97a0aab39d3006a98aabb872c3d00d7e71d3b5132d7e4"
+  },
+  "application_verification": "NOT RUN \u2014 no application implemented by this task"
+}

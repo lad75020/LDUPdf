@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "classification": "synthetic authoring fixtures, native inspection UNRUN",
+  "files": {
+    "shared-occurrences.pdf": {
+      "sha256": "00103e03369d49639fb42fa7b09e41dff8356fe3a827d69273f5fc32200bd918",
+      "byteCount": 1093
+    },
+    "rotated-cropped-page.pdf": {
+      "sha256": "b6f9484b3f8c546ef8b800adbacb4d277fda0304e519ae012e542d4e208e46e7",
+      "byteCount": 1096
+    },
+    "move-control.pdf": {
+      "sha256": "7a1ea8a09d6eb93d88ea2b6ca785efa08263c7557f493e814866e238bd02300d",
+      "byteCount": 1093
+    },
+    "move-paired-page2-loss.pdf": {
+      "sha256": "1f4b2a91b613145d3b4f999c6b92f8cfb8c34b7df25f6e7f01a2b56bf29b9a8e",
+      "byteCount": 1270
+    },
+    "move-paired-occurrence-loss.pdf": {
+      "sha256": "2880488b464256011c94c2c437cfc17cb2afaa98612ff7f53e4f87829407b01a",
+      "byteCount": 1281
+    },
+    "quadrants.png": {
+      "sha256": "515b6b0aaa9f119e548712565f54b2c51d0b6ecf86b2d8e72fb510b0a51a4a1c",
+      "byteCount": 76
+    }
+  },
+  "expectations": {
+    "pageCount": 2,
+    "sourceImagePixels": [
+      2,
+      2
+    ],
+    "sourcePixelFormat": "DeviceRGB8 red",
+    "sourceSharedOccurrences": "two on page 1 and one on page 2, all object 7",
+    "chosenSourceMatrix": [
+      40,
+      0,
+      0,
+      20,
+      20,
+      30
+    ],
+    "chosenMoveMatrix": [
+      40,
+      0,
+      0,
+      20,
+      20,
+      90
+    ],
+    "canarySourceMatrix": [
+      40,
+      0,
+      0,
+      20,
+      80,
+      30
+    ],
+    "pairedLoss": "chosen moved red occurrence unchanged; only unselected same-page occurrence or page 2 becomes blue",
+    "crop": "intrinsic [0.5,0,0.5,1] mapped through source matrix before page rotation"
+  }
+}

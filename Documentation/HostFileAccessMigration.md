@@ -1,0 +1,46 @@
+# T100 — unsandboxed host migration, configuration checkpoint
+
+The owner approved an unsandboxed main app for direct Developer ID distribution while retaining the independently sandboxed PDF worker, signing, Hardened Runtime and notarization. Save As remains new-copy-only; original/existing files must never be overwritten.
+
+The active specification was refined and `speckit-refine-propagate` was loaded/executed **immediately**, before implementation. Plan/tasks and six companion boundaries were reconciled surgically. Validation retained13completed markers,43FR mappings and8story phases; added pendingT100 before T013, with100unique IDs and an acyclic DAG. Constitution III continues to require selected-only application behavior and platform scopes where required; privacy/integrity are not waived. This is a product architecture change, not permission to scan or modify unselected files.
+
+## Actual configuration
+
+Only native Xcode configuration tools were used: main `ENABLE_APP_SANDBOX=NO`, main `ENABLE_USER_SELECTED_FILES` override removed, `ENABLE_HARDENED_RUNTIME=YES` on main and worker. The worker sandbox setting was not disabled. Source inspection had shown Hardened Runtime disabled in the active Debug configuration, so it was explicitly enabled rather than assumed already present.
+
+`BuildProject(buildForTesting:false)` passed1.365s (`BuildProject-Log-20261111-175242.txt`). Independent codesign reads of those actual normal products proved:
+- Main: no App Sandbox/file-access/network/temporary-exception entitlements; only the Debug get-task-allow key.
+- Worker: App Sandbox remains true, Debug get-task-allow only; no general file/network/write entitlements.
+- Both: hardened-runtime CodeDirectory flag, expected TeamRJYVGK9S3F, strict signature verification0.
+
+The single-worker lifecycle/recovery/value-wire suite then executed17/17passes,0failures/skips/not-run (`69121102-B747-4E62-9599-C9B37B494D5C.txt`,17:53:41). This is bounded regression evidence, not ordinary main-app file-URL requalification or release notarization.
+
+## Migration implementation and historical checkpoints
+
+The source-only candidate described below was integrated and verified; mandatory main-app scope/bookmark requirements are removed from the normal selected-URL path. It must not fake positive security-scope starts; local operation ownership and actual OS scope acquisition are different. Keep actual read-only source descriptors, source identity/hash checks, private staging, ordinary permission/TCC errors, cancellation and atomic no-overwrite copies. Stop the superseded host-sandbox Save-panel/parent-directory workarounds instead of extending them.
+
+The former signed Save checks were UNQUALIFIED: the first failed during output bookmark creation before publication; the second had active file scope but a directory-content-read denial before staging. Neither produced a successful publication receipt. These are historical observations of the retired host policy, not failures to fix by widening folder grants.
+
+T100 normal-path source changes are integrated: 83 selected plain-URL/legacy-grant/output/coordinator cases pass with no integrity assertions removed. The focused independent review found no concrete blocker. The signed normal app (PID18977) produced an OBSERVED same-volume new-copy receipt: actual71bytes matched independent readback, source35bytes unchanged, second same-name save refused, mode0600, zero OS security-scope calls and private staging cleaned. This non-PDF synthetic check is not PDF-producer or user-story acceptance.
+
+The pending second synthetic Save panel was stopped without modifying a user file. Cross-volume API coverage instead used an exclusively created owned fixture on a second actual local device (16777229 → 16777248). This is not a claim of another manual UI save. A genuine RED identified unnecessary synchronization of the OS-managed temporary parent after publication/readback; cleanup now syncs only our own workspace parent while preserving both exact rename-directory barriers and checked closes. The new test verifies actual bytes/hash/mode, unchanged source, collision refusal and private workspace cleanup.
+
+T100 and T013 are now accepted for this bounded service/migration surface: 294/294 current unit/integration cases pass, and focused reviews `deleg_741b97c9` and `deleg_69794787` found no blocker. Normal products were rebuilt/launched and their exact entitlement/signature/Hardened Runtime boundary reverified after testing. No power-loss durability of removing an empty OS-managed temporary directory, crash-time cleanup or hostile same-user path replacement protection is claimed. T014 and all PDF-producer/fidelity/UI/FoundationExit/notarization gates remain separate.
+
+---
+
+# Historical source-lane handoff (subsequently integrated and executed)
+
+First sanity gate, 2026-11-11: current owner spec/plan require an unsandboxed main app using exact operation-local selected URLs and real filesystem permissions/TCC. Host Powerbox/bookmark/security-scope and parent-folder workarounds are retired from normal Open/Edit/Save As. Worker sandbox, signing/Hardened Runtime/notarization, ROFD/private-stage transfer, source integrity and exclusive new-copy publication remain required. No settings or canonical edits were made in this source-only lane; T100 and T013 remain unchecked.
+
+The normal API is `FileAccessSelection(id:selectedURL:role:)`, with sourceRead or outputWrite. FileGrantStore and OutputPublisher now default to PlainLocalFileAccessProvider. Normal reads/descriptors bypass the legacy bookmark/operation registry and use actual native bytes/hash/metadata, O_RDONLY/CLOEXEC/no-follow descriptors, bounded snapshots and explicit handle ownership. The publisher retains existing private staging, exclusive rename/no overwrite, actual readback, cancellation and honest errors. It never replaces, restores, deletes or replays a selected user file.
+
+The old bookmark initializer, output-only initializer/property, domain values and explicit retained-grant APIs remain compatible. Existing explicitly injected providers default to requiresSecurityScope = true. Foundation returns actual scope start success/denial without fabrication. Plain mode does not call start/stop or bookmark creation/resolution and rejects bookmark-only input. The policy flag does not prove actual process entitlements. Legacy create/renew/retire methods govern only legacy registration; normal caller-owned task/FD lifetimes do not require registration or retirement. Independent descriptors still need explicit close/cancellation ownership.
+
+All existing 50 FileGrantStoreTests, 27 OutputSafetyTests and 2 ExportCoordinatorTests retain their behavioral/integrity assertions; their owned test-root setup was mechanically adapted to physical temporary paths after leaving the sandbox. Host scope/bookmark/lifetime assertions remain explicit legacy-provider compatibility coverage, retired as normal-host requirements. Preserve all actual source identity/hash/change, ROFD duplication/close, symlink/traversal, directory rejection, existing/source/alias collision, private stage, durability/readback, cancellation/disk/permission/error/redaction assertions. Worker, client, domain and session tests are unchanged. Replacement/backups/journals/persisted readback authority/custom publication recovery remain deferred; the publisher still rejects confirmedReplace before I/O.
+
+PlainSelectedURLTests adds two intended behavior RED regressions (scope-free actual source snapshot/descriptor, plain source/output new-copy publication), plus real chmod-denial/directory-input and cancellation-after-stage controls. A rejecting OS adapter supplies no access success or bytes. Baseline plus the separately delivered API seams is expected to fail the first two at old scope/source-bookmark admission. No compiler/test/runtime run was performed. Compilation or undiscovered tests never establish RED, and GREEN is only the final candidate label.
+
+The explicit DEBUG selectors LDUPdfT013SaveCopyQualificationEntry/beginSaveCopy/latestReceiptJSON remain stable. The 219-line runner owns its new synthetic source in standard Application Support and uses one manual NSSavePanel. Its old 21-line T010 retained-bookmark bridge is removed; no old private-container state is read or migrated. It verifies actual source/output bytes, native ROFD observations, readback/mode/device/inode, second-save nameCollision and cleanup, then writes a redacted schemaVersion 2 receipt. noSecurityScopesUsed reflects zero forbidden scope/bookmark calls, never fabricated OS starts. The chosen output is preserved. differentDevice is informational; actual differing device IDs are required before claiming cross-volume execution.
+
+Parent owns source adoption/target membership, actual native RED then GREEN/regression execution, signed-binary main/worker entitlement inspection, real worker PID/ROFD transfer, unsafe-producer refusal, manual Save-panel observation, TCC/permission/cancellation qualification and release signing/notarization. This synthetic non-PDF proof does not establish Open UI, PDF producer validity, worker execution, TCC, entitlements or cross-volume success. Earlier sandbox-host receipts remain historical; no success is inferred from configuration, provider flags or test source.

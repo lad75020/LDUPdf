@@ -1,0 +1,1818 @@
+{
+  "schemaVersion": 1,
+  "scope": "task-generation-only",
+  "tasks": [
+    {
+      "id": "T001",
+      "key": "baseline",
+      "text": "Record actual Git revision, clean/dirty baseline, macOS/arm64 hardware, Swift 6.4 compiler availability and Xcode version; stop on incompatible compiler/host without downgrading constitutional requirements in `Documentation/ReleaseEvidence.md`.",
+      "paths": [
+        "Documentation/ReleaseEvidence.md"
+      ],
+      "deps": [],
+      "refs": [
+        "FR-046"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T002",
+      "key": "project",
+      "text": "Create LDUPdf app, LDUPdfDocumentWorker XPC service, LDUPdfTests and LDUPdfUITests with shared LDUPdf scheme using Xcode tooling; set macOS 27.0, arm64, Swift 6 mode and strict concurrency, no networking entitlement (historical; the PDF worker stays without one, the host is network-enabled per the 2026-11-12 owner decision), no source autosave; do not text-edit pbxproj in `LDUPdf.xcodeproj/`, `LDUPdf/App/LDUPdfApp.swift`, `LDUPdfDocumentWorker/WorkerMain.swift`. Depends: T001.",
+      "paths": [
+        "LDUPdf.xcodeproj/",
+        "LDUPdf/App/LDUPdfApp.swift",
+        "LDUPdfDocumentWorker/WorkerMain.swift"
+      ],
+      "deps": [
+        "T001"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T003",
+      "key": "corpus",
+      "text": "Create approved synthetic fixture manifest and generation recipe: 100 representative PDFs up to 100 pages, 1,000-page stress input, mixed geometry/fonts/RTL/CJK, shared images, existing certificate-signed PDFs with known invalidation expectations, annotations/forms/encrypted/malformed/hidden-history inputs, OOXML and scans; record hashes/expected properties without user documents in `Tests/Corpus/manifest.json`, `Tests/Corpus/generate-fixtures.swift`.",
+      "paths": [
+        "Tests/Corpus/manifest.json",
+        "Tests/Corpus/generate-fixtures.swift"
+      ],
+      "deps": [
+        "T002"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "test",
+      "story": null
+    },
+    {
+      "id": "T004",
+      "key": "qaTools",
+      "text": "Pin and license-qualify independent PDF structure/text/render and OOXML consumers (development-only); define executable checks and fail if unavailable, never use producing-adapter reopen alone as oracle in `Tests/Tools/toolchain-lock.json`, `Tests/Tools/verify-output.swift`.",
+      "paths": [
+        "Tests/Tools/toolchain-lock.json",
+        "Tests/Tools/verify-output.swift"
+      ],
+      "deps": [
+        "T002"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "test",
+      "story": null
+    },
+    {
+      "id": "T005",
+      "key": "deps",
+      "text": "Resolve PDFium candidate URL/tag/asset/checksum exactly from research.md, preserve v158 versus 144 mismatch; inspect origin/build provenance, Mach-O arm64/minimum OS, public exports and V8/XFA/network build configuration; pin ZIPFoundation 0.9.20 exact commit and all transitive licenses. Reject/rebuild selected PDFium source on unresolvable mismatch; no private API or SDK substitution in `Dependencies/PDFium/Package.swift`, `Dependencies/dependency-lock.json`, `Documentation/ThirdPartyNotices.md`.",
+      "paths": [
+        "Dependencies/PDFium/Package.swift",
+        "Dependencies/dependency-lock.json",
+        "Documentation/ThirdPartyNotices.md"
+      ],
+      "deps": [
+        "T002"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T006",
+      "key": "e1",
+      "text": "Integrate only qualified binaries into the signed sandboxed worker, test public C import/export/lifetime/global init/teardown serialization, worker kill/cancel and no script/remote behavior; verify ZIPFoundation strict-concurrency isolation. Record E1 PASS with tool output or BLOCK downstream; obtain approved signing access rather than bypassing signing in `LDUPdfDocumentWorker/PDFiumBridge/PDFiumBridge.mm`, `LDUPdfTests/Integration/DependencyQualificationTests.swift`, `Documentation/Qualification/E1.md`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PDFiumBridge/PDFiumBridge.mm",
+        "LDUPdfTests/Integration/DependencyQualificationTests.swift",
+        "Documentation/Qualification/E1.md"
+      ],
+      "deps": [
+        "T005",
+        "T003",
+        "T004"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T007",
+      "key": "contractTests",
+      "text": "Write failing domain/contract cases for stable page identity, ordered ranges, finite geometry, stale tokens, permissions, error vocabulary, Codable schema migration and no framework objects in messages in `LDUPdfTests/Contract/DocumentContractTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/DocumentContractTests.swift"
+      ],
+      "deps": [
+        "T006"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "test",
+      "story": null
+    },
+    {
+      "id": "T008",
+      "key": "safetyTests",
+      "text": "Write failing integration cases for grant denial/revocation, source alias/collision/external mutation, low disk, interrupted publication, balanced scopes and redacted logs using synthetic fixtures in `LDUPdfTests/Integration/OutputSafetyTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Integration/OutputSafetyTests.swift"
+      ],
+      "deps": [
+        "T006"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "test",
+      "story": null
+    },
+    {
+      "id": "T009",
+      "key": "domain",
+      "text": "Implement Sendable domain IDs, DocumentSession/Revision, FileGrant, PageGeometry/SelectionToken, OperationRequest/EditDelta/Capability/PermissionSnapshot, OutputTransaction/RecoveryRecord and complete stable error codes from data-model.md; validate schema and range order in `LDUPdf/Domain/DocumentValues.swift`, `LDUPdf/Domain/OperationValues.swift`, `LDUPdf/Domain/OperationError.swift`.",
+      "paths": [
+        "LDUPdf/Domain/DocumentValues.swift",
+        "LDUPdf/Domain/OperationValues.swift",
+        "LDUPdf/Domain/OperationError.swift"
+      ],
+      "deps": [
+        "T007"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T010",
+      "key": "grants",
+      "text": "Implement leased security-scoped bookmarks, coordinated source snapshot/hash and FD transfer for explicitly selected resources; refuse stale/revoked access and traversal without widening grants in `LDUPdf/Infrastructure/FileAccess/FileGrantStore.swift`.",
+      "paths": [
+        "LDUPdf/Infrastructure/FileAccess/FileGrantStore.swift"
+      ],
+      "deps": [
+        "T009",
+        "T008"
+      ],
+      "refs": [
+        "FR-001"
+      ],
+      "parallel": true,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T011",
+      "key": "revision",
+      "text": "Implement actor-owned immutable revisions, stable PageID mapping, atomic expected-base commits, inverse-revision undo/redo and schema-versioned private journals; coordinate duplicate source sessions and discard invalidated tokens in `LDUPdf/Infrastructure/Persistence/SessionStore.swift`.",
+      "paths": [
+        "LDUPdf/Infrastructure/Persistence/SessionStore.swift"
+      ],
+      "deps": [
+        "T009"
+      ],
+      "refs": [
+        "FR-007"
+      ],
+      "parallel": true,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T099",
+      "key": "t099",
+      "kind": "implementation",
+      "story": null,
+      "refs": [
+        "FR-001",
+        "FR-006",
+        "FR-036",
+        "FR-044"
+      ],
+      "text": "Reconcile the refined single-worker/serial-operation design in `research.md`, `data-model.md`, `contracts/document-operations.md` and `quickstart.md`; clarify optional retained reopen grants, private staging and user-initiated failure recovery, and inventory obsolete coordination code/tests versus integrity tests to preserve in `Documentation/SingleWorkerMigration.md`. Complete this artifact/migration review before T012 source changes; no multi-worker qualification is required.",
+      "deps": [
+        "T010",
+        "T011",
+        "T006"
+      ],
+      "parallel": false,
+      "paths": [
+        "research.md",
+        "data-model.md",
+        "contracts/document-operations.md",
+        "quickstart.md",
+        "Documentation/SingleWorkerMigration.md"
+      ]
+    },
+    {
+      "id": "T012",
+      "key": "worker",
+      "text": "Implement one signed worker connection and one active operation with versioned value-only XPC requests, selected-source/private-stage descriptors and a dedicated serialized native lane; remove obsolete worker-pool, reverse-permit and cross-worker lifetime machinery and replace only architecture-specific tests while retaining integrity regressions. A second operation waits or reports busy, never executes concurrently. Cancel safely; terminate an unresponsive worker within bounds, report failed/recoveryRequired, and require explicit user recovery before fresh dispatch, with no automatic replay. Keep parent-only validated publication and no raw PDFKit/C handles across boundaries in `LDUPdf/Application/DocumentWorkerClient.swift`, `LDUPdfDocumentWorker/WorkerService.swift`, `LDUPdfDocumentWorker/NativeExecutionLane.swift`.",
+      "paths": [
+        "LDUPdf/Application/DocumentWorkerClient.swift",
+        "LDUPdfDocumentWorker/WorkerService.swift",
+        "LDUPdfDocumentWorker/NativeExecutionLane.swift"
+      ],
+      "deps": [
+        "T099",
+        "T009",
+        "T006"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T100",
+      "key": "t100",
+      "kind": "implementation",
+      "story": null,
+      "refs": [
+        "FR-001",
+        "FR-006",
+        "FR-008",
+        "FR-044"
+      ],
+      "text": "Apply the owner-approved unsandboxed main-app/sandboxed-worker boundary and simplify ordinary file opening/saving to operation-local selected URLs with real filesystem permissions/TCC. Remove mandatory host Powerbox/security-scope/bookmark machinery from the normal path; explicitly inventory obsolete host-sandbox tests versus source-integrity/worker tests to preserve. Keep read-only source descriptors, private stages, no-overwrite copies, signing, Hardened Runtime and notarization. Verify actual app/helper entitlements and requalify the signed worker/selected-file workflow without falsely reporting security-scope starts in `LDUPdf/Infrastructure/FileAccess/FileGrantStore.swift`, `LDUPdf/Application/ExportCoordinator.swift`, `Documentation/HostFileAccessMigration.md`.",
+      "deps": [
+        "T012",
+        "T011"
+      ],
+      "parallel": false,
+      "paths": [
+        "LDUPdf/Infrastructure/FileAccess/FileGrantStore.swift",
+        "LDUPdf/Application/ExportCoordinator.swift",
+        "Documentation/HostFileAccessMigration.md"
+      ]
+    },
+    {
+      "id": "T013",
+      "key": "publish",
+      "text": "Implement the simplest app-only Save As new-copy publisher/coordinator using ordinary selected-output access and private staging; validate actual candidate bytes, refuse source aliases and every existing destination atomically, release local operation-owned handles, handle cancellation/disk/permission errors and never overwrite/replay/restore user files. Retire the in-flight confirmed-replacement/backup/durable-journal/readback-authority machinery and its deferred-behavior tests with an explicit inventory, retaining all new-copy/source-integrity assertions in `LDUPdf/Application/ExportCoordinator.swift`, `LDUPdf/Infrastructure/FileAccess/OutputPublisher.swift`.",
+      "paths": [
+        "LDUPdf/Application/ExportCoordinator.swift",
+        "LDUPdf/Infrastructure/FileAccess/OutputPublisher.swift"
+      ],
+      "deps": [
+        "T100",
+        "T011",
+        "T012"
+      ],
+      "refs": [
+        "FR-006",
+        "FR-008"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T014",
+      "key": "scheduler",
+      "text": "Implement a bounded sequential operation queue with one active operation, monotone progress/events and cancellation; keep current-session results without a custom crash-recovery framework. Worker failure stops dispatch until explicit user recovery/reopen/new request. Saving always creates a distinct new copy with collision refusal and no automatic replay in `LDUPdf/Application/OperationScheduler.swift`.",
+      "paths": [
+        "LDUPdf/Application/OperationScheduler.swift"
+      ],
+      "deps": [
+        "T013"
+      ],
+      "refs": [
+        "FR-036",
+        "FR-044"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T015",
+      "key": "adapter",
+      "text": "Implement shared PermissionAuthorizer and mutation preflight before every worker/service dispatch: authenticate role and enforce edit/copy/extract/convert/annotate/fill/sign/print restrictions, detect existing certificate signatures and require invalidation warning/consent before mutation. Then implement PDFEngine staging orchestration: exact revision -> PDFium GenerateContent/full save -> isolated PDFKit stages -> independent preservation inspection; fail rather than silently lose forms/links/metadata/permissions in `LDUPdfDocumentWorker/EngineAdapter/PDFEngine.swift`, `LDUPdfDocumentWorker/PlatformPDFAdapter/PDFKitStage.swift`, `LDUPdf/Application/PermissionAuthorizer.swift`, `LDUPdfTests/Integration/MutationPreflightTests.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/PDFEngine.swift",
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/PDFKitStage.swift",
+        "LDUPdf/Application/PermissionAuthorizer.swift",
+        "LDUPdfTests/Integration/MutationPreflightTests.swift"
+      ],
+      "deps": [
+        "T014"
+      ],
+      "refs": [
+        "FR-008",
+        "FR-043"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T016",
+      "key": "e2Edit",
+      "text": "(OWNER-ACCEPTED WITH KNOWN EXCEPTIONS; investigation remains open; see handoff.) (Approved bounded in-worker qpdf conservation after the real PDFium edit; strict comparator unchanged; corruption remains detectable.) [P] Build isolated text/image edit feasibility fixtures: remove original text objects/rebuild glyphs/layout, subset-font substitution review, shared-image occurrence isolation and handle invalidation; independently verify visible/extracted edits and untouched resources after full save; record E2-edit pass/fail in `LDUPdfTests/Integration/ContentQualificationTests.swift`, `Documentation/Qualification/E2-edit.md`. Depends: T015, T004, T003.",
+      "paths": [
+        "LDUPdfTests/Integration/ContentQualificationTests.swift",
+        "Documentation/Qualification/E2-edit.md"
+      ],
+      "deps": [
+        "T015",
+        "T004",
+        "T003"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "gate",
+      "story": null,
+      "ownerAcceptance": {
+        "disposition": "accepted-with-known-exceptions",
+        "date": "2026-11-13",
+        "handoff": "Documentation/Handoffs/t016-t017-owner-accepted/HANDOFF.md",
+        "qualificationComplete": false
+      }
+    },
+    {
+      "id": "T017",
+      "key": "e2Platform",
+      "text": "(OWNER-ACCEPTED WITH KNOWN EXCEPTIONS; investigation remains open; see handoff.) [P] (Visibility admission: qualify an owner-approved measured raster rule with explicit bounds/calibration/limits; uncertain cases refuse; existing fidelity checks remain.) (Flatten criterion: exact stored-appearance reuse; live-Widget pixel drift is a disclosed limitation; refuse stale/missing appearance and malformed unregistered-widget/inconsistent-length inputs with a clear error; unselected content unchanged through the signed pipeline.) Qualify PDFKit annotation/appearance and the owner-approved narrowly scoped audited structural-PDF capability for exact selected AP/resource reuse and existing-field detachment (dependency/license/provenance/worker-isolation qualification required before adoption), existing AcroForm values/group/survivor preservation, selected-only flatten (~~new form/radio/signature-field and reply authoring~~ deferred by owner on 2026-11-12) and password/permission round trips including PDFium transitions; independently verify untouched elements and wrong/right roles; record E2-platform pass/fail in `LDUPdfTests/Integration/PlatformQualificationTests.swift`, `Documentation/Qualification/E2-platform.md`. Depends: T015, T004, T003.",
+      "paths": [
+        "LDUPdfTests/Integration/PlatformQualificationTests.swift",
+        "Documentation/Qualification/E2-platform.md"
+      ],
+      "deps": [
+        "T015",
+        "T004",
+        "T003"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "gate",
+      "story": null,
+      "ownerAcceptance": {
+        "disposition": "accepted-with-known-exceptions",
+        "date": "2026-11-13",
+        "handoff": "Documentation/Handoffs/t016-t017-owner-accepted/HANDOFF.md",
+        "qualificationComplete": false
+      }
+    },
+    {
+      "id": "T018",
+      "key": "e2Office",
+      "text": "Prototype all six DOCX/XLSX/PPTX import/export directions against formats.md useful supported subsets; prove editable paragraphs/tables/slides and independent consumers, cached formula rules, ZIP bomb/traversal/entity/external-reference rejection; record E2-OOXML pass/fail before committing to converters in `LDUPdfTests/Integration/OOXMLQualificationTests.swift`, `Documentation/Qualification/E2-OOXML.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/OOXMLQualificationTests.swift",
+        "Documentation/Qualification/E2-OOXML.md"
+      ],
+      "deps": [
+        "T015",
+        "T004",
+        "T003"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T019",
+      "key": "e2OCR",
+      "text": "[P] Qualify local Vision runtime languages/revisions and both searchable and visible-editable reconstruction on rotated/cropped/mixed scans; edit visible recognized glyphs and verify saved extraction/render, language recall and incomplete status; record E2-OCR pass/fail in `LDUPdfTests/Integration/OCRQualificationTests.swift`, `Documentation/Qualification/E2-OCR.md`. Depends: T015, T004, T003.",
+      "paths": [
+        "LDUPdfTests/Integration/OCRQualificationTests.swift",
+        "Documentation/Qualification/E2-OCR.md"
+      ],
+      "deps": [
+        "T015",
+        "T004",
+        "T003"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T020",
+      "key": "verifier",
+      "text": "Build separate worker-owned RuntimeOutputVerifier for generated raster PDFs using bounded PDF object/filter allowlist, Foundation/ImageIO decoded pixel hashes and Core Graphics/PDFKit geometry/render cross-check; malicious extra object/stream/filter/mask mismatch fixtures must fail; no PDFium self-validation in `LDUPdfDocumentWorker/Verification/RuntimeOutputVerifier.swift`, `LDUPdfTests/Contract/RuntimeOutputVerifierTests.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Verification/RuntimeOutputVerifier.swift",
+        "LDUPdfTests/Contract/RuntimeOutputVerifierTests.swift"
+      ],
+      "deps": [
+        "T015",
+        "T004",
+        "T003"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T021",
+      "key": "e2Redact",
+      "text": "Prototype fresh every-page image-only PDF reconstruction with destructive masked pixel buffers, edge margins, no source resources/history/metadata/OCR, exact revision/consent manifest and packaged independent verifier; forensic canaries and refused consent/verification must prevent publication; record E2-redaction pass/fail in `LDUPdfTests/Integration/RedactionQualificationTests.swift`, `Documentation/Qualification/E2-redaction.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/RedactionQualificationTests.swift",
+        "Documentation/Qualification/E2-redaction.md"
+      ],
+      "deps": [
+        "T020"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T022",
+      "key": "privacy",
+      "text": "Implement local-only policy, safe explicit http/https system-browser handoff, no JS/Launch/automatic attachment/remote-resource execution, private storage cleanup and redacted diagnostics; deny networking in the PDF worker, forbid app-managed transmission of PDF content or document-identifying metadata, and add document-egress/entitlement assertions (approved non-document network services are permitted) in `LDUPdf/Application/LocalBoundaryPolicy.swift`, `LDUPdf/Infrastructure/Persistence/PrivateWorkspace.swift`, `LDUPdfTests/Integration/LocalBoundaryTests.swift`. Depends: T015. Coverage: FR-041, FR-042, FR-043.",
+      "paths": [
+        "LDUPdf/Application/LocalBoundaryPolicy.swift",
+        "LDUPdf/Infrastructure/Persistence/PrivateWorkspace.swift",
+        "LDUPdfTests/Integration/LocalBoundaryTests.swift"
+      ],
+      "deps": [
+        "T015"
+      ],
+      "refs": [
+        "FR-041",
+        "FR-042",
+        "FR-043"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T023",
+      "key": "foundationExit",
+      "text": "Run shared-scheme strict build and relevant tests in a signed unsandboxed main app and independently sandboxed helper; prove one worker/one operation, busy/queued second requests, serial batch work, safe cancel/watchdog and explicit worker recovery without replay. Qualify Open/Edit/Save As new-copy composition through an owner-approved bounded foundation harness using explicitly authorized synthetic inputs/destinations: a real supported edit through existing signed worker/independent validation/parent publication and actual PDF readback; hold the serial reservation through validation/publication/cleanup; verify filesystem permissions, unchanged originals, collision/alias refusal and unpublished incomplete stages. ~~Ordinary production user-operated Open/Edit/Save As and selection/TCC acceptance before foundation exit~~ is reassigned by owner approval on 2026-11-13 to downstream T024/T029 and their owning story exits; do not label harness URL/chmod/injected-error evidence as actual panel/TCC behavior. In-place replacement/custom publication crash recovery are deferred. Record E1/E2 exits and remaining Q0/Q9/Q11 privacy/resource gates in `Documentation/Qualification/FoundationExit.md`, `Documentation/Recovery.md`.",
+      "paths": [
+        "Documentation/Qualification/FoundationExit.md",
+        "Documentation/Recovery.md"
+      ],
+      "deps": [
+        "T016",
+        "T017",
+        "T018",
+        "T019",
+        "T021",
+        "T022"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T024",
+      "key": "u1Tests",
+      "text": "Write failing reader query/bookmark contracts and native open/search/display/reopen UI scenarios, including locked, denied, empty and externally moved inputs in `LDUPdfTests/Contract/ReaderTests.swift`, `LDUPdfUITests/ReaderWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/ReaderTests.swift",
+        "LDUPdfUITests/ReaderWorkflowTests.swift"
+      ],
+      "deps": [
+        "T023"
+      ],
+      "refs": [
+        "FR-001",
+        "FR-002",
+        "FR-003",
+        "FR-004",
+        "FR-005"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US1"
+    },
+    {
+      "id": "T025",
+      "key": "u1Model",
+      "text": "Implement @MainActor document view state and command routing with immutable snapshots, dirty/locked/recovery focus states, close export/recover/discard and undo requests; prohibit PDFView default writes/source autosave in `LDUPdf/Features/Reader/DocumentSessionViewModel.swift`.",
+      "paths": [
+        "LDUPdf/Features/Reader/DocumentSessionViewModel.swift"
+      ],
+      "deps": [
+        "T024"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US1"
+    },
+    {
+      "id": "T026",
+      "key": "u1Search",
+      "text": "Implement worker-side ordinary text search and page navigation queries returning revision-bound results; cancellation and no semantic/generative search in `LDUPdfDocumentWorker/EngineAdapter/ReaderQueryService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/ReaderQueryService.swift"
+      ],
+      "deps": [
+        "T024"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US1"
+    },
+    {
+      "id": "T027",
+      "key": "u1Bookmarks",
+      "text": "Implement add/rename/remove/navigate outline bookmarks as explicit PDFKit revision stages with owner-approved bounded in-worker qpdf outline-only application into the preserved original graph and generated-link normalization with stable page anchors and save-copy reopen support in `LDUPdfDocumentWorker/PlatformPDFAdapter/BookmarkService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/BookmarkService.swift",
+        "LDUPdfDocumentWorker/StructuralPDFAdapter/SelectedAppearanceStructural.h",
+        "LDUPdfDocumentWorker/StructuralPDFAdapter/SelectedAppearanceStructural.mm"
+      ],
+      "deps": [
+        "T024"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US1"
+    },
+    {
+      "id": "T028",
+      "key": "u1View",
+      "text": "Implement native PDFView snapshot bridge and window/tab reader controls for scroll/jump/zoom/fit, single/multiple/continuous modes and display-only light/dark appearance with owner-approved bounded existing in-worker saved-appearance/qpdf preparation for display rasters only; profile parsing/decoding/I/O; redesign to worker tiles/value overlays if it blocks main actor, no silent waiver in `LDUPdf/Presentation/PDFKit/PDFSnapshotView.swift`, `LDUPdf/Features/Reader/ReaderView.swift`.",
+      "paths": [
+        "LDUPdf/Presentation/PDFKit/PDFSnapshotView.swift",
+        "LDUPdf/Features/Reader/ReaderView.swift"
+      ],
+      "deps": [
+        "T025",
+        "T026",
+        "T027"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US1"
+    },
+    {
+      "id": "T029",
+      "key": "u1UI",
+      "text": "Wire standard Open/Open Recent/Save As/Close/Undo menus with ordinary explicit selection; Save means create a new copy, never overwrite the source/existing file. Retained reopen is optional with user reselection, no scanning. Keep accessible toolbar/search/PDF-bookmark sidebar and focus announcements in `LDUPdf/App/DocumentCommands.swift`, `LDUPdf/Features/Reader/ReaderSidebar.swift`.",
+      "paths": [
+        "LDUPdf/App/DocumentCommands.swift",
+        "LDUPdf/Features/Reader/ReaderSidebar.swift"
+      ],
+      "deps": [
+        "T028"
+      ],
+      "refs": [
+        "FR-045"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US1"
+    },
+    {
+      "id": "T030",
+      "key": "u1Exit",
+      "text": "Run Q1 native build/test and useful signed UI acceptance plus 100-file first-readable-page benchmark with actual hardware/timing; record source preservation, block MVP on main-actor work or unmet threshold; accessibility/VoiceOver acceptance is owner-waived and non-gating in `LDUPdfTests/Integration/ReaderPerformanceTests.swift`, `Documentation/Acceptance/US1.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/ReaderPerformanceTests.swift",
+        "Documentation/Acceptance/US1.md"
+      ],
+      "deps": [
+        "T029"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US1"
+    },
+    {
+      "id": "T031",
+      "key": "u2Tests",
+      "text": "Write failing hit-test/edit token, text/image/shared-resource, font/RTL/CJK/layout, link/attachment/presentation/metadata and output-preservation cases; include UI edit/export/undo in `LDUPdfTests/Contract/EditingTests.swift`, `LDUPdfUITests/EditingWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/EditingTests.swift",
+        "LDUPdfUITests/EditingWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030"
+      ],
+      "refs": [
+        "FR-007",
+        "FR-008",
+        "FR-009",
+        "FR-010",
+        "FR-011",
+        "FR-012",
+        "FR-013"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US2"
+    },
+    {
+      "id": "T032",
+      "key": "u2Values",
+      "text": "Implement ContentElement/PresentationElement values, revision-local selectors, text style/font support, image occurrence descriptors and namespaced presentation tags with finite geometry/URI/range validation in `LDUPdf/Domain/ContentElement.swift`.",
+      "paths": [
+        "LDUPdf/Domain/ContentElement.swift"
+      ],
+      "deps": [
+        "T031"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T033",
+      "key": "u2Text",
+      "text": "Implement public PDFium text hit-test/add/change/format/remove and Core Text reflow; remove original selected objects, invalidate handles, GenerateContent/full-save, explicit missing/subset-font substitution preview and unsupported safe failure in `LDUPdfDocumentWorker/EngineAdapter/TextEditingService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/TextEditingService.swift"
+      ],
+      "deps": [
+        "T032"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T034",
+      "key": "u2Image",
+      "text": "Implement add/replace/crop/rotate/move/extract/remove images with isolated shared occurrence resources, transforms/clip bounds and explicit extraction destination grants in `LDUPdfDocumentWorker/EngineAdapter/ImageEditingService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/ImageEditingService.swift"
+      ],
+      "deps": [
+        "T032"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T035",
+      "key": "u2Links",
+      "text": "Implement add/change/remove internal/http/https links and bounded selected file attachments; no automatic opening or unsafe URI/relative path traversal; preserve other annotations in `LDUPdfDocumentWorker/PlatformPDFAdapter/LinkAttachmentService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/LinkAttachmentService.swift"
+      ],
+      "deps": [
+        "T032"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T036",
+      "key": "u2Present",
+      "text": "Implement range-bound background/watermark/header/footer/page/Bates add/edit/remove using tagged elements and explicit imported selection, supported metadata fields and page size/crop without affecting unselected pages; no guessing arbitrary graphics as watermarks in `LDUPdfDocumentWorker/EngineAdapter/PresentationService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/PresentationService.swift"
+      ],
+      "deps": [
+        "T032"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T037",
+      "key": "u2UI",
+      "text": "Wire edit inspector, hit testing, selection overlays, text/image/link/presentation commands, loss preview and save/replace confirmation through shared revision/export pipeline; accessible keyboard alternatives and undo/redo in `LDUPdf/Features/Editor/EditorView.swift`, `LDUPdf/Features/Editor/EditorViewModel.swift`.",
+      "paths": [
+        "LDUPdf/Features/Editor/EditorView.swift",
+        "LDUPdf/Features/Editor/EditorViewModel.swift"
+      ],
+      "deps": [
+        "T033",
+        "T034",
+        "T035",
+        "T036"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US2"
+    },
+    {
+      "id": "T038",
+      "key": "u2Exit",
+      "text": "Run Q2 and build/test independent object/text/render checks for every named edit, current/stale revisions and original hash preservation; verify changed text is not retained behind overlays and all source properties meet preservation report in `LDUPdfTests/Integration/EditingRoundTripTests.swift`, `Documentation/Acceptance/US2.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/EditingRoundTripTests.swift",
+        "Documentation/Acceptance/US2.md"
+      ],
+      "deps": [
+        "T037"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US2"
+    },
+    {
+      "id": "T039",
+      "key": "u3Tests",
+      "text": "Write failing markup/existing-thread-preservation/measurement/appearance contracts (new reply authoring deferred) and native review workflow fixtures with rotated/cropped pages, unsupported imported annotations and undo/redo in `LDUPdfTests/Contract/ReviewTests.swift`, `LDUPdfUITests/ReviewWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/ReviewTests.swift",
+        "LDUPdfUITests/ReviewWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030"
+      ],
+      "refs": [
+        "FR-014",
+        "FR-015",
+        "FR-016",
+        "FR-017"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US3"
+    },
+    {
+      "id": "T040",
+      "key": "u3Values",
+      "text": "Implement Annotation/Comment/Measurement values, acyclic reply anchors, visibility/filter state and positive calibrated units; keep eraser distinct from content deletion in `LDUPdf/Domain/ReviewValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/ReviewValues.swift"
+      ],
+      "deps": [
+        "T039"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US3"
+    },
+    {
+      "id": "T041",
+      "key": "u3Markup",
+      "text": "Implement PDFKit highlight/underline/squiggle/strikeout quads, sticky notes/free text/text boxes/callouts, ink/eraser and shapes with regenerated appearances and revision deltas in `LDUPdfDocumentWorker/PlatformPDFAdapter/AnnotationService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/AnnotationService.swift"
+      ],
+      "deps": [
+        "T040"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US3"
+    },
+    {
+      "id": "T042",
+      "key": "u3Assets",
+      "text": "Implement calibrated length/area/perimeter measurements and bundled licensed non-generated stickers/stamps, typed/drawn visual signature annotation and supported attachments; expose reusable visual-signature value API for US6, no certificate claims in `LDUPdfDocumentWorker/PlatformPDFAdapter/ReviewAssetService.swift`, `LDUPdf/Resources/ReviewAssets/manifest.json`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/ReviewAssetService.swift",
+        "LDUPdf/Resources/ReviewAssets/manifest.json"
+      ],
+      "deps": [
+        "T040"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US3"
+    },
+    {
+      "id": "T043",
+      "key": "u3Comments",
+      "text": "Implement find/filter/hide/delete and deterministic list plus presentation-friendly PDF notes export through safe publication; preserve hidden comments and existing reply graph/author/anchor metadata; ~~new reply authoring~~ is owner-deferred in `LDUPdfDocumentWorker/PlatformPDFAdapter/CommentService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/CommentService.swift"
+      ],
+      "deps": [
+        "T041"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US3"
+    },
+    {
+      "id": "T044",
+      "key": "u3UI",
+      "text": "Implement accessible review toolbar/inspector/comment sidebar, measurement calibration, drawing alternatives, comment exports and UndoManager commands through shared services in `LDUPdf/Features/Review/ReviewView.swift`, `LDUPdf/Features/Review/ReviewViewModel.swift`.",
+      "paths": [
+        "LDUPdf/Features/Review/ReviewView.swift",
+        "LDUPdf/Features/Review/ReviewViewModel.swift"
+      ],
+      "deps": [
+        "T042",
+        "T043"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US3"
+    },
+    {
+      "id": "T045",
+      "key": "u3Exit",
+      "text": "Run Q3 build/test, cross-reader annotation/existing-thread-preservation/appearance/geometry checks (new reply authoring deferred); verify useful UI save/reopen, source integrity, cancellation/error behavior and ink-only erasing; accessibility/VoiceOver acceptance is owner-waived in `LDUPdfTests/Integration/ReviewRoundTripTests.swift`, `Documentation/Acceptance/US3.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/ReviewRoundTripTests.swift",
+        "Documentation/Acceptance/US3.md"
+      ],
+      "deps": [
+        "T044"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US3"
+    },
+    {
+      "id": "T046",
+      "key": "u4Tests",
+      "text": "Write failing PageID/range/mapping/transaction contracts and organize/compare UI cases, including duplicate insertion, invalid ranges and inserted/deleted comparison alignment in `LDUPdfTests/Contract/PageOperationTests.swift`, `LDUPdfUITests/PagesWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/PageOperationTests.swift",
+        "LDUPdfUITests/PagesWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030"
+      ],
+      "refs": [
+        "FR-013",
+        "FR-018",
+        "FR-024",
+        "FR-025"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US4"
+    },
+    {
+      "id": "T047",
+      "key": "u4Values",
+      "text": "Implement ordered PageSelection/PageMapping/MultiDocumentRevisionTransaction and immutable CompareResult models; preserve explicit order/duplicates with fresh IDs for insert/replace in `LDUPdf/Domain/PageOperationValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/PageOperationValues.swift"
+      ],
+      "deps": [
+        "T046"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US4"
+    },
+    {
+      "id": "T048",
+      "key": "u4Pages",
+      "text": "Implement reorder/insert/replace/extract/split/rotate/crop/delete/page-size operations and explicit-range merge; remap outlines/links/forms/annotations or emit blocking fidelity review, leave unselected order intact in `LDUPdfDocumentWorker/EngineAdapter/PageTransformService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/PageTransformService.swift"
+      ],
+      "deps": [
+        "T047"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US4"
+    },
+    {
+      "id": "T049",
+      "key": "u4Compare",
+      "text": "Implement read-only page/text/render comparison with inserted/deleted alignment, provenance and labeled heuristic limits; bound work and expose cancellation in `LDUPdfDocumentWorker/EngineAdapter/ComparisonService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/ComparisonService.swift"
+      ],
+      "deps": [
+        "T047"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US4"
+    },
+    {
+      "id": "T050",
+      "key": "u4Move",
+      "text": "Implement selected-page moves between documents with joint private revision commit or rollback and per-destination external publication ledger; never interpret move as deleting source files in `LDUPdf/Application/MultiDocumentMoveCoordinator.swift`.",
+      "paths": [
+        "LDUPdf/Application/MultiDocumentMoveCoordinator.swift"
+      ],
+      "deps": [
+        "T048"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US4"
+    },
+    {
+      "id": "T051",
+      "key": "u4UI",
+      "text": "Implement accessible thumbnail organizer/range picker/order preview/merge/split/move and side-by-side comparison controls with source grants and explicit output/loss review in `LDUPdf/Features/Pages/PagesView.swift`, `LDUPdf/Features/Pages/ComparisonView.swift`.",
+      "paths": [
+        "LDUPdf/Features/Pages/PagesView.swift",
+        "LDUPdf/Features/Pages/ComparisonView.swift"
+      ],
+      "deps": [
+        "T050",
+        "T049"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US4"
+    },
+    {
+      "id": "T052",
+      "key": "u4Exit",
+      "text": "Run Q4 build/test and independent exact page/property mapping across every operation, external partial publication fault and compare source hashes; test cancel/low disk/revision conflicts in `LDUPdfTests/Integration/PageRoundTripTests.swift`, `Documentation/Acceptance/US4.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/PageRoundTripTests.swift",
+        "Documentation/Acceptance/US4.md"
+      ],
+      "deps": [
+        "T051"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US4"
+    },
+    {
+      "id": "T053",
+      "key": "u5Tests",
+      "text": "Write failing fixtures/contract tests for every formats.md direction and twelve exports, ranges/order, unsupported/ambiguous content and fidelity consent; define OCR per-language known-phrase ground truth and visible-glyph-edit UI checks in `LDUPdfTests/Contract/ConversionTests.swift`, `LDUPdfTests/Contract/OCRTests.swift`, `LDUPdfUITests/ConversionWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/ConversionTests.swift",
+        "LDUPdfTests/Contract/OCRTests.swift",
+        "LDUPdfUITests/ConversionWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030",
+        "T038"
+      ],
+      "refs": [
+        "FR-019",
+        "FR-020",
+        "FR-021",
+        "FR-022",
+        "FR-023"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US5"
+    },
+    {
+      "id": "T054",
+      "key": "u5Values",
+      "text": "Implement directional format registry/ConversionResult/OCRConfig/OCRPageResult, qualified provider/subset evidence references, page order/settings and complete/needsReview/failed/cancelled state; distinguish runtime-supported versus certified OCR set in `LDUPdf/Domain/ConversionValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/ConversionValues.swift"
+      ],
+      "deps": [
+        "T053"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T055",
+      "key": "u5Layout",
+      "text": "Implement bounded deterministic text/table/block/geometry extraction, font-aware Core Text layout and per-property fidelity reports; never infer source formulas or silently accept ambiguous table reconstruction in `LDUPdfDocumentWorker/Conversion/DocumentLayout.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/DocumentLayout.swift"
+      ],
+      "deps": [
+        "T054"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T056",
+      "key": "u5Zip",
+      "text": "Implement confined ZIPFoundation reader/writer with entry/expanded-byte/ratio limits, relationship validation, no symlink/path traversal/macros/external links/DTD/entities; isolate non-Sendable archive values on worker lane in `LDUPdfDocumentWorker/Conversion/OOXML/OOXMLPackage.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/OOXML/OOXMLPackage.swift"
+      ],
+      "deps": [
+        "T054"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T057",
+      "key": "u5Word",
+      "text": "Implement DOCX -> PDF paragraphs/runs/basic styles/tables/images/page layout and PDF -> editable DOCX reconstruction; reject unsupported layout and independently validate packages/content/styles/images in `LDUPdfDocumentWorker/Conversion/OOXML/WordAdapter.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/OOXML/WordAdapter.swift"
+      ],
+      "deps": [
+        "T055",
+        "T056"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T058",
+      "key": "u5Excel",
+      "text": "Implement XLSX -> PDF selected sheets/ranges/cells/types/styles/merges/cached formulas and PDF -> XLSX tables/types/order; no formula evaluator/refresh, missing cached values and ambiguous tables require review/failure in `LDUPdfDocumentWorker/Conversion/OOXML/ExcelAdapter.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/OOXML/ExcelAdapter.swift"
+      ],
+      "deps": [
+        "T055",
+        "T056"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T059",
+      "key": "u5Slides",
+      "text": "Implement PPTX -> PDF slides/text/images/shapes and PDF -> editable PPTX text/image/shape placement; reject media/macros/unsupported objects and disclose rasterized vectors, never image-only fake editable slides in `LDUPdfDocumentWorker/Conversion/OOXML/PresentationAdapter.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/OOXML/PresentationAdapter.swift"
+      ],
+      "deps": [
+        "T055",
+        "T056"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T060",
+      "key": "u5Text",
+      "text": "Implement RTF/TXT -> PDF import AND PDF -> RTF/TXT export preserving Unicode/reading order and RTF styles where supported, with independent content/round-trip checks; CSV RFC4180 export per table with provenance/formula-prefix neutralization disclosure; XML schemaVersion=1 export and schema validator with finite quads in `LDUPdfDocumentWorker/Conversion/Text/TextAdapter.swift`, `LDUPdfDocumentWorker/Conversion/Text/ExportSchema.xsd`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/Text/TextAdapter.swift",
+        "LDUPdfDocumentWorker/Conversion/Text/ExportSchema.xsd"
+      ],
+      "deps": [
+        "T055"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T061",
+      "key": "u5Raster",
+      "text": "Implement PNG/JPEG/TIFF/GIF -> PDF with type/frame/dimension/decompression caps and PDF -> each raster family using ImageIO; chosen DPI/background/quality, multipage TIFF order and static-per-page GIF palette-loss report in `LDUPdfDocumentWorker/Conversion/Raster/RasterAdapter.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/Raster/RasterAdapter.swift"
+      ],
+      "deps": [
+        "T055"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T062",
+      "key": "u5HTML",
+      "text": "Implement bounded static HTML import/text/local-image compositor and PDF -> offline HTML/local assets export; reject required unsupported styles/scripts/remote resources and confine relative assets to selected grants; no browser engine/network in `LDUPdfDocumentWorker/Conversion/StaticHTML/StaticHTMLAdapter.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/StaticHTML/StaticHTMLAdapter.swift"
+      ],
+      "deps": [
+        "T055"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T063",
+      "key": "u5Create",
+      "text": "Implement blank page, explicit clipboard text/image/PDF paste and selected PDF/Office/raster/RTF/TXT/static-HTML creation using adapters; combined/separate outputs and explicit source ordering, ranges, destinations; no clipboard polling in `LDUPdf/Application/PDFCreationCoordinator.swift`.",
+      "paths": [
+        "LDUPdf/Application/PDFCreationCoordinator.swift"
+      ],
+      "deps": [
+        "T057",
+        "T058",
+        "T059",
+        "T060",
+        "T061",
+        "T062"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T064",
+      "key": "u5Vision",
+      "text": "Implement local Vision recognition with runtime/certified language intersection, PDF-space geometry transforms, confidence/review states, mixed scan/text pages and selected ranges; propagate cancellation/incomplete pages without success inflation in `LDUPdfDocumentWorker/OCR/VisionOCRService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/OCR/VisionOCRService.swift"
+      ],
+      "deps": [
+        "T054"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T065",
+      "key": "u5OCRCompose",
+      "text": "Implement searchable aligned invisible text over separate scan and editable mode removing/reconstructing visible scan text regions into editable glyphs; explicit loss/review and independent saved render/extraction checks, no duplicate stale text in `LDUPdfDocumentWorker/OCR/OCRCompositor.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/OCR/OCRCompositor.swift"
+      ],
+      "deps": [
+        "T064",
+        "T055"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T066",
+      "key": "u5UI",
+      "text": "Wire create/convert/OCR native controls with format/subset/language availability before start, range/order selection, fidelity/low-confidence review, progress/cancellation and verified outputs only in `LDUPdf/Features/Convert/ConvertView.swift`, `LDUPdf/Features/Convert/OCRView.swift`.",
+      "paths": [
+        "LDUPdf/Features/Convert/ConvertView.swift",
+        "LDUPdf/Features/Convert/OCRView.swift"
+      ],
+      "deps": [
+        "T063",
+        "T065"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T067",
+      "key": "u5Exit",
+      "text": "[US5] Run Q5 build/test, independent package/render/content checks for each of twelve exports and every import direction; per-language/per-matrix >=95% phrase recall, visible editable OCR save/reopen, honest unavailable-asset reporting and unsupported/cancel/error cases; record format/language support evidence in `LDUPdfTests/Integration/ConversionMatrixTests.swift`, `Documentation/Acceptance/US5.md`, `Documentation/SupportMatrix.md`. Depends: T066. Coverage: SC-005, FR-046.",
+      "paths": [
+        "LDUPdfTests/Integration/ConversionMatrixTests.swift",
+        "Documentation/Acceptance/US5.md",
+        "Documentation/SupportMatrix.md"
+      ],
+      "deps": [
+        "T066"
+      ],
+      "refs": [
+        "FR-046"
+      ],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US5"
+    },
+    {
+      "id": "T068",
+      "key": "u6Tests",
+      "text": "Write failing existing-field inventory/value/group/appearance, XFA/script denial, visual-signature and selected-only flatten contracts (new/structural field authoring deferred) plus native forms workflow scenarios in `LDUPdfTests/Contract/FormTests.swift`, `LDUPdfUITests/FormsWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/FormTests.swift",
+        "LDUPdfUITests/FormsWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030",
+        "T045"
+      ],
+      "refs": [
+        "FR-026",
+        "FR-027",
+        "FR-028"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US6"
+    },
+    {
+      "id": "T069",
+      "key": "u6Values",
+      "text": "Implement typed FormField/FieldValue/VisualSignature values, unique names/radio groups/options/flags and separate read-only certificate status evidence; reusable assets encrypted and opt-in in `LDUPdf/Domain/FormValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/FormValues.swift"
+      ],
+      "deps": [
+        "T068"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
+      "id": "T070",
+      "key": "u6Fields",
+      "text": "Implement PDFKit existing-field fill/value persistence for supported text/check/radio/choice/signature widgets, preserving labels/options/bounds/groups and regenerated appearances; ~~create/structurally edit fields, radio groups and signature fields~~ is owner-deferred; enforce permissions and deny unsupported XFA/scripts in `LDUPdfDocumentWorker/PlatformPDFAdapter/FormService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/FormService.swift"
+      ],
+      "deps": [
+        "T069"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
+      "id": "T071",
+      "key": "u6Signature",
+      "text": "Implement typed/drawn visual signature creation/selection/placement reusing US3 asset API, accessible non-drawing alternative, optional Keychain-backed encrypted retention and reuse foundation preflight digital-signature invalidation warnings (no duplicate policy) in `LDUPdf/Application/VisualSignatureCoordinator.swift`.",
+      "paths": [
+        "LDUPdf/Application/VisualSignatureCoordinator.swift"
+      ],
+      "deps": [
+        "T069"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
+      "id": "T072",
+      "key": "u6Flatten",
+      "text": "[US6] (Stored-appearance contract and stale/malformed refusals per T017.) Implement selected appearance composition then removal for chosen annotations/widgets only; warn/consent loss of editability, preserve other interactive content and independently inspect output; do not use whole-document burn-in in `LDUPdfDocumentWorker/PlatformPDFAdapter/SelectiveFlattenService.swift`. Depends: T070.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/SelectiveFlattenService.swift"
+      ],
+      "deps": [
+        "T070"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
+      "id": "T073",
+      "key": "u6UI",
+      "text": "Implement accessible form fill/signature/selective-flatten controls (~~form designer~~ owner-deferred), field type/state validation and distinct visual-versus-certified copy, route through revision/export pipeline in `LDUPdf/Features/Forms/FormsView.swift`, `LDUPdf/Features/Forms/SignatureView.swift`.",
+      "paths": [
+        "LDUPdf/Features/Forms/FormsView.swift",
+        "LDUPdf/Features/Forms/SignatureView.swift"
+      ],
+      "deps": [
+        "T071",
+        "T072"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
+      "id": "T074",
+      "key": "u6Exit",
+      "text": "Run Q6 build/test and independent field/group/value/appearance/signature/flatten checks including unchanged unselected widgets, cancel and restricted roles; prepare SC-008 participant protocol for final human study, do not count automated labels as comprehension evidence in `LDUPdfTests/Integration/FormRoundTripTests.swift`, `Documentation/Acceptance/US6.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/FormRoundTripTests.swift",
+        "Documentation/Acceptance/US6.md"
+      ],
+      "deps": [
+        "T073"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US6"
+    },
+    {
+      "id": "T075",
+      "key": "u7Tests",
+      "text": "Write failing protection/authorization, stale redaction manifest, masked canary/hidden-history/metadata/attachment/thumbnail, sanitization/consent and no-publish-on-verification-failure cases plus native security UI scenarios in `LDUPdfTests/Contract/SecurityTests.swift`, `LDUPdfUITests/SecurityWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/SecurityTests.swift",
+        "LDUPdfUITests/SecurityWorkflowTests.swift"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T074"
+      ],
+      "refs": [
+        "FR-029",
+        "FR-030",
+        "FR-031",
+        "FR-032",
+        "FR-043"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US7"
+    },
+    {
+      "id": "T076",
+      "key": "u7Values",
+      "text": "Implement SanitizedRasterManifest/redaction marks/consent and sanitization scope values bound to exact base revision/hash/regions/geometry/DPI/margins/output image hashes; separate reversible marks from applied removal in `LDUPdf/Domain/SecurityValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/SecurityValues.swift"
+      ],
+      "deps": [
+        "T075"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US7"
+    },
+    {
+      "id": "T077",
+      "key": "u7Protect",
+      "text": "Implement user/owner-password PDFKit write options, reuse and extend foundation PermissionAuthorizer for protection/removal and test enforcement in every service path including copy/extract/convert/batch/print; authorized removal only, ephemeral secrets/optional Keychain and independent encryption/permission inspection with no invented cipher guarantees in `LDUPdfDocumentWorker/PlatformPDFAdapter/ProtectionService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/ProtectionService.swift"
+      ],
+      "deps": [
+        "T076"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US7"
+    },
+    {
+      "id": "T078",
+      "key": "u7Redact",
+      "text": "Implement mark/preview/apply: render every page, destructively mask selected regions with edge margins, create fresh image-only PDF without source object/history/metadata/hidden text/layers/forms/links/attachments and no OCR; require whole-document loss consent and RuntimeOutputVerifier pass before shared publisher in `LDUPdfDocumentWorker/EngineAdapter/RasterRedactionService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/RasterRedactionService.swift"
+      ],
+      "deps": [
+        "T076"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US7"
+    },
+    {
+      "id": "T079",
+      "key": "u7Sanitize",
+      "text": "Implement verified class-specific hidden-information/metadata removal with explicit scope report; unsupported/unprovable removal requires separately consented raster reconstruction or failure; disclose original/recovery copies remain unsanitized in `LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift"
+      ],
+      "deps": [
+        "T078"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US7"
+    },
+    {
+      "id": "T080",
+      "key": "u7UI",
+      "text": "Wire protect/unlock/permission controls and redaction mark/review/loss-confirm/apply/sanitize screens, source/backup retention warning, selective-flatten entry and irreversible export warnings; no overlay-as-redaction or security success on incomplete verification in `LDUPdf/Features/Security/SecurityView.swift`, `LDUPdf/Features/Security/RedactionReviewView.swift`.",
+      "paths": [
+        "LDUPdf/Features/Security/SecurityView.swift",
+        "LDUPdf/Features/Security/RedactionReviewView.swift"
+      ],
+      "deps": [
+        "T077",
+        "T079"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US7"
+    },
+    {
+      "id": "T081",
+      "key": "u7Exit",
+      "text": "Run Q7 build/test and independently qualified forensic parser/extractor/render oracle on all canary classes plus runtime verifier tamper tests; verify wrong roles, revoked grants, stale consent, worker death/cancel/low disk never bypass verification/publication; store sanitized evidence only in `LDUPdfTests/Integration/SecurityForensicTests.swift`, `Documentation/Acceptance/US7.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/SecurityForensicTests.swift",
+        "Documentation/Acceptance/US7.md"
+      ],
+      "deps": [
+        "T080"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US7"
+    },
+    {
+      "id": "T082",
+      "key": "u8Tests",
+      "text": "Write failing compression, serial all-command batch ledger/many-to-one/move/idempotency and native print contracts; 20-input mixed results include collisions, protected/unavailable destinations, cancellation and worker failure stopping dispatch until explicit user recovery, with no automatic replay in `LDUPdfTests/Contract/BatchTests.swift`, `LDUPdfTests/Contract/PrintTests.swift`, `LDUPdfUITests/BatchWorkflowTests.swift`.",
+      "paths": [
+        "LDUPdfTests/Contract/BatchTests.swift",
+        "LDUPdfTests/Contract/PrintTests.swift",
+        "LDUPdfUITests/BatchWorkflowTests.swift"
+      ],
+      "deps": [
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081"
+      ],
+      "refs": [
+        "FR-033",
+        "FR-034",
+        "FR-035",
+        "FR-036",
+        "FR-037"
+      ],
+      "parallel": true,
+      "kind": "test",
+      "story": "US8"
+    },
+    {
+      "id": "T083",
+      "key": "u8Values",
+      "text": "Implement BatchJob/JobInput/FileResult immutable ordered input ledger and compression/print settings; exactly one terminal result/input, shared merge output receipt, explicit aggregate partial/failure/cancel and committed-output identities in `LDUPdf/Domain/BatchValues.swift`.",
+      "paths": [
+        "LDUPdf/Domain/BatchValues.swift"
+      ],
+      "deps": [
+        "T082"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T084",
+      "key": "u8Compress",
+      "text": "Implement lossless rewrite and lossy resampling settings with independently checked preservation/loss reports, measured bytes/quality preview and no guaranteed reduction; propagate safe cancellation in `LDUPdfDocumentWorker/EngineAdapter/CompressionService.swift`.",
+      "paths": [
+        "LDUPdfDocumentWorker/EngineAdapter/CompressionService.swift"
+      ],
+      "deps": [
+        "T083"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T085",
+      "key": "u8Print",
+      "text": "Implement native print preview/settings for one/multiple authorized snapshots including ranges/copies/paper/orientation/N-up, explicit system handoff, spool/cancel statuses and permissions; never imply physical delivery in `LDUPdf/Infrastructure/Printing/PrintCoordinator.swift`.",
+      "paths": [
+        "LDUPdf/Infrastructure/Printing/PrintCoordinator.swift"
+      ],
+      "deps": [
+        "T083"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T086",
+      "key": "u8Batch",
+      "text": "Implement a sequential batch dispatcher reusing the sole worker and existing single-operation APIs for convert, merge/combine, split, insert, page move, create, OCR, compress, print, encrypt, authorized decrypt, watermark/background/header/footer/Bates and supported-element removal; bind each to qualification/authorization, no parallel engine or worker pool in `LDUPdf/Application/BatchCoordinator.swift`.",
+      "paths": [
+        "LDUPdf/Application/BatchCoordinator.swift"
+      ],
+      "deps": [
+        "T084",
+        "T085"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T087",
+      "key": "u8Recover",
+      "text": "Implement a session-scoped serial per-input outcome ledger using actual receipts; preserve completed outputs, stop on worker failure and distinguish failed/not-started inputs. User-initiated continuation/retry uses new-copy destinations, refuses collisions and never republishes/overwrites automatically. Persistent crash-resume/reconciliation is deferred in `LDUPdf/Infrastructure/Persistence/BatchLedgerStore.swift`.",
+      "paths": [
+        "LDUPdf/Infrastructure/Persistence/BatchLedgerStore.swift"
+      ],
+      "deps": [
+        "T086"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T088",
+      "key": "u8UI",
+      "text": "Implement accessible serial-batch input/command/order/range/quality/destination preview, progress and per-file outcomes; expose explicit recovery/resume/retry after worker failure, never automatically replay or mark partial work wholly successful, and retain print UI in `LDUPdf/Features/Batch/BatchView.swift`, `LDUPdf/Features/Batch/BatchViewModel.swift`.",
+      "paths": [
+        "LDUPdf/Features/Batch/BatchView.swift",
+        "LDUPdf/Features/Batch/BatchViewModel.swift"
+      ],
+      "deps": [
+        "T087"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US8"
+    },
+    {
+      "id": "T089",
+      "key": "u8Exit",
+      "text": "Run Q8 build/test for all batch commands and the20-input serial mixed outcome ledger; verify one active operation, unchanged originals/completed outputs, cancellation, worker failure and explicit new user requests without overwrite/replay, resource bounds and approved native printing. Custom crash-resume testing is deferred in `LDUPdfTests/Integration/BatchMatrixTests.swift`, `Documentation/Acceptance/US8.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/BatchMatrixTests.swift",
+        "Documentation/Acceptance/US8.md"
+      ],
+      "deps": [
+        "T088"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": "US8"
+    },
+    {
+      "id": "T090",
+      "key": "integrityFinal",
+      "text": "Execute Q0/Q9 100-run source-safety matrix across save/export/conversion/OCR/compression/pages, aliases/external edits/revoked grants/crash/full disk/cancel and retention; report zero unauthorized replacements or block release in `LDUPdfTests/Integration/IntegrityAcceptanceTests.swift`, `Documentation/Acceptance/Integrity.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/IntegrityAcceptanceTests.swift",
+        "Documentation/Acceptance/Integrity.md"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081",
+        "T089"
+      ],
+      "refs": [],
+      "parallel": true,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T091",
+      "key": "privacyFinal",
+      "text": "[P] Execute Q11 process/interface-attributed document-privacy/egress, entitlement and dependency audit across workflows (offline first-launch/no-model-download guarantee retired by owner); test browser links and approved system printing separately with disclosure/no appended data; zero app-managed PDF-content or document-identifying metadata transmissions or block release in `LDUPdfTests/Integration/OfflinePrivacyAcceptanceTests.swift`, `Documentation/Privacy.md`. Depends: T030, T038, T045, T052, T067, T074, T081, T089. Coverage: SC-007, FR-041, FR-042.",
+      "paths": [
+        "LDUPdfTests/Integration/OfflinePrivacyAcceptanceTests.swift",
+        "Documentation/Privacy.md"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081",
+        "T089"
+      ],
+      "refs": [
+        "FR-041",
+        "FR-042"
+      ],
+      "parallel": true,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T092",
+      "key": "axFinal",
+      "text": "~~[OWNER-WAIVED] Execute Q12 keyboard-only and human VoiceOver for every primary workflow and native control/state/drawing alternative; fix failed labels/focus/routing and regress UI tests, record real participant/manual outcomes not automated-only claims~~ Retired/non-gating for personal use; do not execute or require PASS in `LDUPdfUITests/AccessibilityAcceptanceTests.swift`, `Documentation/Acceptance/Accessibility.md`.",
+      "paths": [
+        "LDUPdfUITests/AccessibilityAcceptanceTests.swift",
+        "Documentation/Acceptance/Accessibility.md"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081",
+        "T089"
+      ],
+      "refs": [
+        "FR-045"
+      ],
+      "parallel": true,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T093",
+      "key": "perfFinal",
+      "text": "Execute Q1/Q12 minimum advertised hardware/native arm64 macOS 27.0 and current 27+ matrix with one worker/one active operation: first-page 95/100 within 3 seconds, 1,000-page stress, memory/progress/cancel/main-actor traces and explicit failure recovery. Redesign blocking preview or obtain a constitutional exception; publish evidence-backed feature/language/direction limits in `LDUPdfTests/Integration/ResourceAcceptanceTests.swift`, `Documentation/Acceptance/Performance.md`, `Documentation/SupportMatrix.md`.",
+      "paths": [
+        "LDUPdfTests/Integration/ResourceAcceptanceTests.swift",
+        "Documentation/Acceptance/Performance.md",
+        "Documentation/SupportMatrix.md"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081",
+        "T089"
+      ],
+      "refs": [
+        "FR-023",
+        "FR-044",
+        "FR-046"
+      ],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T094",
+      "key": "humanFinal",
+      "text": "Recruit documented first-time-user cohort using Q12 prompts; record denominator/outcomes for all five SC-002 tasks (>=90% each unassisted) and SC-008 visible-versus-certified signature comprehension (>=90%); block these criteria if participants unavailable, never invent percentages in `Documentation/Acceptance/UsabilityStudy.md`.",
+      "paths": [
+        "Documentation/Acceptance/UsabilityStudy.md"
+      ],
+      "deps": [
+        "T030",
+        "T038",
+        "T045",
+        "T052",
+        "T067",
+        "T074",
+        "T081",
+        "T089"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T095",
+      "key": "reviewFinal",
+      "text": "Obtain independent code/security/privacy/concurrency review of final revision, PDFium/verifier boundaries and active FR/SC evidence; accessibility conformance is owner-waived/non-gating; fix non-accessibility findings and rerun affected checks, record reviewer/revision/findings and block unresolved high-impact issues in `Documentation/Acceptance/IndependentReview.md`.",
+      "paths": [
+        "Documentation/Acceptance/IndependentReview.md"
+      ],
+      "deps": [
+        "T090",
+        "T091",
+        "T093",
+        "T094"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T096",
+      "key": "docsFinal",
+      "text": "Publish native usage, formats/qualified subsets, OCR availability, visible signatures/redaction losses, new-copy saving, explicit worker failure/reopen and least-privilege/privacy documentation from observed evidence; reconcile quickstart commands with actual targets and pin notices/licenses in `README.md`, `Documentation/UserGuide.md`, `specs/001-macos-pdf-editor/quickstart.md`.",
+      "paths": [
+        "README.md",
+        "Documentation/UserGuide.md",
+        "specs/001-macos-pdf-editor/quickstart.md"
+      ],
+      "deps": [
+        "T095"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "implementation",
+      "story": null
+    },
+    {
+      "id": "T097",
+      "key": "release",
+      "text": "Using approved signing credentials, archive the unsandboxed Developer ID app and independently sandboxed signed worker/dependencies, retaining Hardened Runtime, notarize/staple and test installed artifact on advertised matrix, with connectivity/asset prerequisites disclosed rather than an offline guarantee; inspect slices/entitlements/verifier packaging and execute signed XPC/permission/cancel/privacy smoke tests; block missing signing/hardware rather than waive checks in `Documentation/ReleaseEvidence.md`, `Documentation/Acceptance/InstalledArtifact.md`. Depends: T096.",
+      "paths": [
+        "Documentation/ReleaseEvidence.md",
+        "Documentation/Acceptance/InstalledArtifact.md"
+      ],
+      "deps": [
+        "T096"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    },
+    {
+      "id": "T098",
+      "key": "close",
+      "text": "Run shared-scheme build, active non-waived tests and quickstart Q0-Q9/Q11/Q12 against exact release revision; record xcresult/archive/notarization/evidence hashes, each active FR/SC disposition, active gates and remaining blockers; accessibility failures/unrun checks are owner-waived and non-blocking, not PASS; mark delivery only on observed active-scope acceptance and preserve original fixture/source hashes in `Documentation/Acceptance/FinalReport.md`.",
+      "paths": [
+        "Documentation/Acceptance/FinalReport.md"
+      ],
+      "deps": [
+        "T097"
+      ],
+      "refs": [],
+      "parallel": false,
+      "kind": "gate",
+      "story": null
+    }
+  ],
+  "parallelWaves": {
+    "1": [
+      "T026",
+      "T027"
+    ],
+    "2": [
+      "T033",
+      "T034",
+      "T035",
+      "T036"
+    ],
+    "3": [
+      "T041",
+      "T042"
+    ],
+    "4": [
+      "T048",
+      "T049"
+    ],
+    "5": [
+      "T057",
+      "T058",
+      "T059",
+      "T060",
+      "T061",
+      "T062"
+    ],
+    "6": [
+      "T070",
+      "T071"
+    ],
+    "7": [
+      "T077",
+      "T078"
+    ],
+    "8": [
+      "T084",
+      "T085"
+    ]
+  },
+  "phaseEntry": "All stories require successful foundationExit; explicit per-task/story predecessors also apply",
+  "excluded": [
+    "US9",
+    "FR-038",
+    "FR-039",
+    "FR-040",
+    "Q10",
+    "PDF/A",
+    "cloud"
+  ],
+  "applicationVerification": "NOT RUN"
+}

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "qualificationState": "T005-static-accepted-E1-prototype-qualified",
+  "pdfium": {
+    "repository": "https://github.com/espresso3389/pdfium-xcframework",
+    "wrapperCommit": "e3b3cbd227d6b76b9a59ef60617a531b183ccaea",
+    "releaseTag": "v158.0.8125.0-20261029-150241-20261029-151327",
+    "asset": "PDFium-chromium-8125-20261029-151327.xcframework.zip",
+    "url": "https://github.com/espresso3389/pdfium-xcframework/releases/download/v158.0.8125.0-20261029-150241-20261029-151327/PDFium-chromium-8125-20261029-151327.xcframework.zip",
+    "sha256": "b7d5dd0f025f523fb8f770414e0345a16f977fc5916dc554e5c6334647a3ff9d",
+    "upstreamRelease": "chromium/8125",
+    "upstreamVersionFile": "158.0.8125.0",
+    "wrapperMetadataVersion": "144.0.8125.0",
+    "metadataMismatchExplanation": "Pinned wrapper build.sh defaults VERSION to 144.0.<chromium>.0 even when the upstream release version is 158; candidate arm64 file-backed sections match the checksum-verified non-V8 upstream artifact. Do not relabel the wrapper metadata or claim reproducible-build attestation.",
+    "upstreamMacArm64Asset": "pdfium-mac-arm64.tgz",
+    "upstreamMacArm64SHA256": "4939bd935ac83ddc09a3a4f038bc43a19cea1660316a3667f26cb07a070e139d",
+    "upstreamGNArgs": {"pdf_enable_v8": false, "pdf_enable_xfa": false, "target_cpu": "arm64", "target_os": "mac"},
+    "upstreamMinimumOS": "13.0",
+    "candidateRewrittenMinimumOS": "10.15",
+    "candidateRewrittenSDK": "16.0",
+    "loadCommandCaveat": "Wrapper rewrites LC_BUILD_VERSION and install name without recompiling; do not advertise its 10.15 minimum as a tested capability. App minimum remains 27.0.",
+    "binaryInspectionTool": "RunCodeSnippet in canonical LDUPdfDependencyAudit development-only target; candidate not loaded",
+    "requiredExportInventoryPassed": true,
+    "staticEvidence": "Documentation/Evidence/T005/resume12-static-audit.json",
+    "publicHeadersExactMatchUpstream": 22,
+    "allExportNamesExactMatchUpstream": 625,
+    "allUndefinedImportNamesExactMatchUpstream": 162,
+    "runtimeNetworkAndScriptBehavior": "E1 bounded signed-worker profile PASS: sandbox socket EPERM, six tested active-content classes refused, no execution callbacks; not universal action rejection or full Q11 privacy acceptance",
+    "linkedIntoApplicationOrWorker": true,
+    "notices": "Not present in wrapper archive; exact upstream root LICENSE and all 18 bundled notices retained in Dependencies/Notices/PDFium. Original inventory plus wrapper and ZIPFoundation notices has 21 files; all hashes rechecked."
+  },
+  "zipfoundation": {
+    "repository": "https://github.com/weichsel/ZIPFoundation",
+    "tag": "0.9.20",
+    "annotatedTagObject": "86fc841708997c5bce8545e23845125f4eb28493",
+    "commit": "22787ffb59de99e5dc1fbfe80b19c97a904ad48d",
+    "license": "MIT",
+    "licenseFile": "Dependencies/Notices/ZIPFoundation-LICENSE",
+    "manifest": "Documentation/Evidence/T005/zipfoundation-Package.swift",
+    "exactRevisionRecipe": "Dependencies/ZIPFoundation/Package.swift; canonical Xcode Package.resolved also pins this commit; product linked into worker only",
+    "macOSCompressionBackend": "System Compression framework selected by canImport(Compression); no external package dependency declared on macOS",
+    "strictConcurrencyIntegration": "E1 PASS: Archive/Entry used synchronously on serialized native lane; worker Swift6 complete strict concurrency; actual in-memory deflate/extract round trip",
+    "linkedIntoApplicationOrWorker": true
+  },
+  "gates": {
+    "T005": "PASS — static provenance/license/public API/build-option inspection accepted; independent read-only review deleg_f5085d67. Not runtime integration.",
+    "E1": "PASS for bounded T006 development prototype; signed clean runtime,15 native tests and independent produced-PDF consumers/render; Documentation/Qualification/E1.md and Documentation/Evidence/Resume16/",
+    "E2": "NOT RUN"
+  }
+}

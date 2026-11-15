@@ -1,0 +1,197 @@
+import Darwin
+import Foundation
+
+// App-only Save As new-copy candidate. Compilation/runtime verification UNRUN.
+nonisolated struct OutputVerifiedFileArtifact: Sendable {
+    let url: URL
+    let sha256: String
+    let byteCount: Int64
+    // Legacy producer correlation; a UUID certifies no bytes or format.
+    let verificationID: UUID
+}
+
+nonisolated struct OutputReplacementConsent: Sendable {
+    let transactionID: UUID
+    let destinationSelectionID: UUID
+    let expectedSource: FileAccessFingerprint
+}
+
+nonisolated enum OutputPublicationIntent: Sendable {
+    case newCopy
+    // Legacy carrier only: the publisher always rejects this intent.
+    case confirmedReplace(OutputReplacementConsent)
+}
+
+nonisolated struct OutputPublicationRequest: Sendable {
+    // Correlation only. Reusing an ID never authorizes overwriting or replay.
+    let transactionID: UUID
+    let source: FileAccessSelection
+    let expectedSource: FileAccessFingerprint
+    let destination: FileAccessSelection
+    let artifact: OutputVerifiedFileArtifact
+    let intent: OutputPublicationIntent
+}
+
+nonisolated struct OutputPublicationReceipt: Sendable, Equatable {
+    let transactionID: UUID
+    let outputSHA256: String
+    let byteCount: Int64
+    // Legacy receipt compatibility; always nil for new-copy saves.
+    let backupURL: URL?
+}
+
+/// One app-side new-copy save at a time, including across every suspension.
+/// No persisted publication state, replacement consent path or replay cache.
+actor OutputPublisher {
+    private let grants: FileGrantStore
+    private let scopeProvider: any FileAccessScopeProvider
+    private let files: OutputPublicationFiles
+    private let ioObserver: any FileAccessIOObserver
+    private let diagnostics: any OutputPublicationDiagnosticSink
+    private var busy = false
+
+    init(grants: FileGrantStore, scopeProvider: any FileAccessScopeProvider = PlainLocalFileAccessProvider(),
+         privateWorkspaceURL: URL, ioObserver: any FileAccessIOObserver,
+         diagnostics: any OutputPublicationDiagnosticSink) {
+        self.grants = grants; self.scopeProvider = scopeProvider
+        files = OutputPublicationFiles(root: privateWorkspaceURL)
+        self.ioObserver = ioObserver; self.diagnostics = diagnostics
+    }
+
+    func publish(_ request: OutputPublicationRequest) async throws -> OutputPublicationReceipt {
+        guard !busy else {
+            await emit(request.transactionID, .resourceLimit)
+            throw OperationError(code: .resourceLimit)
+        }
+        busy = true
+        defer { busy = false }
+        var leases: [FileAccessResolvedSelection] = []
+        let result: Result<OutputPublicationReceipt, OperationError>
+        do { result = .success(try await perform(request, leases: &leases)) }
+        catch { result = .failure(Self.mapped(error)) }
+        for lease in leases.reversed() { await scopeProvider.stopAccessing(lease) }
+        if case .failure(let failure) = result { await emit(request.transactionID, failure.code) }
+        return try result.get()
+    }
+
+    private func perform(_ request: OutputPublicationRequest,
+                         leases: inout [FileAccessResolvedSelection]) async throws -> OutputPublicationReceipt {
+        try Self.admit(request) // Reject legacy replacement BEFORE any access or write.
+        // Retain the accepted selected-source admission and its 512 MiB bound.
+        let observed = try await grants.readSnapshot(for: request.source, operationID: request.transactionID).fingerprint
+        guard observed == request.expectedSource else { throw OperationError(code: .sourceChanged) }
+        let source = try await acquire(request.source)
+        if scopeProvider.requiresSecurityScope { leases.append(source) }
+        let destination = try await acquire(request.destination)
+        if scopeProvider.requiresSecurityScope { leases.append(destination) }
+        var stage: OutputPublicationStage?
+        var committed = false
+        do {
+            try await checkpoint(.beforeSourceRead, request.transactionID)
+            try await files.validateSource(source.url, expected: request.expectedSource)
+            try await files.validateDestination(destination.url, source: source.url)
+            try await checkpoint(.beforeStageWrite, request.transactionID)
+            let ready = try await files.stage(request.artifact, destination: destination.url)
+            stage = ready
+            try await checkpoint(.afterStageWrite, request.transactionID)
+            try await checkpoint(.beforeAtomicPublish, request.transactionID)
+            // Native lane rechecks source, candidate and collision inside coordination.
+            // This returns ONLY after rename + both directory barriers + FD closes.
+            try await files.commit(ready, source: source.url, expectedSource: request.expectedSource,
+                                   destination: destination.url)
+            committed = true
+            // Cancellation after durable publication cannot undo an actual copy.
+            try await observeCommitted(.afterAtomicPublishBeforeReceipt, request.transactionID)
+            try await observeCommitted(.beforeDestinationReadback, request.transactionID)
+            try await files.verifyPublished(destination.url, expected: ready.fingerprint)
+            try await files.removeStage(ready)
+            stage = nil
+            return OutputPublicationReceipt(transactionID: request.transactionID,
+                outputSHA256: ready.fingerprint.sha256, byteCount: ready.fingerprint.byteCount, backupURL: nil)
+        } catch {
+            // Only the current call's owned temp is removed, never the input artifact
+            // or a selected user file. Cleanup and close failures remain uncertain.
+            if let stage { try await files.removeStage(stage) }
+            if committed { throw OperationError(code: .recoveryRequired) }
+            throw error
+        }
+    }
+
+    private func acquire(_ selection: FileAccessSelection) async throws -> FileAccessResolvedSelection {
+        try Task.checkCancellation()
+        let resolved = try await scopeProvider.resolve(selection)
+        guard resolved.selectionID == selection.id else { throw OperationError(code: .permissionDenied) }
+        guard !resolved.isStale else { throw OperationError(code: .accessRevoked) }
+        guard resolved.url.isFileURL, resolved.url.path.hasPrefix("/"),
+              !resolved.url.pathComponents.contains(".."), !resolved.url.path.contains("\u{0000}") else {
+            throw OperationError(code: .permissionDenied)
+        }
+        try Task.checkCancellation()
+        if !scopeProvider.requiresSecurityScope {
+            guard selection.bookmark.isEmpty, resolved.url == selection.selectedURL else {
+                throw OperationError(code: .permissionDenied)
+            }
+        } else {
+            guard try await scopeProvider.startAccessing(resolved) else { throw OperationError(code: .permissionDenied) }
+        }
+        // Only a real required scope start transfers a stop obligation.
+        return resolved
+    }
+
+    private func checkpoint(_ point: FileAccessIOCheckpoint, _ id: UUID) async throws {
+        try Task.checkCancellation()
+        try await ioObserver.reached(point, operationID: id)
+        try Task.checkCancellation()
+    }
+
+    private func observeCommitted(_ point: FileAccessIOCheckpoint, _ id: UUID) async throws {
+        do { try await ioObserver.reached(point, operationID: id) }
+        catch is CancellationError {} // Still verify actual bytes; never rerun publication.
+        catch { throw OperationError(code: .recoveryRequired) }
+    }
+
+    private static func admit(_ request: OutputPublicationRequest) throws {
+        guard case .newCopy = request.intent else { throw OperationError(code: .unsupportedContent) }
+        guard request.source.role == .sourceRead, request.destination.role == .outputWrite,
+              request.source.id != request.destination.id,
+              (!request.source.bookmark.isEmpty || request.source.selectedURL != nil),
+              (!request.destination.bookmark.isEmpty || request.destination.selectedURL != nil) else {
+            throw OperationError(code: .permissionDenied)
+        }
+        try FoundationValueAdmission.hash(request.expectedSource.sha256)
+        guard request.expectedSource.byteCount >= 0 else { throw OperationError(code: .sourceChanged) }
+    }
+
+    private func emit(_ id: UUID, _ code: OperationErrorCode) async {
+        await diagnostics.emit(RedactedDiagnostic(operationID: id, code: code))
+    }
+
+    private static func mapped(_ error: any Error) -> OperationError {
+        if let error = error as? OperationError { return error }
+        if error is CancellationError { return OperationError(code: .cancelled) }
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain {
+            switch Int32(ns.code) {
+            case EACCES, EPERM, EBADF: return OperationError(code: .accessRevoked)
+            case ENOSPC, EDQUOT: return OperationError(code: .diskFull)
+            case ENODEV, ENXIO, EXDEV, EROFS: return OperationError(code: .destinationUnavailable)
+            case EEXIST, ENOTEMPTY, ELOOP: return OperationError(code: .nameCollision)
+            case ENOENT, ESTALE: return OperationError(code: .accessRevoked)
+            case ECANCELED: return OperationError(code: .cancelled)
+            case EMFILE, ENFILE, ENOMEM, EFBIG, EOVERFLOW: return OperationError(code: .resourceLimit)
+            default: break
+            }
+        }
+        if ns.domain == NSCocoaErrorDomain {
+            switch ns.code {
+            case NSFileReadNoPermissionError, NSFileWriteNoPermissionError: return OperationError(code: .accessRevoked)
+            case NSFileWriteOutOfSpaceError: return OperationError(code: .diskFull)
+            case NSFileWriteFileExistsError: return OperationError(code: .nameCollision)
+            case NSUserCancelledError: return OperationError(code: .cancelled)
+            default: break
+            }
+        }
+        return OperationError(code: .providerUnavailable)
+    }
+}
+

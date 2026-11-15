@@ -1,0 +1,60 @@
+{
+  "status": "candidate-not-yet-accepted",
+  "qpdf": {
+    "version": "12.4.2",
+    "source": "https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2.tar.gz",
+    "sourceSHA256": "8a58af5b6141319287c1883bec8bd1bd545b7567b7fc5e6ce5d25a1c85f36397",
+    "build": "static, Release, arm64, macOS 27.0, native crypto provider only (OpenSSL/GnuTLS OFF); see build-qpdf-native-crypto.sh",
+    "license": "Apache-2.0 (+ embedded sphlib MIT and public-domain Rijndael per NOTICE)",
+    "jpegHeadersUsedAtBuild": "Homebrew jpeg-turbo 3.2.0 (/opt/homebrew/include); CMake ignored the explicit JPEG path settings, so the build is not hermetic"
+  },
+  "jpeg": {
+    "version": "libjpeg-turbo 3.2.0 (existing host static archive, unmodified)",
+    "license": "IJG + BSD-3-Clause + zlib",
+    "requiredAttribution": "This software is based in part on the work of the Independent JPEG Group."
+  },
+  "systemLibraries": [
+    "libz",
+    "libc++"
+  ],
+  "removed": "OpenSSL libcrypto (no longer linked; removed socket/dlopen imports from the worker)",
+  "artifacts": [
+    {
+      "path": "Dependencies/StructuralPDFCandidate/Notices/jpeg-LICENSE.md",
+      "sha256": "ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579",
+      "bytes": 6077
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/Notices/jpeg-README.ijg",
+      "sha256": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6",
+      "bytes": 12799
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/Notices/qpdf-LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/Notices/qpdf-NOTICE.md",
+      "sha256": "b207f65a9e5491195ded63b2941199b19a4d30148871f2742c88eae7bfc513a6",
+      "bytes": 2729
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/build-qpdf-native-crypto.sh",
+      "sha256": "19c8717d6af40c43dcea35b4a97ad31eaa015ae94f2579ffd40e80aad25fd0cd",
+      "bytes": 1975
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/lib/libjpeg.a",
+      "sha256": "f6379035aa1961db573f5b429d09f32ca90826d3becd5cfc8620575a24e4f1c4",
+      "bytes": 591784
+    },
+    {
+      "path": "Dependencies/StructuralPDFCandidate/lib/libqpdf.a",
+      "sha256": "8ae805f88c7e1803429daf8146d3dae132d0ceecefbeacd31ee471f74cd522e6",
+      "bytes": 6999672
+    }
+  ],
+  "headersTreeSHA256": "d81d24e0f2ff299e59562b1d8dffcb0822e1a3e780252b4ef863259b83935d6d",
+  "hostPackagesChanged": false
+}

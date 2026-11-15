@@ -1,0 +1,834 @@
+import Darwin
+import Foundation
+import Synchronization
+
+/// Operation ownership reuses the existing process lane and watchdog. Each
+/// connection can abandon its own job; it cannot cancel another connection.
+nonisolated final class FoundationStageService: Sendable {
+    private nonisolated struct State {
+        var abandoned = false; var job: FoundationStageJob?
+        #if DEBUG
+        var armed: (UUID, FoundationQualificationMode)?
+        var lastProbe: FoundationStageProbe?
+        #endif
+    }
+    private let state = Mutex(State())
+    // The shipping client retires each RPC connection. Keep the bounded value-only
+    // result cache with this existing service, on the sole serialized native lane,
+    // so a subsequent connection can step a result. No SDK object is retained.
+    private static let readerQueries = ReaderQueryService()
+    func execute(_ bytes: Data, credential: Data?, sources: [FileHandle], stages: [FileHandle],
+                 reply: @escaping @Sendable (Data) -> Void) {
+        let request: FoundationStageRequest
+        do { request = try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes) }
+        catch {
+            _ = ReceiverCapabilities.close(sources + stages)
+            reply(Data()); return // Unadmitted: no fabricated correlation/clean acknowledgement.
+        }
+        #if DEBUG
+        let probe = state.withLock { s in
+            let mode = s.armed?.0 == request.transport.operation.operationID ? s.armed?.1 : nil
+            s.armed = nil
+            let probe = FoundationStageProbe(operationID: request.transport.operation.operationID, mode: mode)
+            s.lastProbe = probe
+            return probe
+        }
+        #endif
+        #if DEBUG
+        let kind = probe.mode?.operationKind(phase: request.phase) ?? .standard
+        #else
+        let kind = FoundationOperationKind.standard
+        #endif
+        let job = FoundationStageJob(request: request, kind: kind, credential: credential, sources: sources, stages: stages, readerQueries: Self.readerQueries,
+            complete: { [self] token, bytes in
+                state.withLock { if $0.job?.token == token { $0.job = nil } }
+                reply(bytes)
+            })
+        #if DEBUG
+        job.probe = probe
+        #endif
+        let admitted = state.withLock { s in
+            guard !s.abandoned, s.job == nil, NativeExecutionLane.reserve(job.token) else { return false }
+            s.job = job; return true
+        }
+        if admitted { job.start() } else { job.refuse() }
+    }
+    func abandon() {
+        let job = state.withLock { s in s.abandoned = true; return s.job }
+        job?.cancel()
+        #if DEBUG
+        state.withLock { $0.lastProbe }?.release()
+        #endif
+    }
+    #if DEBUG
+    /// Same per-connection control selector as descriptor qualification. This
+    /// one-slot seam cannot grant authority or modify the production v2 schema.
+    func control(_ operationID: String, action: String, reply: @escaping @Sendable (Data) -> Void) -> Bool {
+        guard action.hasPrefix("foundation-") else { return false }
+        guard let id = UUID(uuidString: operationID) else { reply(Data()); return true }
+        if action.hasPrefix("foundation-arm-"), let mode = FoundationQualificationMode(rawValue: String(action.dropFirst("foundation-arm-".count))) {
+            let armed = state.withLock { s in
+                guard !s.abandoned, s.job == nil, s.armed == nil else { return false }
+                s.armed = (id, mode); return true
+            }
+            reply(armed ? Data("true".utf8) : Data()); return true
+        }
+        let owned = state.withLock { s in (s.job, s.lastProbe?.operationID == id ? s.lastProbe : nil) }
+        guard let probe = owned.1 else { reply(Data("null".utf8)); return true }
+        if action == "foundation-cancel" { owned.0?.cancel() }
+        else if action == "foundation-release" { probe.release() }
+        else if action == "foundation-expire-watchdog" { owned.0?.expireForQualification(stale: false) }
+        else if action == "foundation-expire-stale-watchdog" { owned.0?.expireForQualification(stale: true) }
+        else if action != "foundation-observe" { reply(Data()); return true }
+        var observation = probe.observation()
+        if let job = owned.0 { job.observeWatchdog(&observation) }
+        reply((try? JSONEncoder().encode(observation)) ?? Data())
+        return true
+    }
+    #endif
+}
+
+private nonisolated struct FoundationStageProduct {
+    let bytes: Data?
+    let inspection: FoundationStageInspection
+    var readerQuery: ReaderQueryResult? = nil
+    var readerBookmarks: [ReaderBookmark]? = nil
+    var readerDescription: ReaderDocumentDescription? = nil
+    var readerRender: ReaderRenderResult? = nil
+    var textEditing: T033TextResult? = nil
+    var imageElement: ContentElement? = nil
+    var imageExtraction: ImageExtractionArtifact? = nil
+    var contentElements: [ContentElement]? = nil
+    var importedPresentations: [ImportedPresentationSelector]? = nil
+    #if DEBUG
+    var review: FoundationRedactionReview? = nil
+    var verification: FoundationRedactionVerification? = nil
+    #endif
+}
+
+private nonisolated final class FoundationStageJob: Sendable {
+    let token = UUID()
+    private let request: FoundationStageRequest
+    private let kind: FoundationOperationKind
+    private let readerQueries: ReaderQueryService
+    private let credential: Data?
+    private let sources: [FileHandle], stages: [FileHandle]
+    private let complete: @Sendable (UUID, Data) -> Void
+    private nonisolated struct State {
+        var cancelled = false; var cleaned = false
+        var deadline: FoundationOperationDeadline?
+        var watchdog: (any DispatchSourceTimer)?
+    }
+    private let state = Mutex(State())
+    init(request: FoundationStageRequest, kind: FoundationOperationKind, credential: Data?, sources: [FileHandle], stages: [FileHandle], readerQueries: ReaderQueryService,
+         complete: @escaping @Sendable (UUID, Data) -> Void) {
+        self.request = request; self.kind = kind; self.credential = credential
+        self.sources = sources; self.stages = stages; self.complete = complete; self.readerQueries = readerQueries
+    }
+    #if DEBUG
+    private let probeOwner = Mutex<FoundationStageProbe?>(nil)
+    var probe: FoundationStageProbe? {
+        get { probeOwner.withLock { $0 } }
+        set { probeOwner.withLock { $0 = newValue } }
+    }
+    #endif
+    func start() {
+        // Arm before dispatch: selected-source reads, parser work, runtime
+        // inventory and the entire cold Vision load all consume this budget.
+        state.withLock { s in
+            let now = DispatchTime.now().uptimeNanoseconds
+            s.deadline = FoundationOperationDeadline(token: token, kind: kind, now: now)
+            if s.cancelled { s.deadline?.cancel(now: now) }
+            installWatchdog(&s)
+        }
+        NativeExecutionLane.enqueue(token) { [self] in run() }
+    }
+    func cancel() {
+        state.withLock { s in
+            guard !s.cleaned, !s.cancelled else { return }
+            s.cancelled = true
+            s.deadline?.cancel(now: DispatchTime.now().uptimeNanoseconds)
+            if s.deadline != nil { installWatchdog(&s) }
+        }
+        #if DEBUG
+        probe?.cancel()
+        #endif
+    }
+    /// Replacing the operation-owned timer also retires its ticket. Cancelling
+    /// a DispatchSource alone cannot retract a callback already on its queue.
+    private func installWatchdog(_ s: inout State) {
+        guard let deadline = s.deadline, !s.cleaned else { return }
+        let ticket = deadline.ticket
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.setEventHandler { [self] in expire(ticket, now: DispatchTime.now().uptimeNanoseconds) }
+        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline.deadline))
+        timer.resume()
+        let old = s.watchdog; s.watchdog = timer; old?.cancel()
+    }
+    private func expire(_ ticket: FoundationOperationDeadline.Ticket, now: UInt64) {
+        state.withLock { s in
+            guard !s.cleaned, s.deadline?.ownsExpiration(ticket, now: now) == true else { return }
+            // Hold ownership until termination. Completion cannot release the
+            // native lane and start another job between this check and SIGKILL.
+            kill(getpid(), SIGKILL); _exit(74)
+        }
+    }
+    #if DEBUG
+    /// Inject the monotonic callback time, not a fake outcome. The same expiry
+    /// gate and actual process termination run without a 90-second test sleep.
+    func expireForQualification(stale: Bool) {
+        guard probe?.mode == .ocrUnresponsiveRecognition || probe?.mode == .redactionUnresponsive else { return }
+        let value = state.withLock { s -> (FoundationOperationDeadline.Ticket, UInt64)? in
+            guard let deadline = s.deadline else { return nil }
+            let ticket = stale ? FoundationOperationDeadline.Ticket(token: token, generation: 0) : deadline.ticket
+            // A stale injection is meaningful only after cancellation retired generation 0.
+            guard !stale || deadline.generation > 0 else { return nil }
+            return (ticket, deadline.deadline)
+        }
+        if let value { expire(value.0, now: value.1) }
+    }
+    func observeWatchdog(_ observation: inout FoundationQualificationObservation) {
+        state.withLock { s in
+            observation.watchdogKind = kind
+            observation.watchdogGeneration = s.deadline?.generation
+            observation.cancellationRequested = s.cancelled
+        }
+    }
+    #endif
+    func refuse() { finish(inspection: nil, stage: nil, error: OperationError(code: .resourceLimit), cleanRollback: true) }
+    private func safePoint() throws {
+        if state.withLock({ $0.cancelled }) { throw OperationError(code: .cancelled) }
+    }
+    private func run() {
+        var written = false
+        var stageBaseline: ReceiverCapabilities.Stamp?
+        do {
+            guard NativeExecutionLane.begin(token) else { throw OperationError(code: .verificationFailed) }
+            try safePoint()
+            try request.validate()
+            guard sources.count == 1, stages.count == (request.phase.requiresStage ? 1 : 0) else {
+                throw OperationError(code: .verificationFailed)
+            }
+            let before: ReceiverCapabilities.Stamp
+            if request.phase.requiresStage {
+                let admission = try ReceiverCapabilities.admit(request.transport, sources: sources, stages: stages)
+                before = admission.0[0]; stageBaseline = admission.1
+            } else {
+                before = try ReceiverCapabilities.stamp(sources[0])
+                guard before.links == 1, before.identity == request.transport.sources[0].identity.resourceIdentifier,
+                      before.size == request.transport.sources[0].byteCount else { throw OperationError(code: .sourceChanged) }
+            }
+            let (bytes, _) = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+            let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
+            // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
+            let product: FoundationStageProduct = try autoreleasepool {
+                if request.phase.isTextStage {
+                    guard let options = request.textEditing else { throw OperationError(code: .unsupportedContent) }
+                    #if DEBUG
+                    defer { probe?.balancedNative() }
+                    let textLoss: Int
+                    switch probe?.mode {
+                    case .t033LoseMetadata: textLoss = 1
+                    case .t033LoseImage: textLoss = 2
+                    case .t033ActualTextLoss: textLoss = 3
+                    case .t033CMapLoss: textLoss = 4
+                    case .t033GlyphLoss: textLoss = 5
+                    case .t033RawXObjectAddition: textLoss = 6
+                    case .t033RawWidthLoss: textLoss = 7
+                    case .t033RawPositionLoss: textLoss = 8
+                    case .t033FinalWidthLoss: textLoss = 9
+                    case .t033FinalPositionLoss: textLoss = 10
+                    default: textLoss = 0
+                    }
+                    let edited = try TextEditingService.executeForQualification(request, bytes: bytes,
+                        options: options, credential: secret, safePoint: safePoint,
+                        nativeEntered: { [self] in probe?.enteredNative() },
+                        candidateTransform: { [self] candidate in
+                            // Exact producer bytes, before any existing loss injection.
+                            probe?.recordReader(candidate)
+                            switch probe?.mode {
+                            case .t033LoseFont, .t033LoseAnnotation, .t033LoseForm, .t033KeepOldText:
+                                guard let mode = probe?.mode else { throw OperationError(code: .verificationFailed) }
+                                return try T033QualificationLoss.perturb(candidate, source: bytes, mode: mode.rawValue)
+                            default: return candidate
+                            }
+                        }, rawConservationLoss: textLoss)
+                    #else
+                    let edited = try TextEditingService.execute(request, bytes: bytes,
+                        options: options, credential: secret, safePoint: safePoint)
+                    #endif
+                    var result = FoundationStageProduct(bytes: edited.bytes, inspection: edited.inspection)
+                    result.textEditing = edited.result
+                    return result
+                }
+                if request.phase.isImageStage {
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                    #if DEBUG
+                    // Balance failures too; the candidate's drained callback is
+                    // success-only, so this existing job owns the single defer.
+                    defer { probe?.balancedNative() }
+                    let entered: (() -> Void)? = { [self] in probe?.enteredNative() }
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let entered: (() -> Void)? = nil
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    #if DEBUG
+                    let imageRawConservationLoss = probe?.mode == .t034RawXObjectAddition ? 6 : 0
+                    #else
+                    let imageRawConservationLoss = 0
+                    #endif
+                    let edited = try ImageEditingService.execute(request.transport.operation,
+                        source: request.transport.sources[0], bytes: bytes, manifest: request.manifest,
+                        inspection: inspected, resources: request.imageResources ?? [],
+                        extractionDestinationID: request.imageExtractionDestinationID,
+                        consent: request.consent?.ephemeral, safePoint: safePoint, nativeEntered: entered,
+                        captureCandidate: capture, rawConservationLoss: imageRawConservationLoss)
+                    var result = FoundationStageProduct(bytes: edited.bytes, inspection: inspected)
+                    result.imageElement = edited.element; result.imageExtraction = edited.extraction
+                    return result
+                }
+                if request.phase.isLinkAttachmentStage {
+                    // Fresh preflight of ORIGINAL bytes; never a round-trip first.
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                    if request.phase == .contentInspect {
+                        let elements = try LinkAttachmentService.inspect(bytes,
+                            operation: request.transport.operation, source: request.transport.sources[0],
+                            manifest: request.manifest, inspection: inspected, safePoint: safePoint)
+                        var result = FoundationStageProduct(bytes: nil, inspection: inspected)
+                        result.contentElements = elements
+                        return result
+                    }
+                    #if DEBUG
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    #if DEBUG
+                    let sdkIDLoss: Int
+                    switch probe?.mode {
+                    case .t035RawIDFirstLoss: sdkIDLoss = 1
+                    case .t035RawIDRemoval: sdkIDLoss = 2
+                    case .t035RawIDUnrelatedPair: sdkIDLoss = 3
+                    case .t035RawIDEqualForgery: sdkIDLoss = 4
+                    default: sdkIDLoss = 0
+                    }
+                    #else
+                    let sdkIDLoss = 0
+                    #endif
+                    let edited = try LinkAttachmentService.mutate(bytes,
+                        operation: request.transport.operation, source: request.transport.sources[0],
+                        manifest: request.manifest, inspection: inspected,
+                        resources: request.linkAttachmentResources ?? [],
+                        consent: request.consent?.ephemeral, captureCandidate: capture, rawIDLoss: sdkIDLoss, safePoint: safePoint)
+                    return FoundationStageProduct(bytes: edited.bytes, inspection: inspected)
+                }
+                if request.phase == .presentationInspect {
+                    #if DEBUG
+                    probe?.enteredNative()
+                    defer { probe?.balancedNative() }
+                    #endif
+                    let observed = try PresentationService.inspectImported(bytes, request: request, credential: secret, safePoint: safePoint)
+                    var result = FoundationStageProduct(bytes: nil, inspection: observed.0)
+                    result.importedPresentations = observed.1
+                    return result
+                }
+                if request.phase == .presentationEdit {
+                    #if DEBUG
+                    // This is the existing service checkpoint; it is not a
+                    // claim that a live PDFium document is held at this pause.
+                    probe?.enteredNative()
+                    defer { probe?.balancedNative() }
+                    let edited: PresentationService.Product
+                    let fault: PresentationService.QualificationFault?
+                    switch probe?.mode {
+                    case .presentationPayloadLoss: fault = .payloadLoss
+                    case .presentationUnselectedLoss: fault = .unselectedLoss
+                    case .presentationMissingTargetOpacity: fault = .missingTargetOpacity
+                    case .presentationWrongTargetOpacity: fault = .wrongTargetOpacity
+                    case .presentationSelectedRetainedLoss: fault = .selectedRetainedLoss
+                    case .presentationRawMetadataLoss: fault = .rawMetadataLoss
+                    case .presentationRawPaintLoss: fault = .rawPaintLoss
+                    case .presentationRawFontLoss: fault = .rawFontLoss
+                    case .presentationRawImageLoss: fault = .rawImageLoss
+                    case .presentationFinalTrailerLoss: fault = .finalTrailerLoss
+                    default: fault = nil
+                    }
+                    if let fault {
+                        edited = try PresentationService.qualify(bytes, request: request, credential: secret,
+                            fault: fault, safePoint: safePoint)
+                    } else {
+                        edited = try PresentationService.captureForQualification(bytes, request: request, credential: secret,
+                            safePoint: safePoint,
+                            captureCandidate: { [self] in probe?.recordReader($0) })
+                    }
+                    #else
+                    let edited = try PresentationService.run(bytes, request: request, credential: secret, safePoint: safePoint)
+                    #endif
+                    return FoundationStageProduct(bytes: edited.bytes, inspection: edited.inspection)
+                }
+                if request.phase == .readerInspect || request.phase == .readerQuery || request.phase == .readerBookmark || request.phase == .readerRender {
+                    #if DEBUG
+                    probe?.enteredNative()
+                    defer { probe?.balancedNative() }
+                    #endif
+                    let described = try PDFEngine.describeReader(bytes, request: request, credential: secret, safePoint: safePoint)
+                    if request.phase == .readerRender {
+                        guard let render = request.readerRender else { throw OperationError(code: .unsupportedContent) }
+                        // Viewing is allowed without copy privileges. Text is a separate explicit request.
+                        if render.includeText {
+                            try PermissionAuthorizer.authorize(.copy, request: request.transport.operation,
+                                source: request.transport.sources[0], inspection: described.0.policy)
+                        }
+                        guard !described.0.permissions.locked else { throw OperationError(code: .passwordRequired) }
+                        NativeExecutionLane.rendered(token)
+                        #if DEBUG
+                        let rendered = try readerQueries.render(request, bytes: bytes, credential: secret, safePoint: safePoint,
+                            captureDisplay: { [self] in probe?.recordReader($0) })
+                        #else
+                        let rendered = try readerQueries.render(request, bytes: bytes, credential: secret, safePoint: safePoint)
+                        #endif
+                        var value = FoundationStageProduct(bytes: rendered.0, inspection: described.0)
+                        value.readerRender = rendered.1
+                        return value
+                    }
+                    let needsOutlines: Bool
+                    if request.phase == .readerQuery {
+                        if case .reader(.navigateBookmark) = request.transport.operation.command { needsOutlines = true }
+                        else { needsOutlines = false }
+                    } else { needsOutlines = request.phase == .readerInspect }
+                    if request.phase == .readerQuery, needsOutlines, request.readerBookmarks == nil {
+                        throw OperationError(code: .revisionConflict)
+                    }
+                    // request.validate has already applied the closed, bounded
+                    // side-map grammar. Ordinary queries do not consume it.
+                    let outlines = needsOutlines ? try BookmarkService.inspect(bytes, manifest: described.1.manifest,
+                        knownBookmarks: request.readerBookmarks ?? [], safePoint: safePoint) : []
+                    try ReaderWireAdmission.bookmarks(outlines, manifest: described.1.manifest)
+                    if request.phase == .readerInspect {
+                        var value = FoundationStageProduct(bytes: nil, inspection: described.0)
+                        value.readerDescription = described.1; value.readerBookmarks = outlines
+                        return value
+                    }
+                    if request.phase == .readerQuery {
+                        switch request.transport.operation.command {
+                        case .reader(.search), .reader(.step):
+                            // Authored restrictions apply even when PDFKit grants
+                            // an authenticated owner broader native privileges.
+                            try PermissionAuthorizer.authorize(.copy, request: request.transport.operation,
+                                source: request.transport.sources[0], inspection: described.0.policy)
+                        default: break
+                        }
+                        let result = try readerQueries.execute(request.transport.operation, bytes: bytes,
+                            manifest: described.1.manifest, bookmarks: outlines, credential: secret, safePoint: safePoint)
+                        try result.validate(for: request)
+                        // Frozen query producer binds hits to the exact source
+                        // hash and uses the first hit's upper-left as its anchor.
+                        // Keep non-nil successful search anchors admissible.
+                        for hit in result.matches {
+                            let fingerprint = ReceiverCapabilities.hash(Data((request.transport.sources[0].revision.contentHash + ":"
+                                + request.transport.operation.sessionID.rawValue.uuidString + ":"
+                                + request.transport.operation.expectedRevisionID.rawValue.uuidString + ":" + hit.pageID.rawValue.uuidString).utf8))
+                            guard hit.contentFingerprint == fingerprint else { throw OperationError(code: .verificationFailed) }
+                        }
+                        if case .reader(.search) = request.transport.operation.command {
+                            let firstAnchor = result.matches.first.flatMap { hit in
+                                hit.boundingQuads.first.map { ReaderAnchor(pageID: hit.pageID, point: $0.upperLeft) }
+                            }
+                            guard result.anchor == firstAnchor else { throw OperationError(code: .verificationFailed) }
+                        }
+                        var value = FoundationStageProduct(bytes: nil, inspection: described.0)
+                        value.readerQuery = result; return value
+                    }
+                    // Actual signature/edit preflight precedes the producer. The
+                    // immutable descriptor bytes and canonical request bind both
+                    // independently parsed trees before any stage can be written.
+                    try PermissionAuthorizer.authorize(.edit, request: request.transport.operation,
+                        source: request.transport.sources[0], inspection: described.0.policy)
+                    guard described.0.signatureCount == 0,
+                          described.0.certificationPermissions.allSatisfy({ $0 == 0 }) else {
+                        throw OperationError(code: .permissionDenied)
+                    }
+                    guard let known = request.readerBookmarks else { throw OperationError(code: .revisionConflict) }
+                    #if DEBUG
+                    let normalize = probe?.mode != .numericEquivalent
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let normalize = true
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    var produced = try BookmarkService.mutate(request, bytes: bytes,
+                        normalizeOutlineLinks: normalize, captureSerialized: capture, safePoint: safePoint)
+                    #if DEBUG
+                    produced = try ReaderBookmarkVerifier.perturbForQualification(produced, mode: probe?.mode)
+                    #endif
+                    let candidate = produced.bytes
+                    let verified = try ReaderBookmarkVerifier.verify(source: bytes, candidate: candidate,
+                        request: request, returnedBookmarks: produced.bookmarks, baseline: described.0, safePoint: safePoint)
+                    try safePoint()
+                    var value = FoundationStageProduct(bytes: candidate, inspection: described.0)
+                    value.readerBookmarks = verified
+                    return value
+                }
+                if request.phase == .inspect {
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                    #if DEBUG
+                    if probe?.mode == .ocrInventory {
+                        let report = try OCRPrototype.evidence(OCRPrototype.inventory())
+                        probe?.recordOCR(report)
+                    }
+                    if let mode = probe?.mode, mode.isComparator {
+                        let matches = try PDFEngine.exerciseComparatorForQualification(mode, diagnostic: { [self] in probe?.diagnose($0, $1) })
+                        probe?.comparator(matches)
+                        if !matches { throw OperationError(code: .fidelityRequiresReview) }
+                    }
+                    #endif
+                    return FoundationStageProduct(bytes: nil, inspection: inspected)
+                }
+                #if DEBUG
+                if request.redaction != nil {
+                    // Native inspection is of ORIGINAL descriptor bytes. No roundTrip/resave.
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                    try PermissionAuthorizer.authorize(.edit, request: request.transport.operation,
+                        source: request.transport.sources[0], inspection: inspected.policy)
+                    try PermissionAuthorizer.authorize(.copy, request: request.transport.operation,
+                        source: request.transport.sources[0], inspection: inspected.policy)
+                    guard !inspected.permissions.encrypted, inspected.signatureCount == 0,
+                          inspected.certificationPermissions.allSatisfy({ $0 == 0 }) else {
+                        throw OperationError(code: .permissionDenied)
+                    }
+                    probe?.enteredNative()
+                    defer { probe?.balancedNative() }
+                    let independent = try RedactionPrototypeTransport.independentRequest(request)
+                    if request.phase == .redactionPrepare {
+                        let review = try RedactionPrototypeTransport.prepare(bytes, request: independent, safePoint: safePoint)
+                        var value = FoundationStageProduct(bytes: nil, inspection: inspected)
+                        value.review = review; return value
+                    }
+                    guard let payload = request.redaction else { throw OperationError(code: .unsupportedContent) }
+                    let applied = try RedactionPrototypeTransport.apply(bytes, request: independent,
+                        review: payload.review, consent: payload.consent, safePoint: safePoint,
+                        mode: probe?.mode, checkpoint: { [self] verified in probe?.redactionCheckpoint(verified: verified) })
+                    try safePoint()
+                    var value = FoundationStageProduct(bytes: applied.candidate.pdf, inspection: inspected)
+                    value.review = applied.review; value.verification = applied.verification
+                    return value
+                }
+                if let mode = probe?.mode, ["editText", "editSubset", "editImage", "editStaleHandle", "editLoseUntouchedImage"].contains(mode.rawValue) {
+                    let edited = try ContentEditProbeStage.run(bytes, request: request, credential: secret,
+                        mode: mode, safePoint: safePoint,
+                        diagnostic: { [self] in probe?.diagnose($0, $1) })
+                    return FoundationStageProduct(bytes: edited.0, inspection: edited.1)
+                }
+                if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr") {
+                    try OCRPrototype.admitSourceSubset(bytes)
+                }
+                let result: (Data, FoundationStageInspection)
+                if probe?.mode == .platformSelectedFlatten {
+                    // Authenticate/authorize the exact selected source before the
+                    // intentional structural transition. Do not first resave its
+                    // AP/font graph through PDFium/PDFKit. Ordinary modes retain
+                    // their complete original round-trip path below.
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                    try PermissionAuthorizer.authorize(.edit, request: request.transport.operation,
+                        source: request.transport.sources[0], inspection: inspected.policy,
+                        consent: request.consent?.ephemeral)
+                    guard inspected.certificationPermissions.allSatisfy({ $0 == 0 }) else {
+                        throw OperationError(code: .permissionDenied)
+                    }
+                    try safePoint()
+                    let flattened = try PDFKitStage.flattenSelectedForQualification(bytes)
+                    try safePoint()
+                    let original = request.transport.sources[0]
+                    let hash = ReceiverCapabilities.hash(flattened)
+                    let binding = RevisionBinding(revisionID: original.revision.revisionID, contentHash: hash)
+                    let source = WorkerSourceDescriptor(operationID: original.operationID, sessionID: original.sessionID,
+                        revision: binding, identity: SourceIdentity(resourceIdentifier: original.identity.resourceIdentifier,
+                            contentHash: hash), byteCount: Int64(flattened.count))
+                    let transport = WorkerTransportRequest(schemaVersion: request.transport.schemaVersion,
+                        operation: request.transport.operation, sources: [source], stage: request.transport.stage)
+                    let next = FoundationStageRequest(transport: transport, manifest: request.manifest, phase: .roundTrip)
+                    // Both subsequent adapters still run their unchanged strict
+                    // preservation/comparator gates. Structural readback alone
+                    // is never an independent qualification receipt.
+                    let checked = try PDFEngine.roundTrip(flattened, request: next, credential: nil, safePoint: safePoint,
+                        nativeEntered: { [self] in probe?.enteredNative() }, nativeDrained: { [self] in probe?.balancedNative() },
+                        diagnostic: { [self] in probe?.diagnose($0, $1) })
+                    result = (checked.0, inspected)
+                } else {
+                    result = try PDFEngine.roundTrip(bytes, request: request, credential: secret, safePoint: safePoint,
+                    nativeEntered: { [self] in probe?.enteredNative() }, nativeDrained: { [self] in probe?.balancedNative() },
+                    diagnostic: { [self] in probe?.diagnose($0, $1) },
+                    transform: { [self] in try PDFEngine.injectLossForQualification($0, mode: probe?.mode, credential: secret) })
+                }
+                #else
+                let result = try PDFEngine.roundTrip(bytes, request: request, credential: secret, safePoint: safePoint)
+                #endif
+                #if DEBUG
+                if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr") {
+                    guard result.1.permissions.canCopy else { throw OperationError(code: .permissionDenied) }
+                    let output = try OCRPrototype.run(result.0, mode: mode.rawValue,
+                        indices: request.regenerationIndices, safePoint: safePoint,
+                        progress: { [self] in probe?.progressOCR($0) },
+                        didRecognize: { [self] in probe?.afterOCRRecognition() }, record: { [self] in probe?.recordOCR($0) })
+                    return FoundationStageProduct(bytes: output, inspection: result.1)
+                }
+                #endif
+                return FoundationStageProduct(bytes: result.0, inspection: result.1)
+            }
+            if request.phase.isEditingStage {
+                guard (product.bytes != nil) == request.phase.requiresStage else { throw OperationError(code: .verificationFailed) }
+                if let artifact = product.imageExtraction {
+                    guard request.phase == .imageExtract, let output = product.bytes,
+                          output.count == artifact.byteCount, ReceiverCapabilities.hash(output) == artifact.sha256 else {
+                        throw OperationError(code: .verificationFailed)
+                    }
+                    // The service independently ImageIO-decodes intrinsic pixels.
+                    // Keep format/actual private bytes correlated at this boundary too.
+                    let signature = artifact.format == .png ? Data([137, 80, 78, 71, 13, 10, 26, 10]) : Data([255, 216, 255])
+                    guard output.starts(with: signature) else { throw OperationError(code: .verificationFailed) }
+                }
+            }
+            try safePoint()
+            _ = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+            var receipt: WorkerStageReceipt?
+            if let output = product.bytes, let stageBaseline {
+                receipt = try ReceiverCapabilities.write(output, to: stages[0], baseline: stageBaseline,
+                    limit: request.transport.stage.byteLimit, safePoint: safePoint, didWrite: {
+                        written = true
+                        #if DEBUG
+                        probe?.afterWrite()
+                        #endif
+                    })
+                guard fsync(stages[0].fileDescriptor) == 0 else { throw OperationError(code: .verificationFailed) }
+                _ = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+            }
+            #if DEBUG
+            if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
+            #endif
+            if request.phase.isEditingStage { try validateEditingProduct(product, receipt: receipt) }
+            try safePoint()
+            finish(inspection: product.inspection, stage: receipt, error: nil, cleanRollback: true, product: product)
+        } catch {
+            #if DEBUG
+            if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr") {
+                probe?.refuseOCR(mode: mode.rawValue, cancelled: (error as? OperationError)?.code == .cancelled)
+            }
+            #endif
+            var rollback = true
+            if written, let baseline = stageBaseline, let stage = stages.first {
+                do {
+                    #if DEBUG
+                    probe?.beforeRollback()
+                    #endif
+                    let actual = try ReceiverCapabilities.stamp(stage)
+                    guard actual.identity == baseline.identity, actual.links == 1 else { throw OperationError(code: .verificationFailed) }
+                    #if DEBUG
+                    probe?.attemptedRollback()
+                    #endif
+                    guard ftruncate(stage.fileDescriptor, 0) == 0, fsync(stage.fileDescriptor) == 0 else {
+                        throw OperationError(code: .verificationFailed)
+                    }
+                    let after = try ReceiverCapabilities.stamp(stage)
+                    guard after.identity == baseline.identity, after.size == 0 else { throw OperationError(code: .verificationFailed) }
+                } catch { rollback = false; NativeExecutionLane.poison() }
+            }
+            finish(inspection: nil, stage: nil, error: (error as? OperationError) ?? OperationError(code: .verificationFailed), cleanRollback: rollback)
+        }
+    }
+    private func validateEditingProduct(_ product: FoundationStageProduct, receipt: WorkerStageReceipt?) throws {
+        // Use the ACTUAL write receipt, never a producer-supplied dictionary or
+        // a fabricated close acknowledgement. Failure still reaches rollback.
+        var result = FoundationStageReply(operationID: request.transport.operation.operationID,
+            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+            stageID: request.transport.stage.stageID, inspection: product.inspection, stage: receipt, error: nil, cleanup: nil)
+        result.textEditing = product.textEditing; result.imageElement = product.imageElement
+        result.imageExtraction = product.imageExtraction; result.contentElements = product.contentElements
+        result.importedPresentations = product.importedPresentations
+        result.readerQuery = product.readerQuery; result.readerBookmarks = product.readerBookmarks
+        result.readerDescription = product.readerDescription; result.readerRender = product.readerRender
+        #if DEBUG
+        result.redactionReview = product.review; result.redactionVerification = product.verification
+        #endif
+        try result.validateEditingPayload(for: request)
+    }
+    private func finish(inspection: FoundationStageInspection?, stage: WorkerStageReceipt?, error: OperationError?, cleanRollback: Bool, product: FoundationStageProduct? = nil) {
+        #if DEBUG
+        probe?.beforeClose()
+        #endif
+        let closed = ReceiverCapabilities.close(sources + stages)
+        let clean = cleanRollback && closed.received == closed.closed
+        #if DEBUG
+        if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr"), !clean {
+            probe?.refuseOCR(mode: mode.rawValue, cancelled: false)
+        }
+        #endif
+        let deliver = state.withLock { s in
+            guard !s.cleaned else { return false }
+            s.cleaned = true; s.deadline?.finish()
+            s.watchdog?.cancel(); s.watchdog = nil
+            return true
+        }
+        guard deliver else { return }
+        NativeExecutionLane.end(token)
+        NativeExecutionLane.release(token)
+        let ack = clean ? FoundationStageCleanup(operationID: request.transport.operation.operationID,
+            stageID: request.transport.stage.stageID, received: closed.received, closed: closed.closed) : nil
+        #if DEBUG
+        var result = FoundationStageReply(operationID: request.transport.operation.operationID,
+            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+            stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
+            error: clean ? error : OperationError(code: .verificationFailed), cleanup: ack)
+        #else
+        var result = FoundationStageReply(operationID: request.transport.operation.operationID,
+            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+            stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
+            error: clean ? error : OperationError(code: .verificationFailed), cleanup: ack)
+        #endif
+        if clean, error == nil {
+            result.readerQuery = product?.readerQuery
+            result.readerBookmarks = product?.readerBookmarks
+            result.readerDescription = product?.readerDescription
+            result.readerRender = product?.readerRender
+            if request.phase.isTextStage { result.textEditing = product?.textEditing }
+            if request.phase == .imageInspect { result.imageElement = product?.imageElement }
+            if request.phase == .imageExtract { result.imageExtraction = product?.imageExtraction }
+            if request.phase == .contentInspect { result.contentElements = product?.contentElements }
+            if request.phase == .presentationInspect { result.importedPresentations = product?.importedPresentations }
+        }
+        #if DEBUG
+        if clean, error == nil {
+            result.redactionReview = product?.review
+            result.redactionVerification = product?.verification
+        }
+        if clean, error == nil, stage != nil { probe?.completedOCRStage() }
+        probe?.closed(closed.closed, clean: clean)
+        #endif
+        #if DEBUG
+        complete(token, (try? FoundationRedactionWire.bounded(result)) ?? Data())
+        #else
+        let encoded = try? JSONEncoder().encode(result)
+        complete(token, encoded.flatMap { $0.count <= WorkerTransportCodec.maximumWireBytes ? $0 : nil } ?? Data())
+        #endif
+        if !clean { NativeExecutionLane.poison(); _exit(74) }
+    }
+}
+
+#if DEBUG
+/// Bounded observability for the real job, using its existing lane/watchdog.
+/// Pauses model native/cleanup occupancy; they are not simulated OS failures.
+private nonisolated final class FoundationStageProbe: Sendable {
+    let operationID: UUID
+    let mode: FoundationQualificationMode?
+    private nonisolated struct State {
+        var phase = FoundationQualificationPhase.running
+        var released = false, cancelled = false
+        var nativeEntered = false, nativeBalanced = false, wrote = false, cleanupComplete = false
+        var rollbackAttempts = 0, closePasses = 0, closedHandles = 0
+        var comparatorMatched: Bool?
+        var diagnostics: [FoundationFidelityDiagnostic] = []
+        var ocrEvidence: Data?
+        var readerEvidence: Data?
+        var ocrProgress: FoundationOCRProgress?
+    }
+    private let state = Mutex(State())
+    private let barrier = DispatchSemaphore(value: 0)
+    init(operationID: UUID, mode: FoundationQualificationMode?) { self.operationID = operationID; self.mode = mode }
+    var forcesCleanupFailure: Bool {
+        guard let mode else { return false }
+        return [.beforeRollback, .beforeClose, .stallRollback, .stallClose].contains(mode)
+    }
+    private var stalls: Bool { mode == .stallRollback || mode == .stallClose || mode == .ocrUnresponsiveRecognition || mode == .redactionUnresponsive }
+    private func pause(_ phase: FoundationQualificationPhase) {
+        let held = state.withLock { s in
+            guard !s.released, !s.cancelled || stalls else { return false }
+            s.phase = phase; return true
+        }
+        if held { barrier.wait() } // The independent operation/cancellation watchdog remains armed.
+    }
+    func release() {
+        guard !stalls else { return } // Deliberate DEBUG fault; only existing watchdog may terminate it.
+        let signal = state.withLock { s in guard !s.released else { return false }; s.released = true; return true }
+        if signal { barrier.signal() }
+    }
+    func cancel() {
+        state.withLock { $0.cancelled = true }
+        if mode == .redactionBeforeVerifier || mode == .redactionAfterVerification || mode == .nativeEntered || mode == .afterWrite || mode == .ocrAfterRecognition || mode == .ocrBeforeRecognition || mode == .ocrAfterWrite { release() }
+    }
+    func enteredNative() {
+        state.withLock { $0.nativeEntered = true }
+        if mode == .nativeEntered { pause(.nativeHeld) }
+    }
+    func redactionCheckpoint(verified: Bool) {
+        if verified, mode == .redactionAfterVerification { pause(.redactionVerifiedHeld) }
+        if !verified, mode == .redactionBeforeVerifier || mode == .redactionUnresponsive { pause(.redactionBeforeVerifierHeld) }
+    }
+    func balancedNative() { state.withLock { $0.nativeBalanced = true } }
+    func afterWrite() {
+        let first = state.withLock { s in let first = !s.wrote; s.wrote = true; return first }
+        if first, mode == .afterWrite || mode == .ocrAfterWrite { pause(.writeHeld) }
+    }
+    func beforeRollback() { if mode == .beforeRollback || mode == .stallRollback { pause(.rollbackHeld) } }
+    func attemptedRollback() { state.withLock { $0.rollbackAttempts += 1 } }
+    func beforeClose() {
+        if mode == .beforeClose || mode == .stallClose { pause(.closeHeld) }
+        state.withLock { $0.closePasses += 1 }
+    }
+    func closed(_ count: Int, clean: Bool) {
+        state.withLock { s in s.closedHandles = count; s.cleanupComplete = clean; s.phase = .finished }
+    }
+    func comparator(_ matches: Bool) { state.withLock { $0.comparatorMatched = matches } }
+    func diagnose(_ transition: String, _ category: String) {
+        let value = FoundationFidelityDiagnostic(transition: transition, category: category)
+        guard value.isFixed else { return }
+        state.withLock { s in if s.diagnostics.count < 4 { s.diagnostics.append(value) } }
+    }
+    func refuseOCR(mode: String, cancelled: Bool) {
+        let previous = state.withLock { ($0.ocrEvidence, $0.ocrProgress) }
+        var report = previous.0.flatMap { try? JSONDecoder().decode(OCRPrototype.Report.self, from: $0) } ?? OCRPrototype.Report()
+        report.status = "INCOMPLETE"
+        report.language = OCRPrototype.language(for: mode)
+        if report.reason == nil {
+            report.reason = previous.0 == nil ? "sourceOrStageRefusedBeforeRecognition" : "stageOrFinalValidationRefused"
+        }
+        if let bytes = try? OCRPrototype.evidence(report) { recordOCR(bytes) }
+        progressOCR(FoundationOCRProgress(phase: cancelled ? .cancelled : .incomplete,
+            processedPages: previous.1?.processedPages ?? 0, totalPages: previous.1?.totalPages ?? 0, pageIndex: nil))
+    }
+    func completedOCRStage() {
+        let progress = state.withLock { $0.ocrProgress }
+        guard let progress else { return }
+        progressOCR(FoundationOCRProgress(phase: .finished, processedPages: progress.processedPages,
+            totalPages: progress.totalPages, pageIndex: nil))
+    }
+    func progressOCR(_ progress: FoundationOCRProgress) {
+        state.withLock { $0.ocrProgress = progress }
+        if progress.phase == .recognizing, mode == .ocrBeforeRecognition || mode == .ocrUnresponsiveRecognition {
+            pause(.ocrRecognitionPending)
+        }
+    }
+    func afterOCRRecognition() {
+        if mode == .ocrAfterRecognition { pause(.ocrRecognitionHeld) }
+    }
+    func recordOCR(_ bytes: Data) {
+        state.withLock { s in if bytes.count <= 32_768 { s.ocrEvidence = bytes } }
+    }
+    func recordReader(_ bytes: Data) {
+        guard mode == .beforeClose || mode == .afterWrite, bytes.count <= 32_768 else { return }
+        state.withLock { $0.readerEvidence = bytes }
+    }
+    func observation() -> FoundationQualificationObservation {
+        let active = NativeExecutionLane.snapshot().active
+        return state.withLock { s in
+            var value = FoundationQualificationObservation(operationID: operationID, processID: getpid(),
+            phase: s.phase, nativeEntered: s.nativeEntered, nativeBalanced: s.nativeBalanced, wrote: s.wrote,
+            rollbackAttempts: s.rollbackAttempts, closePasses: s.closePasses, closedHandles: s.closedHandles,
+            cleanupComplete: s.cleanupComplete, activeNativeJobs: active, comparatorMatched: s.comparatorMatched, diagnostics: s.diagnostics)
+            value.ocrEvidence = s.ocrEvidence
+            value.readerEvidence = s.readerEvidence
+            value.ocrProgress = s.ocrProgress
+            return value
+        }
+    }
+}
+#endif
