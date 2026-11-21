@@ -5,6 +5,17 @@ import PDFKit
 /// Independent, lane-local admission. PDFKit's returned list is never the source
 /// of identity or of the expected tree. No SDK owner escapes this synchronous call.
 nonisolated enum ReaderBookmarkVerifier {
+    /// Restricted read-only bootstrap proof, not the plaintext T035 tree proof
+    /// or permission to edit encrypted outlines. False means plaintext only;
+    /// every unproved encrypted case throws. The existing job independently
+    /// admits source bytes, signatures, permissions and current bindings first.
+    static func validateAuthenticatedNoOutlinesIfEncrypted(_ source: Data, manifest: PageManifest,
+        knownBookmarks: [ReaderBookmark], credential: EphemeralPDFCredential,
+        safePoint: () throws -> Void) throws -> Bool {
+        try ReaderAuthenticatedNoOutlineProof.validateAuthenticatedNoOutlinesIfEncrypted(source,
+            manifest: manifest, knownBookmarks: knownBookmarks, credential: credential, safePoint: safePoint)
+    }
+
     /// Refuse malformed original forward/back links and disclosure counters
     /// before PDFKit receives a writable graph. No normalization runs here.
     static func validateInput(_ source: Data, manifest: PageManifest, safePoint: () throws -> Void) throws {

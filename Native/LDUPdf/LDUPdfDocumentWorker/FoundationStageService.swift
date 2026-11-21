@@ -222,6 +222,36 @@ private nonisolated final class FoundationStageJob: Sendable {
             let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if case .review(let command) = request.transport.operation.command {
+                    try ReviewStageAdmission.validate(request, command: command)
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                    #if DEBUG
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    let output: Data
+                    switch command {
+                    case .measure, .placeAsset, .placeVisualSignature, .addAttachment:
+                        let resources = request.linkAttachmentResources ?? []
+                        let context = try ReviewInventoryReader.prepare(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            resources: resources, safePoint: safePoint).context
+                        let asset: ReviewBundledAsset?
+                        if case .placeAsset(_, _, _, let kind, let id) = command {
+                            asset = try ReviewAssetCatalog.bundled(id: id, kind: kind)
+                        } else { asset = nil }
+                        output = try ReviewAssetService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            context: context, asset: asset, resources: resources, captureCandidate: capture, safePoint: safePoint).bytes
+                    default:
+                        output = try AnnotationService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            captureCandidate: capture, safePoint: safePoint).bytes
+                    }
+                    return FoundationStageProduct(bytes: output, inspection: inspected)
+                }
                 if request.phase.isTextStage {
                     guard let options = request.textEditing else { throw OperationError(code: .unsupportedContent) }
                     #if DEBUG
@@ -403,7 +433,8 @@ private nonisolated final class FoundationStageJob: Sendable {
                     // request.validate has already applied the closed, bounded
                     // side-map grammar. Ordinary queries do not consume it.
                     let outlines = needsOutlines ? try BookmarkService.inspect(bytes, manifest: described.1.manifest,
-                        knownBookmarks: request.readerBookmarks ?? [], safePoint: safePoint) : []
+                        knownBookmarks: request.readerBookmarks ?? [],
+                        credential: request.phase == .readerInspect ? secret : nil, safePoint: safePoint) : []
                     try ReaderWireAdmission.bookmarks(outlines, manifest: described.1.manifest)
                     if request.phase == .readerInspect {
                         var value = FoundationStageProduct(bytes: nil, inspection: described.0)

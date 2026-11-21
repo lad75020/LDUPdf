@@ -1937,8 +1937,9 @@ LinkBorder StaticLink(H a) {
 // and declared length are examined. No annotation/FS/action reaches overlay PDF.
 void StaticAttachment(H a) {
     Require(a.getKey("/Subtype").isNameAndEquals("/FileAttachment") && a.getDictAsMap().count("/AP") == 0);
-    const std::set<std::string> keys{"/Type", "/Subtype", "/Rect", "/P", "/F", "/FS", "/NM", "/Contents"};
+    const std::set<std::string> keys{"/Type", "/Subtype", "/Rect", "/P", "/F", "/FS", "/NM", "/Contents", "/Name"};
     for (auto const& key : a.getKeys()) Require(keys.count(key) != 0);
+    Require(a.getDictAsMap().count("/Name") == 0 || (!a.getKey("/Name").isIndirect() && a.getKey("/Name").isNameAndEquals("/PushPin")));
     Require(a.getDictAsMap().count("/Type") == 0 || a.getKey("/Type").isNameAndEquals("/Annot"));
     for (auto key : {"/NM", "/Contents"})
         if ((a.getDictAsMap().count(key) != 0)) Require(a.getKey(key).isString() && a.getKey(key).getStringValue().size() <= 1024);

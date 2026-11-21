@@ -1598,6 +1598,7 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
     NSDictionary* facts;
     NSDictionary* observedObjects = nil;
     NSData* authoredOutput = nil;
+    NSString* observedReviewText = nil;
     NSDictionary* authoredText = nil;
     NSData* nativeInput = data;
 #if DEBUG
@@ -1656,13 +1657,114 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
         if (selectedAuthoring) {
             if (![facts isEqualToDictionary:expected] || [facts[@"securityRevision"] intValue] != -1 || policies.populated.count != 0) StageFail(8);
             const uint32_t selectedFlags = [facts[@"authoredPermissions"] unsignedIntValue];
-            if ((selectedFlags & (1u << 3)) == 0) StageFail(8);
+            const bool reviewOnly = [selectedAuthoring[@"kind"] isEqual:@"sdkReview"] || [selectedAuthoring[@"kind"] isEqual:@"reviewAttachment"] || [selectedAuthoring[@"kind"] isEqual:@"reviewAppearance"] || [selectedAuthoring[@"kind"] isEqual:@"reviewAppearanceIndex"] || [selectedAuthoring[@"kind"] isEqual:@"sdkInkErase"] || [selectedAuthoring[@"kind"] isEqual:@"reviewAppearanceText"];
+            if (!reviewOnly && (selectedFlags & (1u << 3)) == 0) StageFail(8);
             if (![selectedAuthoring[@"kind"] isEqual:@"info"] && (selectedFlags & (1u << 5)) == 0) StageFail(8);
             if (!textCheckpoint()) StageFail(3);
             NSInteger code = 0;
             authoredOutput = native.Call([&] { return LDUPdfAuthorSelectedContent(data, selectedAuthoring, textCheckpoint, code); });
             if (!authoredOutput || code) StageFail(code ? code : 4);
             if (!textCheckpoint()) StageFail(3);
+            if ([selectedAuthoring[@"kind"] isEqual:@"reviewAppearanceText"]) {
+                // Borrow the existing process/library owner. This temporary
+                // read-only document contains only the actual selected AP.
+#if DEBUG
+                // Observation only, in the XCTest host and the pinned owned
+                // canary's selected consumer. No wire, parser or owner change.
+                NSData *fixedCanaryID=[@"C345A0CA-F077-4E1D-A2CE-1329AF6FAA50" dataUsingEncoding:NSASCIIStringEncoding];
+                const bool fixedTextDiagnostic=NSClassFromString(@"XCTestCase")!=Nil &&
+                    [data rangeOfData:fixedCanaryID options:0 range:NSMakeRange(0,data.length)].location!=NSNotFound;
+                if(fixedTextDiagnostic)NSLog(@"T042-fixed-native carrier-enter");
+#endif
+                MemorySource bytes{static_cast<const uint8_t*>(authoredOutput.bytes),authoredOutput.length,state};
+                FPDF_FILEACCESS input{static_cast<unsigned long>(authoredOutput.length),&MemorySource::Read,&bytes};
+                Document appearance(native,native.Call([&]{return FPDF_LoadCustomDocument(&input,nullptr);}));
+                if(!appearance || native.Call([&]{return FPDF_GetPageCount(appearance.get());})!=1){
+#if DEBUG
+                    NSLog(@"T041-review-text-carrier-failed");
+                    if(fixedTextDiagnostic)NSLog(@"T042-fixed-native carrier-failure");
+#endif
+                    StageFail(9);}
+                Page page(native,native.Call([&]{return FPDF_LoadPage(appearance.get(),0);}));if(!page){
+#if DEBUG
+                    NSLog(@"T041-review-text-page-failed");
+                    if(fixedTextDiagnostic)NSLog(@"T042-fixed-native page-failure");
+#endif
+                    StageFail(9);}
+                TextPage text(native,native.Call([&]{return FPDFText_LoadPage(page.get());}));if(!text){
+#if DEBUG
+                    NSLog(@"T041-review-text-textpage-failed");
+                    if(fixedTextDiagnostic)NSLog(@"T042-fixed-native text-page-failure");
+#endif
+                    StageFail(9);}
+                int count=native.Call([&]{return FPDFText_CountChars(text.get());});
+#if DEBUG
+                if(fixedTextDiagnostic)NSLog(@"T042-fixed-native carrier-success charCount=%d",std::max(-1,std::min(4097,count)));
+#endif
+                if(count<1 || count>4096){
+#if DEBUG
+                    NSLog(@"T041-review-text-count-failed count=%d",count);
+#endif
+                    StageFail(count>4096?2:9);}
+                double width=native.Call([&]{return FPDF_GetPageWidth(page.get());}),height=native.Call([&]{return FPDF_GetPageHeight(page.get());});
+                if(!std::isfinite(width) || !std::isfinite(height) || width<=0 || height<=0){
+#if DEBUG
+                    NSLog(@"T041-review-text-dimensions-failed");
+                    if(fixedTextDiagnostic)NSLog(@"T042-fixed-native carrier-dimensions-failure");
+#endif
+                    StageFail(9);}
+                NSMutableString *result=[NSMutableString string];
+                for(int i=0;i<count;++i){if(!textCheckpoint())StageFail(3);
+                    unsigned int u=native.Call([&]{return FPDFText_GetUnicode(text.get(),i);});
+                    if(u==10 || u==13)continue;
+                    if(u==0 || u>0x10ffff || (u>=0xd800 && u<=0xdfff)){
+#if DEBUG
+                        NSLog(@"T041-review-text-scalar-failed index=%d",i);
+                        if(fixedTextDiagnostic)NSLog(@"T042-fixed-native invalid-scalar index=%d",i);
+#endif
+                        StageFail(9);}
+#if DEBUG
+                    // Emit scalars only for the fixed canary alphabet. An
+                    // unrelated extraction never becomes a document text dump.
+                    const bool knownScalar=u==65 || u==100 || u==97 || u==32 || u==101 || u==769 || u==233;
+                    if(fixedTextDiagnostic && i<16){
+                        if(knownScalar)NSLog(@"T042-fixed-native scalar index=%d codepoint=%u",i,u);
+                        else NSLog(@"T042-fixed-native scalar-outside-fixed-alphabet index=%d",i);
+                    }
+#endif
+                    if(u!=32 && u!=9){double l=0,r=0,b=0,t=0;
+                        const bool boxReturned=native.Call([&]{return FPDFText_GetCharBox(text.get(),i,&l,&r,&b,&t);});
+#if DEBUG
+                        if(fixedTextDiagnostic && i<16){
+                            auto bounded=[](double n){return std::isfinite(n) && std::abs(n)<=1000000?n:0;};
+                            NSLog(@"T042-fixed-native nonspace-box index=%d returned=%d finite=%d l=%.17g r=%.17g b=%.17g t=%.17g",i,boxReturned?1:0,
+                                std::isfinite(l)&&std::isfinite(r)&&std::isfinite(b)&&std::isfinite(t)?1:0,bounded(l),bounded(r),bounded(b),bounded(t));
+                        }
+#endif
+                        if(!boxReturned || !std::isfinite(l) || !std::isfinite(r) || !std::isfinite(b) || !std::isfinite(t) || r<=l || t<=b || l<-.5 || b<-.5 || r>width+.5 || t>height+.5){
+#if DEBUG
+                            NSLog(@"T041-review-text-charbox-failed index=%d returned=%d finite=%d positive=%d left=%d bottom=%d right=%d top=%d",i,boxReturned?1:0,
+                                std::isfinite(l)&&std::isfinite(r)&&std::isfinite(b)&&std::isfinite(t)?1:0,r>l&&t>b?1:0,
+                                l<-.5,b<-.5,r>width+.5,t>height+.5);
+                            if(fixedTextDiagnostic)NSLog(@"T042-fixed-native nonspace-box-failure index=%d",i);
+#endif
+                            StageFail(9);}}
+                    unichar units[2];NSUInteger n=1;if(u<=0xffff)units[0]=unichar(u);else{u-=0x10000;units[0]=unichar(0xd800+(u>>10));units[1]=unichar(0xdc00+(u&1023));n=2;}
+                    [result appendString:[[NSString alloc] initWithCharacters:units length:n]];
+                }
+                observedReviewText=[result copy];
+#if DEBUG
+                if(fixedTextDiagnostic){
+                    NSLog(@"T042-fixed-native returnedUTF16Length=%lu",(unsigned long)result.length);
+                    bool fixedUnits=result.length<=16;
+                    for(NSUInteger i=0;i<result.length && fixedUnits;++i){unichar u=[result characterAtIndex:i];fixedUnits=u==65 || u==100 || u==97 || u==32 || u==101 || u==769 || u==233;}
+                    if(fixedUnits)for(NSUInteger i=0;i<result.length;++i)NSLog(@"T042-fixed-native returnedUTF16 index=%lu unit=%u",(unsigned long)i,(unsigned)[result characterAtIndex:i]);
+                    else NSLog(@"T042-fixed-native returnedUTF16-outside-fixed-alphabet");
+                    NSLog(@"T042-fixed-native consumer-success");
+                }
+#endif
+                if(!textCheckpoint())StageFail(3);
+            }
         }
         if (rewrite) {
             if (![facts isEqualToDictionary:expected] || indices.count == 0 || indices.count > 64) StageFail(4);
@@ -1744,7 +1846,7 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
         }
     }
     if (lifetimes.acquired != lifetimes.relinquished || lifetimes.initialized != 1 || lifetimes.destroyed != 1 || process.activeNativeCalls != 0) StageFail(4);
-    if (selectedAuthoring) return authoredOutput;
+    if (selectedAuthoring) return observedReviewText ? (id)observedReviewText : (id)authoredOutput;
     if (!rewrite) return (textInvocation || presentationInspect) ? observedObjects : facts;
     NSData *output = [NSData dataWithBytes:writer.bytes.data() length:writer.bytes.size()];
     if(presentationPlan && presentationCheckpoint) {
@@ -2162,7 +2264,81 @@ id StageError(NSError** error, NSInteger code) {
 }
 }
 
+@implementation LDUPdfSDKReviewMetadata
+- (instancetype)initWithTextBoxText:(NSString *)text bounds:(NSArray<NSNumber *> *)bounds producerAuthor:(NSString *)author
+    trustedTables:(NSArray<NSData *> *)tables glyphLayout:(NSArray<NSNumber *> *)layout {
+    if((self=[self initWithPracticalText:text fontSize:12 bounds:bounds producerAuthor:author trustedTables:tables glyphLayout:layout]))_kind=LDUPdfSDKReviewMetadataKindTextBox;
+    return self;
+}
+- (instancetype)initWithPracticalText:(NSString *)text fontSize:(double)size bounds:(NSArray<NSNumber *> *)bounds
+    producerAuthor:(NSString *)author trustedTables:(NSArray<NSData *> *)tables glyphLayout:(NSArray<NSNumber *> *)layout {
+    if((self=[super init])) {
+        _kind=LDUPdfSDKReviewMetadataKindPracticalText;_text=[text copy];_fontName=@"Helvetica";
+        _fontSize=size;_producerAuthor=[author copy];
+        auto numbers=[](NSArray *input,NSUInteger limit)->NSArray<NSNumber *> * {
+            if(![input isKindOfClass:NSArray.class] || input.count>limit)return nil;
+            NSMutableArray *out=[NSMutableArray arrayWithCapacity:input.count];
+            for(id v in input) {if(![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v)==CFBooleanGetTypeID() || !std::isfinite([v doubleValue]))return nil;[out addObject:@([v doubleValue])];}
+            return [out copy];
+        };
+        _textBounds=numbers(bounds,4);_glyphLayout=numbers(layout,32768);
+        if([tables isKindOfClass:NSArray.class] && tables.count==13) {
+            NSMutableArray *out=[NSMutableArray arrayWithCapacity:13];NSUInteger total=0;
+            for(id value in tables) {
+                if(![value isKindOfClass:NSData.class] || [value length]>1048576 || total>4194304-[value length])return self;
+                total+=[value length];[out addObject:[value copy]];
+            }
+            _trustedTables=[out copy];
+        }
+    }return self;
+}
+- (instancetype)initWithBoxKind:(NSString *)kind points:(NSArray<NSNumber *> *)points
+    color:(NSArray<NSNumber *> *)color width:(double)width producerAuthor:(NSString *)producerAuthor {
+    if((self=[super init])) {
+        _kind=([kind isEqualToString:@"line"] || [kind isEqualToString:@"arrow"])?LDUPdfSDKReviewMetadataKindLineGeometry:LDUPdfSDKReviewMetadataKindBoxGeometry;_shapeKind=[kind copy];
+        _shapeWidth=width;_producerAuthor=[producerAuthor copy];
+        // Copy scalar values, not caller-owned mutable containers. Invalid
+        // arrays stay nil and fail the native closed-record validation.
+        auto freeze=[](NSArray *values,NSUInteger maximum)->NSArray<NSNumber *> * {
+            if(![values isKindOfClass:NSArray.class] || values.count>maximum)return nil;
+            NSMutableArray<NSNumber *> *copy=[NSMutableArray arrayWithCapacity:values.count];
+            for(id value in values) {
+                if(![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID() ||
+                   !std::isfinite([value doubleValue]))return nil;
+                [copy addObject:@([value doubleValue])];
+            }
+            return [copy copy];
+        };
+        _shapePoints=freeze(points,512);_shapeColor=freeze(color,4);
+    }
+    return self;
+}
+- (instancetype)initWithSingleLineText:(NSString *)text fontName:(NSString *)fontName fontSize:(double)fontSize producerAuthor:(NSString *)producerAuthor {
+    if((self=[self initWithText:text fontName:fontName fontSize:fontSize]))_producerAuthor=[producerAuthor copy];
+    return self;
+}
+- (instancetype)initWithInkOpacity:(double)opacity {
+    if((self=[super init])) {_kind=LDUPdfSDKReviewMetadataKindInkOpacity;_opacity=opacity;}
+    return self;
+}
+- (instancetype)initWithText:(NSString *)text fontName:(NSString *)fontName fontSize:(double)fontSize {
+    if((self=[super init])) {_kind=LDUPdfSDKReviewMetadataKindTypedText;_text=[text copy];_fontName=[fontName copy];_fontSize=fontSize;}
+    return self;
+}
+@end
+
 @implementation LDUPdfNativeStage
++ (BOOL)verifyPracticalReview:(NSData *)bytes page:(NSInteger)page annotationIndex:(NSInteger)index
+    annotationID:(NSString *)identity metadata:(LDUPdfSDKReviewMetadata *)metadata
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError **)error {
+    NSInteger code=0;if(LDUPdfVerifyPracticalReview(bytes,page,index,identity,metadata,safePoint,code))return YES;
+    StageError(error,code?code:4);return NO;
+}
++ (BOOL)verifyReviewFont:(NSData *)subset trustedTables:(NSArray<NSData *> *)tables usedGlyphs:(NSArray<NSNumber *> *)pairs
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError **)error {
+    NSInteger code=0;if(LDUPdfVerifyReviewFont(subset,tables,pairs,safePoint,code))return YES;
+    StageError(error,code?code:4);return NO;
+}
 + (NSData*)presentationRewriteCheckedPDF:(NSData*)data expectedFacts:(NSDictionary*)facts plan:(NSDictionary*)plan safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
     @try { try {
         if(![plan isKindOfClass:NSDictionary.class] || plan.count!=1 || ![plan[@"rows"] isKindOfClass:NSArray.class] || [plan[@"rows"] count]==0 || [plan[@"rows"] count]>64) StageFail(5);
@@ -2250,6 +2426,71 @@ id StageError(NSError** error, NSInteger code) {
         NSInteger code=0;LDUPdfSDKLinkIDs *observed=LDUPdfObserveSDKLinkIDs(data,candidate,safePoint,code);
         if(!observed) return StageError(error,code ? code : 4);return observed;
     } @catch(NSException*) {return StageError(error,4);}
+}
++ (LDUPdfSDKReviewObservation*)observeSDKReviewPDF:(NSData*)data candidate:(NSData*)candidate page:(NSInteger)page annotationID:(NSString*)identity subtype:(NSString*)subtype bounds:(NSArray<NSNumber*>*)bounds metadata:(LDUPdfSDKReviewMetadata*)metadata safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {
+        NSInteger code=0;auto observed=LDUPdfObserveSDKReview(data,candidate,page,identity,subtype,bounds,metadata,safePoint,code);
+        if(!observed)return StageError(error,code?code:4);return observed;
+    } @catch(NSException*){return StageError(error,4);}
+}
++ (NSData*)applySDKReviewPDF:(NSData*)data expectedFacts:(NSDictionary*)facts candidate:(NSData*)candidate observation:(LDUPdfSDKReviewObservation*)observation page:(NSInteger)page annotationID:(NSString*)identity subtype:(NSString*)subtype bounds:(NSArray<NSNumber*>*)bounds metadata:(LDUPdfSDKReviewMetadata*)metadata safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"sdkReview",@"page":@(page),@"candidate":candidate,@"observation":observation,@"annotationID":identity,@"subtype":subtype,@"bounds":bounds,@"metadata":metadata ?: NSNull.null});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
+}
++ (NSData*)authorReviewAttachmentPDF:(NSData*)data expectedFacts:(NSDictionary*)facts page:(NSInteger)page annotationID:(NSString*)identity fileName:(NSString*)name payload:(NSData*)payload bounds:(NSArray<NSNumber*>*)bounds safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"reviewAttachment",@"page":@(page),@"annotationID":identity,@"name":name,@"payload":payload,@"bounds":bounds});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
+}
++ (NSData*)reviewAppearancePDF:(NSData*)data expectedFacts:(NSDictionary*)facts page:(NSInteger)page annotationID:(NSString*)identity safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"reviewAppearance",@"page":@(page),@"annotationID":identity});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
+}
++ (NSData*)reviewAppearanceIndexPDF:(NSData*)data expectedFacts:(NSDictionary*)facts page:(NSInteger)page annotationIndex:(NSInteger)index safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"reviewAppearanceIndex",@"page":@(page),@"index":@(index)});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
+}
++ (NSString*)reviewAppearanceTextPDF:(NSData*)data expectedFacts:(NSDictionary*)facts page:(NSInteger)page annotationIndex:(NSInteger)index safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"reviewAppearanceText",@"page":@(page),@"index":@(index)});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
+}
++ (LDUPdfSDKInkObservation*)observeSDKInkErasePDF:(NSData*)data candidate:(NSData*)candidate page:(NSInteger)page annotationIndices:(NSArray<NSNumber*>*)indices path:(NSArray<NSArray<NSNumber*>*>*)path radius:(double)radius safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {NSInteger code=0;auto observed=LDUPdfObserveSDKInkErase(data,candidate,page,indices,path,radius,safePoint,code);
+        if(!observed)return StageError(error,code?code:4);return observed;
+    }@catch(NSException*){return StageError(error,4);}
+}
++ (NSData*)applySDKInkErasePDF:(NSData*)data expectedFacts:(NSDictionary*)facts candidate:(NSData*)candidate observation:(LDUPdfSDKInkObservation*)observation page:(NSInteger)page annotationIndices:(NSArray<NSNumber*>*)indices path:(NSArray<NSArray<NSNumber*>*>*)path radius:(double)radius safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try {try {return RunStage(data,nil,facts,nil,false
+#if DEBUG
+        ,nil,nil,nil,nil
+#endif
+        ,nil,safePoint,nil,nil,false,@{@"kind":@"sdkInkErase",@"page":@(page),@"candidate":candidate,@"observation":observation,@"indices":indices,@"path":path,@"radius":@(radius)});
+    }catch(const StageFailure& f){return StageError(error,f.code);}catch(...){return StageError(error,4);}}
+    @catch(NSException*){return StageError(error,4);}
 }
 #if DEBUG
 + (NSData*)applySDKLinkRawIDLossForQualificationPDF:(NSData*)data expectedFacts:(NSDictionary*)facts candidate:(NSData*)candidate observedIDs:(LDUPdfSDKLinkIDs*)observedIDs page:(NSInteger)page annotationIndex:(NSInteger)index change:(NSString*)change loss:(NSInteger)loss safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {

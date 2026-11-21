@@ -4,13 +4,27 @@ import Foundation
 // existing value-only Codable shape; no unknown execution semantics are ignored.
 extension DocumentCommand {
     nonisolated init(from decoder: any Decoder) throws {
-        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content"])
+        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content", "review", "pages", "compare"])
         guard container.allKeys.count == 1, let key = container.allKeys.first else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                 debugDescription: "Expected exactly one supported document command."))
         }
         let payload = try container.nestedContainer(keyedBy: FoundationValueKey.self, forKey: key)
         switch key.stringValue {
+        case "pages":
+            try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
+            try WorkerTransportCodec.refuseNulls(payload)
+            self = .pages(command: try payload.value(PageCommand.self, "command"))
+        case "compare":
+            try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["left", "right", "alignment"])
+            try WorkerTransportCodec.refuseNulls(payload)
+            self = .compare(left: try payload.value(OperationSourceBinding.self, "left"),
+                right: try payload.value(OperationSourceBinding.self, "right"),
+                alignment: try payload.value(CompareAlignment.self, "alignment"))
+        case "review":
+            try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
+            try WorkerTransportCodec.refuseNulls(payload)
+            self = .review(command: try payload.value(ReviewCommand.self, "command"))
         case "content":
             try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
             self = .content(command: try payload.value(EditingCommand.self, "command"))

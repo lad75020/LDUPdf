@@ -17,10 +17,20 @@ nonisolated enum BookmarkService {
     private static let maximumTotalTitleBytes = 1_048_576
 
     static func inspect(_ bytes: Data, manifest: PageManifest, knownBookmarks: [ReaderBookmark] = [],
+        credential: EphemeralPDFCredential? = nil,
         safePoint: () throws -> Void) throws -> [ReaderBookmark] {
         dispatchPrecondition(condition: .onQueue(NativeExecutionLane.queue))
         return try autoreleasepool {
             try safePoint()
+            // Reader bootstrap alone supplies its existing ephemeral credential.
+            // A protected empty tree requires an independent authenticated proof;
+            // never send ciphertext through the plaintext outline inventory.
+            if let credential, try ReaderBookmarkVerifier.validateAuthenticatedNoOutlinesIfEncrypted(
+                bytes, manifest: manifest, knownBookmarks: knownBookmarks,
+                credential: credential, safePoint: safePoint) {
+                try safePoint()
+                return []
+            }
             let document = try open(bytes, manifest: manifest)
             try ReaderBookmarkVerifier.validateInput(bytes, manifest: manifest, safePoint: safePoint)
             let entries = try inventory(document, bytes: bytes, manifest: manifest, safePoint: safePoint)
