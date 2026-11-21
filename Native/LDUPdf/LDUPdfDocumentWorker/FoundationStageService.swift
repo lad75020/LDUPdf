@@ -206,6 +206,15 @@ private nonisolated final class FoundationStageJob: Sendable {
             guard NativeExecutionLane.begin(token) else { throw OperationError(code: .verificationFailed) }
             try safePoint()
             try request.validate()
+            // Comparison owns its complete read-only path BEFORE any legacy
+            // single-source admission/read/edit dispatch. Never write a stage.
+            if request.phase == .compare {
+                let (comparison, stamps) = try runComparison()
+                try safePoint()
+                finish(inspection: nil, stage: nil, error: nil, cleanRollback: true,
+                    comparison: comparison, comparisonStamps: stamps)
+                return
+            }
             guard sources.count == 1, stages.count == (request.phase.requiresStage ? 1 : 0) else {
                 throw OperationError(code: .verificationFailed)
             }
@@ -222,6 +231,36 @@ private nonisolated final class FoundationStageJob: Sendable {
             let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if case .review(let command) = request.transport.operation.command {
+                    try ReviewStageAdmission.validate(request, command: command)
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                    #if DEBUG
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    let output: Data
+                    switch command {
+                    case .measure, .placeAsset, .placeVisualSignature, .addAttachment:
+                        let resources = request.linkAttachmentResources ?? []
+                        let context = try ReviewInventoryReader.prepare(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            resources: resources, safePoint: safePoint).context
+                        let asset: ReviewBundledAsset?
+                        if case .placeAsset(_, _, _, let kind, let id) = command {
+                            asset = try ReviewAssetCatalog.bundled(id: id, kind: kind)
+                        } else { asset = nil }
+                        output = try ReviewAssetService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            context: context, asset: asset, resources: resources, captureCandidate: capture, safePoint: safePoint).bytes
+                    default:
+                        output = try AnnotationService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            captureCandidate: capture, safePoint: safePoint).bytes
+                    }
+                    return FoundationStageProduct(bytes: output, inspection: inspected)
+                }
                 if request.phase.isTextStage {
                     guard let options = request.textEditing else { throw OperationError(code: .unsupportedContent) }
                     #if DEBUG
@@ -636,6 +675,72 @@ private nonisolated final class FoundationStageJob: Sendable {
             finish(inspection: nil, stage: nil, error: (error as? OperationError) ?? OperationError(code: .verificationFailed), cleanRollback: rollback)
         }
     }
+    private func runComparison() throws -> (CompareResult, [ReceiverCapabilities.Stamp]) {
+        guard sources.count == request.transport.sources.count, stages.isEmpty,
+              (1...2).contains(sources.count) else { throw OperationError(code: .verificationFailed) }
+        try safePoint()
+        // Stage-less admission uses the same receiver stamps/read-only reads,
+        // without opening or borrowing an inert transport.stage capability.
+        let stamps = try sources.map { source in try safePoint(); return try ReceiverCapabilities.stamp(source) }
+        guard Set(stamps.map(\.identity)).count == stamps.count, stamps.allSatisfy({ $0.links == 1 }) else {
+            throw OperationError(code: .nameCollision)
+        }
+        for index in sources.indices {
+            guard stamps[index].identity == request.transport.sources[index].identity.resourceIdentifier,
+                  stamps[index].size == request.transport.sources[index].byteCount else {
+                throw OperationError(code: .sourceChanged)
+            }
+        }
+        var bytes: [Data] = []
+        for index in sources.indices {
+            try safePoint()
+            bytes.append(try ReceiverCapabilities.read(sources[index], expected: request.transport.sources[index],
+                baseline: stamps[index], safePoint: safePoint).0)
+            try safePoint()
+        }
+        let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
+        let comparison = try comparisonNative(bytes, credential: secret)
+        try safePoint()
+        // Re-read/hash EVERY real descriptor, including the secondary source,
+        // after all parser/render/alignment owners have drained on this lane.
+        for index in sources.indices {
+            try safePoint()
+            _ = try ReceiverCapabilities.read(sources[index], expected: request.transport.sources[index],
+                baseline: stamps[index], safePoint: safePoint)
+            try safePoint()
+        }
+        // Cap the success envelope, reserving 512 bytes for the real bounded
+        // 1/2-source cleanup object. Never fabricate a pre-close clean receipt.
+        var checked = FoundationStageReply(operationID: request.transport.operation.operationID,
+            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+            stageID: request.transport.stage.stageID, inspection: nil, stage: nil, error: nil,
+            cleanup: nil)
+        checked.comparison = comparison
+        try checked.validateComparisonPayload(for: request)
+        guard try JSONEncoder().encode(checked).count <= WorkerTransportCodec.maximumWireBytes - 512 else {
+            throw OperationError(code: .resourceLimit)
+        }
+        try safePoint()
+        return (comparison, stamps)
+    }
+
+    private func comparisonNative(_ bytes: [Data], credential: EphemeralPDFCredential?) throws -> CompareResult {
+        #if DEBUG
+        var entered = false
+        // Defer runs AFTER the autoreleasepool drains, on error/cancel as well
+        // as success. enteredNative is signalled with the first real PDF owner
+        // alive; the existing hold/cancel semaphore and watchdog stay effective.
+        defer { if entered { probe?.balancedNative() } }
+        let nativeEntered: (() -> Void)? = { [self] in entered = true; probe?.enteredNative() }
+        #else
+        let nativeEntered: (() -> Void)? = nil
+        #endif
+        return try autoreleasepool {
+            try ComparisonService.execute(request, bytes: bytes, credential: credential,
+                safePoint: safePoint, nativeEntered: nativeEntered)
+        }
+    }
+
     private func validateEditingProduct(_ product: FoundationStageProduct, receipt: WorkerStageReceipt?) throws {
         // Use the ACTUAL write receipt, never a producer-supplied dictionary or
         // a fabricated close acknowledgement. Failure still reaches rollback.
@@ -652,24 +757,39 @@ private nonisolated final class FoundationStageJob: Sendable {
         #endif
         try result.validateEditingPayload(for: request)
     }
-    private func finish(inspection: FoundationStageInspection?, stage: WorkerStageReceipt?, error: OperationError?, cleanRollback: Bool, product: FoundationStageProduct? = nil) {
+    private func finish(inspection: FoundationStageInspection?, stage: WorkerStageReceipt?, error: OperationError?, cleanRollback: Bool, product: FoundationStageProduct? = nil, comparison: CompareResult? = nil, comparisonStamps: [ReceiverCapabilities.Stamp] = []) {
         #if DEBUG
         probe?.beforeClose()
         #endif
+        var checkedError = error
+        if request.phase == .compare, checkedError == nil {
+            do {
+                guard comparisonStamps.count == sources.count else { throw OperationError(code: .verificationFailed) }
+                // Close the deliberate hold window with the admitted identities
+                // and full metadata stamps; no new file authority or monitor.
+                for (source, stamp) in zip(sources, comparisonStamps) {
+                    try ReceiverCapabilities.unchanged(source, baseline: stamp)
+                }
+            } catch { checkedError = (error as? OperationError) ?? OperationError(code: .verificationFailed) }
+        }
         let closed = ReceiverCapabilities.close(sources + stages)
-        let clean = cleanRollback && closed.received == closed.closed
+        let expected = request.transport.sources.count
+        let comparisonCounts = request.phase != .compare || (stages.isEmpty && sources.count == expected && closed.received == expected)
+        let clean = cleanRollback && closed.received == closed.closed && comparisonCounts
         #if DEBUG
         if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr"), !clean {
             probe?.refuseOCR(mode: mode.rawValue, cancelled: false)
         }
         #endif
-        let deliver = state.withLock { s in
-            guard !s.cleaned else { return false }
+        let terminal = state.withLock { s -> (deliver: Bool, cancelled: Bool) in
+            guard !s.cleaned else { return (false, s.cancelled) }
             s.cleaned = true; s.deadline?.finish()
             s.watchdog?.cancel(); s.watchdog = nil
-            return true
+            return (true, s.cancelled)
         }
-        guard deliver else { return }
+        guard terminal.deliver else { return }
+        // Cancellation during the final close seam cannot publish comparison.
+        let finalError = request.phase == .compare && terminal.cancelled ? OperationError(code: .cancelled) : checkedError
         NativeExecutionLane.end(token)
         NativeExecutionLane.release(token)
         let ack = clean ? FoundationStageCleanup(operationID: request.transport.operation.operationID,
@@ -678,14 +798,15 @@ private nonisolated final class FoundationStageJob: Sendable {
         var result = FoundationStageReply(operationID: request.transport.operation.operationID,
             sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
             stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
-            error: clean ? error : OperationError(code: .verificationFailed), cleanup: ack)
+            error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #else
         var result = FoundationStageReply(operationID: request.transport.operation.operationID,
             sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
             stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
-            error: clean ? error : OperationError(code: .verificationFailed), cleanup: ack)
+            error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #endif
-        if clean, error == nil {
+        if clean, finalError == nil {
+            if request.phase == .compare { result.comparison = comparison }
             result.readerQuery = product?.readerQuery
             result.readerBookmarks = product?.readerBookmarks
             result.readerDescription = product?.readerDescription
@@ -697,13 +818,24 @@ private nonisolated final class FoundationStageJob: Sendable {
             if request.phase == .presentationInspect { result.importedPresentations = product?.importedPresentations }
         }
         #if DEBUG
-        if clean, error == nil {
+        if clean, finalError == nil {
             result.redactionReview = product?.review
             result.redactionVerification = product?.verification
         }
-        if clean, error == nil, stage != nil { probe?.completedOCRStage() }
+        if clean, finalError == nil, stage != nil { probe?.completedOCRStage() }
         probe?.closed(closed.closed, clean: clean)
         #endif
+        if request.phase == .compare, clean {
+            do { try result.validate(for: request) }
+            catch {
+                // No partial/unbound comparison can escape even an internal
+                // validation failure. Actual source-close counts remain intact.
+                result = FoundationStageReply(operationID: request.transport.operation.operationID,
+                    sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+                    stageID: request.transport.stage.stageID, inspection: nil, stage: nil,
+                    error: OperationError(code: .verificationFailed), cleanup: ack)
+            }
+        }
         #if DEBUG
         complete(token, (try? FoundationRedactionWire.bounded(result)) ?? Data())
         #else

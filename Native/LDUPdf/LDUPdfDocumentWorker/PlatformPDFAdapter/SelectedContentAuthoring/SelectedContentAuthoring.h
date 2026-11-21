@@ -2,6 +2,15 @@
 #import <Foundation/Foundation.h>
 
 @class LDUPdfSDKLinkIDs;
+@class LDUPdfSDKReviewObservation;
+@class LDUPdfSDKReviewMetadata;
+@class LDUPdfSDKInkObservation;
+LDUPdfSDKInkObservation * _Nullable LDUPdfObserveSDKInkErase(NSData *source, NSData *candidate,
+    NSInteger page, NSArray<NSNumber *> *indices, NSArray<NSArray<NSNumber *> *> *path, double radius,
+    BOOL (^checkpoint)(void), NSInteger& code);
+LDUPdfSDKReviewObservation * _Nullable LDUPdfObserveSDKReview(NSData *source, NSData *candidate,
+    NSInteger page, NSString *annotationID, NSString *subtype, NSArray<NSNumber *> *bounds, LDUPdfSDKReviewMetadata * _Nullable metadata,
+    BOOL (^checkpoint)(void), NSInteger& code);
 // Independently reads IDs from the actual source/SDK memory using Core Graphics.
 LDUPdfSDKLinkIDs * _Nullable LDUPdfObserveSDKLinkIDs(NSData *source, NSData *candidate,
     BOOL (^checkpoint)(void), NSInteger& code);

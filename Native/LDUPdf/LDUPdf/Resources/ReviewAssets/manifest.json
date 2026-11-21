@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "repository": "https://github.com/jdecked/twemoji",
+  "tag": "v17.0.3",
+  "commit": "b6b55fef1e8636b540a6d016a4729ca8cdf2e60b",
+  "credit": "Twitter, Inc and other contributors",
+  "license": "CC-BY-4.0",
+  "licenseURL": "https://creativecommons.org/licenses/by/4.0/",
+  "licenseFile": "LICENSE-GRAPHICS.txt",
+  "licenseSHA256": "8ae9438818c26e4873b91d8c6ad620526c011e27e125677f13031eda903f007c",
+  "licenseByteCount": 18524,
+  "assets": [
+    {
+      "id": "review.sticker.smile",
+      "kind": "sticker",
+      "label": "Smile Sticker",
+      "file": "sticker-smile.png",
+      "mime": "image/png",
+      "width": 72,
+      "height": 72,
+      "byteCount": 620,
+      "sha256": "c7a2c052f383509ac9ec9da7f34cccc4c1d35040799426588c54a0d83cd9628f",
+      "upstreamPath": "assets/72x72/1f642.png",
+      "purpose": "Decorative smile sticker; no certification claim."
+    },
+    {
+      "id": "review.stamp.check",
+      "kind": "stamp",
+      "label": "Check Mark Stamp",
+      "file": "stamp-check.png",
+      "mime": "image/png",
+      "width": 72,
+      "height": 72,
+      "byteCount": 525,
+      "sha256": "e3cc2f7251c41ff1f4b2e07a3ccd074d21288160fbd9893f0f0e4fc62d2c63c5",
+      "upstreamPath": "assets/72x72/2705.png",
+      "purpose": "Decorative check mark stamp; no approval or truth claim."
+    }
+  ]
+}

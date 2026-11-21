@@ -26,6 +26,9 @@
     {
       "kind": "folder",
       "path": "LDUPdf",
+      "opaque-folders": [
+        "Resources/ReviewAssets",
+      ],
       "target-membership": [
         "LDUPdf",
       ],
@@ -34,6 +37,11 @@
           "target": "LDUPdf",
           "exclusions": [
             "Info.plist",
+          ],
+        }, {
+          "target": "LDUPdfTests",
+          "inclusions": [
+            "Resources/ReviewAssets",
           ],
         }, {
           "target": "LDUPdfDocumentWorker",
@@ -50,15 +58,35 @@
             "Domain/OperationError.swift",
             "Domain/OperationRequestDecoding.swift",
             "Domain/OperationValues.swift",
+            "Domain/PageOperationDecoding.swift",
+            "Domain/PageOperationValues.swift",
             "Domain/PresentationEditingValues.swift",
+            "Domain/ReviewStageValues.swift",
+            "Domain/ReviewValueDecoding.swift",
+            "Domain/ReviewValues.swift",
             "Domain/TextEditingValues.swift",
+            "Domain/VisualSignatureValue.swift",
+            "Resources/ReviewAssets",
           ],
         },
       ],
     },
     { "kind": "folder", "path": "LDUPdfTests", "target-membership": [ "LDUPdfTests" ] },
-    { "kind": "folder", "path": "LDUPdfUITests", "target-membership": [ "LDUPdfUITests" ] },
     {
+      "kind": "folder",
+      "path": "LDUPdfUITests",
+      "target-membership": [
+        "LDUPdfUITests",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "LDUPdfTests",
+          "inclusions": [
+            "T046PageFixtures.swift",
+          ],
+        },
+      ],
+    }, {
       "kind": "folder",
       "path": "LDUPdfDocumentWorker",
       "target-membership": [
@@ -76,11 +104,17 @@
         }, {
           "target": "LDUPdfTests",
           "inclusions": [
+            "PlatformPDFAdapter/AnnotationService.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035AnnotationInventory.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035Conservation.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035Flate.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035PDFSyntax.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035StageVerifier.swift",
+            "PlatformPDFAdapter/PDFKitStage.swift",
+            "PlatformPDFAdapter/ReviewAssetService.swift",
+            "PlatformPDFAdapter/ReviewConservation.swift",
+            "PlatformPDFAdapter/ReviewInventoryReader.swift",
+            "PlatformPDFAdapter/ReviewStageVerifier.swift",
           ],
         }, {
           "target": "LDUPdfDocumentWorker",
@@ -136,6 +170,8 @@
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "LDUPdf/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "Yet Another PDF Editor",
+        "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.productivity",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
         "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]": "YES",
@@ -195,12 +231,25 @@
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "RJYVGK9S3F",
+        "EXCLUDED_SOURCE_FILE_NAMES": [
+          "$(inherited)",
+          "NativeOwnerQualification.mm",
+        ],
+        "FRAMEWORK_SEARCH_PATHS": [
+          "$(inherited)",
+          "\"$(BUILT_PRODUCTS_DIR)\"",
+        ],
         "GENERATE_INFOPLIST_FILE": "YES",
         "HEADER_SEARCH_PATHS": [
           "$(inherited)",
           "\"$(PROJECT_DIR)/../../Dependencies/StructuralPDFCandidate/include\"",
         ],
         "IPHONEOS_DEPLOYMENT_TARGET": "27.2",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "$(LD_RUNPATH_SEARCH_PATHS_SHALLOW_BUNDLE_$(SHALLOW_BUNDLE))",
+          "@executable_path/../XPCServices/LDUPdfDocumentWorker.xpc/Contents/Frameworks",
+        ],
         "MACOSX_DEPLOYMENT_TARGET": "27.0",
         "MARKETING_VERSION": "1.0",
         "OTHER_LDFLAGS": [
@@ -209,6 +258,8 @@
           "\"$(PROJECT_DIR)/../../Dependencies/StructuralPDFCandidate/lib/libjpeg.a\"",
           "-lz",
           "-lc++",
+          "-framework",
+          "PDFium",
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "com.lad75020.LDUPdfTests",
         "PRODUCT_NAME": "$(TARGET_NAME)",
@@ -218,7 +269,7 @@
         "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "$(inherited) T035_TEST_HOST",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_EMIT_LOC_STRINGS": "NO",
-        "SWIFT_OBJC_BRIDGING_HEADER": "LDUPdfTests/Support/StructuralQualificationBridge.h",
+        "SWIFT_OBJC_BRIDGING_HEADER": "LDUPdfDocumentWorker/PDFiumBridge/PDFiumQualificationJob.h",
         "SWIFT_STRICT_CONCURRENCY": "complete",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "6.0",

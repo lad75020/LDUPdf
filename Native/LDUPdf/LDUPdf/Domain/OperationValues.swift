@@ -56,6 +56,10 @@ nonisolated enum DocumentCommand: Codable, Sendable, Equatable {
     case foundationRoundTrip(regenerating: OrderedPageRange)
     case reader(command: ReaderCommand)
     case content(command: EditingCommand)
+    case review(command: ReviewCommand)
+    // T047 admits immutable intents only; runtime owners must refuse until qualified.
+    case pages(command: PageCommand)
+    case compare(left: OperationSourceBinding, right: OperationSourceBinding, alignment: CompareAlignment)
 }
 
 nonisolated struct OperationSourceBinding: Codable, Sendable, Hashable {
@@ -107,6 +111,10 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
     /// then check live revisions, membership and permission before dispatch.
     func validate() throws(OperationError) {
         guard schemaVersion == Self.currentSchemaVersion else { throw OperationError(code: .unsupportedFormat) }
+        switch command {
+        case .pages, .compare: try validatePageSources()
+        default: break
+        }
         var bindings: Set<OperationSourceBinding> = [OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)]
         for binding in additionalSources ?? [] {
             guard bindings.insert(binding).inserted else { throw OperationError(code: .revisionConflict) }
@@ -119,8 +127,15 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
             throw OperationError(code: .permissionDenied)
         }
         switch command {
+        case .pages(let pages):
+            let primary = OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)
+            try pages.validate(primary: primary, bindings: bindings)
+        case .compare(let left, let right, _):
+            guard left == OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID),
+                  bindings.contains(right) else { throw OperationError(code: .revisionConflict) }
         case .reader(let reader): try reader.validate()
         case .content(let content): try content.validate()
+        case .review(let review): try review.validate()
         case .extractPages(let range), .foundationRoundTrip(let range): try range.validatePayload()
         case .inspectSelection(let token):
             guard token.sessionID == sessionID, token.revisionID == expectedRevisionID else {
@@ -130,9 +145,21 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
     }
 
+    /// T047-only source admission keeps older command validation unchanged.
+    private func validatePageSources() throws(OperationError) {
+        guard (additionalSources?.count ?? 0) < PageOperationLimits.maximumSources else {
+            throw OperationError(code: .resourceLimit)
+        }
+        var sessions: Set<SessionID> = [sessionID]
+        for binding in additionalSources ?? [] {
+            guard sessions.insert(binding.sessionID).inserted else { throw OperationError(code: .revisionConflict) }
+        }
+        guard outputIntent == nil, consentReceipt == nil else { throw OperationError(code: .unsupportedContent) }
+    }
+
     /// Unsupported versions fail closed. Structural errors retain DecodingError.
     init(from decoder: any Decoder) throws {
-        _ = try FoundationValueAdmission.container(decoder, keys: Set(CodingKeys.allCases.map(\.rawValue)))
+        let admitted = try FoundationValueAdmission.container(decoder, keys: Set(CodingKeys.allCases.map(\.rawValue)))
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let version = try container.decode(Int.self, forKey: .schemaVersion)
         guard version == Self.currentSchemaVersion else { throw OperationError(code: .unsupportedFormat) }
@@ -140,7 +167,12 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         self.operationID = try container.decode(UUID.self, forKey: .operationID)
         self.sessionID = SessionID(rawValue: try container.decode(FoundationUUIDPayload.self, forKey: .sessionID).rawValue)
         self.expectedRevisionID = RevisionID(rawValue: try container.decode(FoundationUUIDPayload.self, forKey: .expectedRevisionID).rawValue)
-        self.command = try container.decode(DocumentCommand.self, forKey: .command)
+        let decodedCommand = try container.decode(DocumentCommand.self, forKey: .command)
+        self.command = decodedCommand
+        switch decodedCommand {
+        case .pages, .compare: try WorkerTransportCodec.refuseNulls(admitted)
+        default: break
+        }
         self.idempotencyKey = try container.decode(UUID.self, forKey: .idempotencyKey)
         self.additionalSources = try container.decodeIfPresent([OperationSourceBinding].self, forKey: .additionalSources)
         self.consentReceipt = try container.decodeIfPresent(ReplaceConsentReceipt.self, forKey: .consentReceipt)
@@ -947,6 +979,21 @@ nonisolated struct EditingHitTestResult: Codable, Sendable, Equatable {
 nonisolated struct EditingMutationResult: Codable, Sendable, Equatable {
     let sessionID: SessionID
     let delta: EditDelta
+    let pageMapping: PageMapping?
+    let jointTransaction: MultiDocumentRevisionTransaction?
+
+    // Preserve every existing two-argument call and its exact encoded shape.
+    init(sessionID: SessionID, delta: EditDelta, pageMapping: PageMapping? = nil,
+         jointTransaction: MultiDocumentRevisionTransaction? = nil) {
+        self.sessionID = sessionID; self.delta = delta
+        self.pageMapping = pageMapping; self.jointTransaction = jointTransaction
+    }
+    func validate() throws(OperationError) {
+        try delta.validate()
+        guard pageMapping == nil || jointTransaction == nil else { throw OperationError(code: .unsupportedContent) }
+        try pageMapping?.validate(sessionID: sessionID, delta: delta)
+        try jointTransaction?.validate(sessionID: sessionID, delta: delta)
+    }
 }
 
 extension PDFColorValue {
@@ -1019,11 +1066,12 @@ extension EditingHitTestResult {
 }
 extension EditingMutationResult {
     nonisolated init(from decoder: any Decoder) throws {
-        let c = try FoundationValueAdmission.container(decoder, keys: ["sessionID", "delta"])
+        let c = try FoundationValueAdmission.container(decoder, keys: ["sessionID", "delta", "pageMapping", "jointTransaction"])
         try WorkerTransportCodec.refuseNulls(c)
         self.init(sessionID: SessionID(rawValue: try c.value(FoundationUUIDPayload.self, "sessionID").rawValue),
-            delta: try c.value(EditDelta.self, "delta"))
-        try delta.validate()
+            delta: try c.value(EditDelta.self, "delta"), pageMapping: try c.optional(PageMapping.self, "pageMapping"),
+            jointTransaction: try c.optional(MultiDocumentRevisionTransaction.self, "jointTransaction"))
+        try validate()
     }
 }
 

@@ -2,7 +2,7 @@ import Foundation
 
 /// A separate transport version; the legacy v1 request/reply grammar stays closed.
 nonisolated enum FoundationStagePhase: String, Codable, Sendable {
-    case inspect, roundTrip, readerInspect, readerQuery, readerBookmark, readerRender
+    case inspect, roundTrip, readerInspect, readerQuery, readerBookmark, readerRender, compare
     case textInspect, textPreview, textEdit, imageInspect, imageEdit, imageExtract
     case contentInspect, contentEdit, presentationInspect, presentationEdit
     #if DEBUG
@@ -12,7 +12,7 @@ nonisolated enum FoundationStagePhase: String, Codable, Sendable {
         #if DEBUG
         if self == .redactionPrepare { return false }
         #endif
-        return self != .inspect && self != .readerInspect && self != .readerQuery
+        return self != .compare && self != .inspect && self != .readerInspect && self != .readerQuery
             && self != .textInspect && self != .textPreview && self != .imageInspect && self != .contentInspect && self != .presentationInspect
     }
 }
@@ -88,6 +88,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     let phase: FoundationStagePhase
     let consent: FoundationSignatureConsent?
     let readerBookmarks: [ReaderBookmark]?
+    var comparisonManifests: [PageManifest]? = nil
     var readerRender: ReaderRenderRequest? = nil
     var textEditing: T033TextOptions? = nil
     var imageResources: [SelectedImageResource]? = nil
@@ -107,6 +108,8 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
         try WorkerTransportCodec.validate(transport)
         _ = try manifest.validated()
+        if phase == .compare { try validateComparison(); return }
+        guard comparisonManifests == nil else { throw OperationError(code: .unsupportedContent) }
         try validateEditingSidebands()
         if phase.isEditingStage { try validateEditing(); return }
         if phase == .readerInspect || phase == .readerQuery || phase == .readerBookmark || phase == .readerRender {
@@ -150,9 +153,9 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "comparisonManifests"]
         #else
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "comparisonManifests"]
         #endif
         let c = try FoundationValueAdmission.container(decoder, keys: keys)
         try WorkerTransportCodec.refuseNulls(c)
@@ -162,6 +165,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         let m = try c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("manifest"))
         try FoundationValueAdmission.refuseUnknownKeys(m, allowed: ["pageIDs"])
         manifest = PageManifest(pageIDs: try m.value([FoundationUUIDPayload].self, "pageIDs").map { PageID(rawValue: $0.rawValue) })
+        comparisonManifests = try c.optional(ComparisonManifestList.self, "comparisonManifests")?.values
         phase = try c.value(FoundationStagePhase.self, "phase")
         consent = try c.optional(FoundationSignatureConsent.self, "consent")
         readerBookmarks = try c.optional([ReaderBookmark].self, "readerBookmarks")
@@ -258,6 +262,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     let error: OperationError?
     /// Absent on unclean teardown; a returned RPC is never a drain receipt.
     let cleanup: FoundationStageCleanup?
+    var comparison: CompareResult? = nil
     var readerQuery: ReaderQueryResult? = nil
     var readerBookmarks: [ReaderBookmark]? = nil
     var readerDescription: ReaderDocumentDescription? = nil
@@ -278,6 +283,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
               sessionID == request.transport.operation.sessionID, revision == request.transport.sources[0].revision,
               stageID == request.transport.stage.stageID, let cleanup else { throw OperationError(code: .verificationFailed) }
         try cleanup.validate(for: request)
+        if request.phase == .compare { try validateComparisonPayload(for: request); return }
+        guard comparison == nil else { throw OperationError(code: .verificationFailed) }
         guard request.phase == .presentationInspect || importedPresentations == nil else { throw OperationError(code: .verificationFailed) }
         #if DEBUG
         if error != nil || request.redaction == nil {
@@ -337,9 +344,9 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "comparison"]
         #else
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "comparison"]
         #endif
         let c = try FoundationValueAdmission.container(decoder, keys: keys)
         try WorkerTransportCodec.refuseNulls(c)
@@ -352,6 +359,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             try FoundationValueAdmission.refuseUnknownKeys(e, allowed: ["code"])
             error = OperationError(code: try e.value(OperationErrorCode.self, "code"))
         } else { error = nil }
+        comparison = try c.optional(CompareResult.self, "comparison")
         cleanup = try c.optional(FoundationStageCleanup.self, "cleanup")
         readerQuery = try c.optional(ReaderQueryResult.self, "readerQuery")
         readerBookmarks = try c.optional([ReaderBookmark].self, "readerBookmarks")
@@ -799,5 +807,100 @@ nonisolated struct ReaderRenderResult: Codable, Sendable, Equatable {
         bytesPerRow = try c.value(Int.self, "bytesPerRow"); pixelFormat = try c.value(PixelFormat.self, "pixelFormat")
         visibleText = try c.optional(String.self, "visibleText")
         workerSeconds = try c.value(Double.self, "workerSeconds"); workerOnMainThread = try c.value(Bool.self, "workerOnMainThread")
+    }
+}
+
+// MARK: - Closed read-only comparison v2 admission
+
+private nonisolated struct ComparisonManifestPayload: Decodable {
+    let value: PageManifest
+    init(from decoder: any Decoder) throws {
+        let c = try FoundationValueAdmission.container(decoder, keys: ["pageIDs"])
+        try WorkerTransportCodec.refuseNulls(c)
+        var pages = try c.nestedUnkeyedContainer(forKey: FoundationValueKey("pageIDs"))
+        if let count = pages.count, count > 1_000 { throw OperationError(code: .resourceLimit) }
+        var ids: [PageID] = []
+        while !pages.isAtEnd {
+            guard ids.count < 1_000 else { throw OperationError(code: .resourceLimit) }
+            ids.append(PageID(rawValue: try pages.decode(FoundationUUIDPayload.self).rawValue))
+        }
+        value = try PageManifest(pageIDs: ids).validated()
+    }
+}
+
+private nonisolated struct ComparisonManifestList: Decodable {
+    let values: [PageManifest]
+    init(from decoder: any Decoder) throws {
+        var list = try decoder.unkeyedContainer()
+        if let count = list.count, count > 2 { throw OperationError(code: .unsupportedContent) }
+        var result: [PageManifest] = []
+        while !list.isAtEnd {
+            guard result.count < 2 else { throw OperationError(code: .unsupportedContent) }
+            result.append(try list.decode(ComparisonManifestPayload.self).value)
+        }
+        values = result
+    }
+}
+
+extension FoundationStageRequest {
+    nonisolated private func validateComparison() throws {
+        guard case .compare(let left, let right, .pageTextRenderHeuristic) = transport.operation.command,
+              let maps = comparisonManifests, maps.count == transport.sources.count,
+              maps.first == manifest, consent == nil, readerBookmarks == nil, readerRender == nil,
+              textEditing == nil, imageResources == nil, imageExtractionDestinationID == nil,
+              linkAttachmentResources == nil, presentation == nil,
+              transport.operation.consentReceipt == nil, transport.operation.outputIntent == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        #if DEBUG
+        guard redaction == nil else { throw OperationError(code: .unsupportedContent) }
+        #endif
+        let primary = OperationSourceBinding(sessionID: transport.operation.sessionID,
+            revisionID: transport.operation.expectedRevisionID)
+        guard left == primary else { throw OperationError(code: .revisionConflict) }
+        let additional = transport.operation.additionalSources ?? []
+        if left == right {
+            guard transport.sources.count == 1, additional.isEmpty else { throw OperationError(code: .unsupportedContent) }
+        } else {
+            guard left.sessionID != right.sessionID, transport.sources.count == 2, additional == [right] else {
+                throw OperationError(code: .unsupportedContent)
+            }
+        }
+        for map in maps {
+            guard map.pageIDs.count <= 1_000 else { throw OperationError(code: .resourceLimit) }
+            guard !map.pageIDs.isEmpty else { throw OperationError(code: .unsupportedContent) }
+            _ = try map.validated()
+        }
+    }
+}
+
+extension FoundationStageReply {
+    nonisolated func validateComparisonPayload(for request: FoundationStageRequest) throws {
+        guard request.phase == .compare, stage == nil, inspection == nil, readerQuery == nil, readerBookmarks == nil,
+              readerDescription == nil, readerRender == nil, textEditing == nil, imageElement == nil,
+              imageExtraction == nil, contentElements == nil, importedPresentations == nil else {
+            throw OperationError(code: .verificationFailed)
+        }
+        #if DEBUG
+        guard redactionReview == nil, redactionVerification == nil else { throw OperationError(code: .verificationFailed) }
+        #endif
+        if error != nil {
+            guard comparison == nil else { throw OperationError(code: .verificationFailed) }
+            return
+        }
+        guard let comparison, let manifests = request.comparisonManifests else { throw OperationError(code: .verificationFailed) }
+        try comparison.validate(for: request.transport.operation)
+        let observations = request.transport.sources.count == 1 ? [comparison.left] : [comparison.left, comparison.right]
+        for index in request.transport.sources.indices {
+            let source = request.transport.sources[index], actual = observations[index]
+            guard actual.binding == OperationSourceBinding(sessionID: source.sessionID, revisionID: source.revision.revisionID),
+                  actual.identity == source.identity, actual.identity.contentHash == source.revision.contentHash,
+                  actual.pages.map(\.pageID) == manifests[index].pageIDs else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
+        // Exact self provenance/geometry is enforced by CompareResult. The wire
+        // cannot authenticate caller-assigned PageIDs or current host geometry;
+        // T051 must also validate(left:right:) with trusted current observations.
     }
 }

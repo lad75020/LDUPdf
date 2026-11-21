@@ -24,6 +24,10 @@ extension FoundationStageRequest {
     }
 
     nonisolated func validateEditing() throws {
+        if case .review(let command) = transport.operation.command {
+            try ReviewStageAdmission.validate(self, command: command)
+            return
+        }
         guard phase.isEditingStage, readerBookmarks == nil, readerRender == nil,
               !manifest.pageIDs.isEmpty, manifest.pageIDs.count <= 1_000,
               transport.sources.count == 1, (transport.operation.additionalSources ?? []).isEmpty,

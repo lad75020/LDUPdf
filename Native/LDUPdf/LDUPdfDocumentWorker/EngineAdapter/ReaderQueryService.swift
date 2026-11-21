@@ -301,74 +301,9 @@ extension ReaderQueryService {
             if request.includeText && !document.allowsCopying {
                 throw OperationError(code: .permissionDenied)
             }
-            let overlayBytes: Data?
-            if try Self.hasVisibleDisplayAnnotation(page) {
-                // Protected APs never enter the plaintext serializer. Inert
-                // navigation-only/content-only pages retain their exact CG path.
-                guard !document.isEncrypted else { throw OperationError(code: .unsupportedContent) }
-                try safePoint()
-                overlayBytes = try Self.prepareDisplayOverlay(bytes, ordinal: ordinal,
-                    pageCount: wire.manifest.pageIDs.count)
-                try safePoint()
-            } else {
-                overlayBytes = nil
-            }
-            // Existing bounded DEBUG observer receives actual private display
-            // bytes only; no stage/canonical/output authority is conferred.
-            #if DEBUG
-            if let overlayBytes { captureDisplay?(overlayBytes) }
-            #endif
-            var overlayDocument: CGPDFDocument?
-            if let overlayBytes {
-                guard let provider = CGDataProvider(data: overlayBytes as CFData),
-                      let overlay = CGPDFDocument(provider), !overlay.isEncrypted,
-                      overlay.numberOfPages == 1, let overlayPage = overlay.page(at: 1),
-                      overlayPage.getBoxRect(.mediaBox) == media,
-                      overlayPage.getBoxRect(.cropBox) == page.getBoxRect(.cropBox),
-                      overlayPage.rotationAngle == page.rotationAngle else {
-                    throw OperationError(code: .unsupportedContent)
-                }
-                overlayDocument = overlay
-            }
-            var raster = Data(count: request.byteCount)
-            try safePoint()
-            try raster.withUnsafeMutableBytes { storage in
-                guard let context = CGContext(data: storage.baseAddress, width: request.pixelWidth, height: request.pixelHeight,
-                    bitsPerComponent: 8, bytesPerRow: request.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else {
-                    throw OperationError(code: .resourceLimit)
-                }
-                let target = CGRect(x: 0, y: 0, width: request.pixelWidth, height: request.pixelHeight)
-                let quarterTurn = page.rotationAngle % 180 != 0
-                let pointTarget = CGRect(x: 0, y: 0,
-                    width: quarterTurn ? crop.height : crop.width,
-                    height: quarterTurn ? crop.width : crop.height)
-                context.setFillColor(CGColor(gray: 1, alpha: 1)); context.fill(target)
-                context.saveGState()
-                context.clip(to: target)
-                // Explicit pixel scaling is required: this runtime's native
-                // fitting centers point-sized content when the target grows.
-                // Keep crop/rotation fitting in the same visible point space
-                // for base content and its exact private AP overlay.
-                context.scaleBy(x: target.width / pointTarget.width, y: target.height / pointTarget.height)
-                context.concatenate(page.getDrawingTransform(.cropBox, rect: pointTarget,
-                    rotate: 0, preserveAspectRatio: false))
-                try safePoint()
-                context.drawPDFPage(page)
-                context.restoreGState()
-                if let overlayPage = overlayDocument?.page(at: 1) {
-                    try safePoint()
-                    context.saveGState()
-                    context.clip(to: target)
-                    context.scaleBy(x: target.width / pointTarget.width, y: target.height / pointTarget.height)
-                    context.concatenate(overlayPage.getDrawingTransform(.cropBox, rect: pointTarget,
-                        rotate: 0, preserveAspectRatio: false))
-                    // No white fill: this page contains only the selected APs.
-                    context.drawPDFPage(overlayPage)
-                    context.restoreGState()
-                }
-            }
-            try safePoint()
+            let raster = try Self.renderSavedDisplay(bytes, page: page, ordinal: ordinal,
+                pageCount: wire.manifest.pageIDs.count, encrypted: document.isEncrypted,
+                request: request, safePoint: safePoint, captureDisplay: captureDisplay)
             var text: String?
             if request.includeText {
                 guard document.allowsCopying,
@@ -385,6 +320,100 @@ extension ReaderQueryService {
             try result.validate(for: wire)
             return (raster, result)
         }
+    }
+
+    /// Shared saved-display primitive. No authoring, SDK resave, file access or
+    /// reader policy is performed here; callers own fresh inspection/permissions.
+    /// Exactly one bounded raster is allocated and all CG owners stay on-lane.
+    static func renderSavedDisplay(_ bytes: Data, page: CGPDFPage, ordinal: Int,
+                                   pageCount: Int, encrypted: Bool, request: ReaderRenderRequest,
+                                   safePoint: () throws -> Void,
+                                   captureDisplay: ((Data) -> Void)? = nil) throws -> Data {
+        dispatchPrecondition(condition: .onQueue(NativeExecutionLane.queue))
+        try safePoint()
+        try request.validate()
+        let media = page.getBoxRect(.mediaBox), crop = page.getBoxRect(.cropBox).intersection(media)
+        guard !crop.isNull, !crop.isInfinite, crop.minX.isFinite, crop.minY.isFinite,
+              crop.width.isFinite, crop.height.isFinite, crop.width > 0, crop.height > 0,
+              crop.maxX.isFinite, crop.maxY.isFinite, page.rotationAngle % 90 == 0 else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        let overlayBytes: Data?
+        if try Self.hasVisibleDisplayAnnotation(page) {
+            // Protected APs never enter the plaintext serializer. Inert
+            // navigation-only/content-only pages retain their exact CG path.
+            guard !encrypted else { throw OperationError(code: .unsupportedContent) }
+            try safePoint()
+            overlayBytes = try Self.prepareDisplayOverlay(bytes, ordinal: ordinal,
+                pageCount: pageCount)
+            try safePoint()
+        } else {
+            overlayBytes = nil
+        }
+        // Existing bounded DEBUG observer receives actual private display
+        // bytes only; no stage/canonical/output authority is conferred.
+        #if DEBUG
+        if let overlayBytes { captureDisplay?(overlayBytes) }
+        #endif
+        var overlayDocument: CGPDFDocument?
+        if let overlayBytes {
+            guard let provider = CGDataProvider(data: overlayBytes as CFData),
+                  let overlay = CGPDFDocument(provider), !overlay.isEncrypted,
+                  overlay.numberOfPages == 1, let overlayPage = overlay.page(at: 1),
+                  overlayPage.getBoxRect(.mediaBox) == media,
+                  overlayPage.getBoxRect(.cropBox) == page.getBoxRect(.cropBox),
+                  overlayPage.rotationAngle == page.rotationAngle else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            overlayDocument = overlay
+        }
+        let quarterTurn = page.rotationAngle % 180 != 0
+        let pointTarget = CGRect(x: 0, y: 0,
+            width: quarterTurn ? crop.height : crop.width,
+            height: quarterTurn ? crop.width : crop.height)
+        let scaleX = CGFloat(request.pixelWidth) / pointTarget.width
+        let scaleY = CGFloat(request.pixelHeight) / pointTarget.height
+        let transform = page.getDrawingTransform(.cropBox, rect: pointTarget, rotate: 0, preserveAspectRatio: false)
+        let fitted = CGAffineTransform(scaleX: scaleX, y: scaleY).concatenating(transform)
+        guard scaleX.isFinite, scaleY.isFinite,
+              [fitted.a, fitted.b, fitted.c, fitted.d, fitted.tx, fitted.ty].allSatisfy(\.isFinite) else {
+            throw OperationError(code: .resourceLimit)
+        }
+        var raster = Data(count: request.byteCount)
+        try safePoint()
+        try raster.withUnsafeMutableBytes { storage in
+            guard let context = CGContext(data: storage.baseAddress, width: request.pixelWidth, height: request.pixelHeight,
+                bitsPerComponent: 8, bytesPerRow: request.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw OperationError(code: .resourceLimit)
+            }
+            let target = CGRect(x: 0, y: 0, width: request.pixelWidth, height: request.pixelHeight)
+            context.setFillColor(CGColor(gray: 1, alpha: 1)); context.fill(target)
+            context.saveGState()
+            context.clip(to: target)
+            // Explicit pixel scaling is required: this runtime's native
+            // fitting centers point-sized content when the target grows.
+            // Keep crop/rotation fitting in the same visible point space
+            // for base content and its exact private AP overlay.
+            context.scaleBy(x: scaleX, y: scaleY)
+            context.concatenate(transform)
+            try safePoint()
+            context.drawPDFPage(page)
+            context.restoreGState()
+            if let overlayPage = overlayDocument?.page(at: 1) {
+                try safePoint()
+                context.saveGState()
+                context.clip(to: target)
+                context.scaleBy(x: scaleX, y: scaleY)
+                context.concatenate(overlayPage.getDrawingTransform(.cropBox, rect: pointTarget,
+                    rotate: 0, preserveAspectRatio: false))
+                // No white fill: this page contains only the selected APs.
+                context.drawPDFPage(overlayPage)
+                context.restoreGState()
+            }
+        }
+        try safePoint()
+        return raster
     }
 
     /// Observe visibility with the actual owning CG page. This preflight keeps
