@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #import "../EngineAdapter/TextEditingSupport/T033TextNative.h"
+#import "../EngineAdapter/PageTransformNative.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -127,6 +128,15 @@ NS_ASSUME_NONNULL_END
 /// Passwords are transient; reports contain only bounded facts and exact output bytes.
 NS_ASSUME_NONNULL_BEGIN
 @interface LDUPdfNativeStage : NSObject
+/// Raw authored bytes, before independent Swift verification; not a stage receipt.
++ (nullable NSArray<NSData *> *)transformPages:(NSArray<LDUPdfPageInput *> *)inputs plans:(NSArray<LDUPdfPagePlan *> *)plans
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(transformPages(_:plans:safePoint:));
+/// Explicit T048 production conservation, inside the same RunStage invocation.
+/// Still requires the unchanged independent final verifier before stage success.
++ (nullable NSArray<NSData *> *)transformPagesConserving:(NSArray<LDUPdfPageInput *> *)inputs plans:(NSArray<LDUPdfPagePlan *> *)plans
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(transformPagesConserving(_:plans:safePoint:));
 + (nullable NSDictionary<NSString *, id> *)inspectPDF:(NSData *)data password:(nullable NSString *)password
     error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(inspect(_:password:));
 + (nullable NSData *)rewritePDF:(NSData *)data password:(nullable NSString *)password

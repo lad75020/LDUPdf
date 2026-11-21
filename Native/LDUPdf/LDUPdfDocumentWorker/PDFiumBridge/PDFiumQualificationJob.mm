@@ -1,4 +1,5 @@
 #import "PDFiumQualificationJob.h"
+#import "../EngineAdapter/PageTransformNative.h"
 #import "../EngineAdapter/TextEditingSupport/T033TextNative.h"
 #import "../EngineAdapter/ImageEditingSupport/ImageEditingNative.h"
 #import "../EngineAdapter/PresentationSupport/PresentationNative.h"
@@ -1576,12 +1577,17 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
 #if DEBUG
             , NSInteger presentationRawLoss = 0
 #endif
+            , NSArray<LDUPdfPageInput*>* pageInputs = nil, NSArray<LDUPdfPagePlan*>* pagePlans = nil,
+            BOOL (NS_NOESCAPE ^pageCheckpoint)(void) = nil, bool pageConservation = false
 ) {
     if (data.length == 0 || data.length > kInputLimit || (password && ([password lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024 ||
         [password rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location != NSNotFound))) StageFail(2);
     // Exactly one new operation, with the legacy positional prefix unchanged.
     const unsigned editingModes = (textInvocation ? 1u : 0u) + (imagePacket ? 1u : 0u)
-        + (presentationPlan ? 1u : 0u) + (presentationInspect ? 1u : 0u) + (selectedAuthoring ? 1u : 0u);
+        + (presentationPlan ? 1u : 0u) + (presentationInspect ? 1u : 0u) + (selectedAuthoring ? 1u : 0u) + (pageInputs ? 1u : 0u);
+    if ((pageConservation && !pageInputs) || (pageInputs != nil) != (pagePlans != nil) || (pageInputs != nil) != (pageCheckpoint != nil)
+        || (pageInputs && (rewrite || password || expected || indices || pageInputs.count == 0 || pageInputs.count > 8
+            || ![pageInputs[0].bytes isEqual:data]))) StageFail(5);
     if (editingModes > 1 || (((textInvocation != nil) || (selectedAuthoring != nil)) != (textCheckpoint != nil)) ||
         (imagePacket && !rewrite) || (presentationPlan && !rewrite) || (presentationInspect && rewrite) || (selectedAuthoring && rewrite) || (imageCheckpoint && !imagePacket) || (presentationCheckpoint && !presentationPlan)) StageFail(5);
 #if DEBUG
@@ -1598,6 +1604,7 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
     NSDictionary* facts;
     NSDictionary* observedObjects = nil;
     NSData* authoredOutput = nil;
+    NSArray<NSData*>* pageOutput = nil;
     NSString* observedReviewText = nil;
     NSDictionary* authoredText = nil;
     NSData* nativeInput = data;
@@ -1627,6 +1634,18 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
             StageFail(reason == FPDF_ERR_SECURITY ? 5 : 1);
         }
         facts = StageFacts(native, document.get(), policies);
+        if (pageInputs) {
+            if (!pageCheckpoint()) StageFail(3);
+            if ([facts[@"securityRevision"] intValue] != -1 || policies.populated.count != 0) StageFail(9);
+            NSInteger code = 0;
+            pageOutput = native.Call([&] {
+                return pageConservation
+                    ? LDUPdfTransformPagesConserving(document.get(), pageInputs, pagePlans, pageCheckpoint, code)
+                    : LDUPdfTransformPages(document.get(), pageInputs, pagePlans, pageCheckpoint, code);
+            });
+            if (!pageOutput || code) StageFail(code ? code : 4);
+            if (!pageCheckpoint()) StageFail(3);
+        }
         if (textInvocation) {
             NSNumber* page = textInvocation[@"page"];
             NSString* binding = textInvocation[@"binding"];
@@ -1846,6 +1865,7 @@ id RunStage(NSData* data, NSString* password, NSDictionary* expected, NSArray<NS
         }
     }
     if (lifetimes.acquired != lifetimes.relinquished || lifetimes.initialized != 1 || lifetimes.destroyed != 1 || process.activeNativeCalls != 0) StageFail(4);
+    if (pageInputs) return pageOutput;
     if (selectedAuthoring) return observedReviewText ? (id)observedReviewText : (id)authoredOutput;
     if (!rewrite) return (textInvocation || presentationInspect) ? observedObjects : facts;
     NSData *output = [NSData dataWithBytes:writer.bytes.data() length:writer.bytes.size()];
@@ -2630,6 +2650,50 @@ id StageError(NSError** error, NSInteger code) {
     } @catch (NSException* exception) { return StageError(error, 4); }
 }
 #endif
++ (NSArray<NSData*>*)transformPages:(NSArray<LDUPdfPageInput*>*)inputs plans:(NSArray<LDUPdfPagePlan*>*)plans
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try { try {
+        if (inputs.count == 0 || inputs.count > 8 || !safePoint) StageFail(5);
+        return RunStage(inputs[0].bytes, nil, nil, nil, false
+#if DEBUG
+            , nil, nil, nil, nil
+#endif
+            , nil, nil, nil, nil, false, nil, nil
+#if DEBUG
+            , 0
+#endif
+            , nil
+#if DEBUG
+            , 0
+#endif
+            , inputs, plans, safePoint);
+    } catch (const StageFailure& failure) { return StageError(error, failure.code); }
+      catch (const Failure& failure) { return StageError(error, static_cast<NSInteger>(failure.code)); }
+      catch (...) { return StageError(error, 4); }
+    } @catch (__unused NSException* exception) { return StageError(error, 4); }
+}
++ (NSArray<NSData*>*)transformPagesConserving:(NSArray<LDUPdfPageInput*>*)inputs plans:(NSArray<LDUPdfPagePlan*>*)plans
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try { try {
+        if (inputs.count == 0 || inputs.count > 8 || !safePoint) StageFail(5);
+        return RunStage(inputs[0].bytes, nil, nil, nil, false
+#if DEBUG
+            , nil, nil, nil, nil
+#endif
+            , nil, nil, nil, nil, false, nil, nil
+#if DEBUG
+            , 0
+#endif
+            , nil
+#if DEBUG
+            , 0
+#endif
+            , inputs, plans, safePoint, true);
+    } catch (const StageFailure& failure) { return StageError(error, failure.code); }
+      catch (const Failure& failure) { return StageError(error, static_cast<NSInteger>(failure.code)); }
+      catch (...) { return StageError(error, 4); }
+    } @catch (__unused NSException* exception) { return StageError(error, 4); }
+}
 + (NSDictionary*)inspectPDF:(NSData*)data password:(NSString*)password error:(NSError**)error {
     @try { try { return RunStage(data, password, nil, nil, false); }
         catch (const StageFailure& failure) { return StageError(error, failure.code); }

@@ -63,6 +63,7 @@
             "Domain/OperationValues.swift",
             "Domain/PageOperationDecoding.swift",
             "Domain/PageOperationValues.swift",
+            "Domain/PageTransformStageValues.swift",
             "Domain/PresentationEditingValues.swift",
             "Domain/ReviewStageValues.swift",
             "Domain/ReviewValueDecoding.swift",
@@ -107,6 +108,7 @@
         }, {
           "target": "LDUPdfTests",
           "inclusions": [
+            "EngineAdapter/PageTransformVerifier.swift",
             "PlatformPDFAdapter/AnnotationService.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035AnnotationInventory.swift",
             "PlatformPDFAdapter/LinkAttachmentSupport/T035Conservation.swift",

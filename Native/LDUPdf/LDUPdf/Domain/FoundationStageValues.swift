@@ -1,10 +1,11 @@
+import CryptoKit
 import Foundation
 
 /// A separate transport version; the legacy v1 request/reply grammar stays closed.
 nonisolated enum FoundationStagePhase: String, Codable, Sendable {
     case inspect, roundTrip, readerInspect, readerQuery, readerBookmark, readerRender
     case textInspect, textPreview, textEdit, imageInspect, imageEdit, imageExtract
-    case contentInspect, contentEdit, presentationInspect, presentationEdit
+    case contentInspect, contentEdit, presentationInspect, presentationEdit, pageTransform
     #if DEBUG
     case redactionPrepare, redactionApply
     #endif
@@ -94,6 +95,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     var imageExtractionDestinationID: UUID? = nil
     var linkAttachmentResources: [SelectedAttachmentResource]? = nil
     var presentation: PresentationEditingOptions? = nil
+    var pageTransform: PageTransformCatalog? = nil
     #if DEBUG
     var redaction: FoundationRedactionPayload? = nil
     #endif
@@ -108,6 +110,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         try WorkerTransportCodec.validate(transport)
         _ = try manifest.validated()
         try validateEditingSidebands()
+        if phase == .pageTransform { _ = try PageTransformAdmission.layout(self); return }
         if phase.isEditingStage { try validateEditing(); return }
         if phase == .readerInspect || phase == .readerQuery || phase == .readerBookmark || phase == .readerRender {
             try validateReader(); return
@@ -150,9 +153,9 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform"]
         #else
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform"]
         #endif
         let c = try FoundationValueAdmission.container(decoder, keys: keys)
         try WorkerTransportCodec.refuseNulls(c)
@@ -171,6 +174,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         imageExtractionDestinationID = try c.optional(UUID.self, "imageExtractionDestinationID")
         linkAttachmentResources = try c.optional([SelectedAttachmentResource].self, "linkAttachmentResources")
         presentation = try c.optional(PresentationEditingOptions.self, "presentation")
+        pageTransform = try c.optional(PageTransformCatalog.self, "pageTransform")
         #if DEBUG
         redaction = try c.optional(FoundationRedactionPayload.self, "redaction")
         #endif
@@ -267,6 +271,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     var imageExtraction: ImageExtractionArtifact? = nil
     var contentElements: [ContentElement]? = nil
     var importedPresentations: [ImportedPresentationSelector]? = nil
+    var pageTransform: PageTransformResult? = nil
     #if DEBUG
     var redactionReview: FoundationRedactionReview? = nil
     var redactionVerification: FoundationRedactionVerification? = nil
@@ -278,6 +283,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
               sessionID == request.transport.operation.sessionID, revision == request.transport.sources[0].revision,
               stageID == request.transport.stage.stageID, let cleanup else { throw OperationError(code: .verificationFailed) }
         try cleanup.validate(for: request)
+        guard request.phase == .pageTransform || pageTransform == nil else { throw OperationError(code: .verificationFailed) }
         guard request.phase == .presentationInspect || importedPresentations == nil else { throw OperationError(code: .verificationFailed) }
         #if DEBUG
         if error != nil || request.redaction == nil {
@@ -293,6 +299,24 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         }
         guard readerQuery == nil, readerBookmarks == nil, readerDescription == nil, readerRender == nil else {
             throw OperationError(code: .verificationFailed)
+        }
+        if request.phase == .pageTransform {
+            if error != nil {
+                guard stage == nil, inspection == nil, pageTransform == nil else { throw OperationError(code: .verificationFailed) }
+            } else {
+                guard let inspection, let stage, let pageTransform, let first = pageTransform.outputs.first else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                try inspection.validate(for: request)
+                try PageTransformAdmission.validate(pageTransform, for: request)
+                let hash = SHA256.hash(data: first.bytes).map { String(format: "%02x", $0) }.joined()
+                guard stage.byteCount == first.bytes.count, stage.contentHash == hash,
+                      stage.byteCount <= request.transport.stage.byteLimit else { throw OperationError(code: .verificationFailed) }
+                guard try JSONEncoder().encode(self).count <= WorkerTransportCodec.maximumWireBytes else {
+                    throw OperationError(code: .resourceLimit)
+                }
+            }
+            return
         }
         if error != nil {
             guard stage == nil, inspection == nil else { throw OperationError(code: .verificationFailed) }
@@ -337,9 +361,9 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform"]
         #else
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform"]
         #endif
         let c = try FoundationValueAdmission.container(decoder, keys: keys)
         try WorkerTransportCodec.refuseNulls(c)
@@ -362,6 +386,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         imageExtraction = try c.optional(ImageExtractionArtifact.self, "imageExtraction")
         contentElements = try c.optional([ContentElement].self, "contentElements")
         importedPresentations = try c.optional([ImportedPresentationSelector].self, "importedPresentations")
+        pageTransform = try c.optional(PageTransformResult.self, "pageTransform")
         #if DEBUG
         redactionReview = try c.optional(FoundationRedactionReview.self, "redactionReview")
         redactionVerification = try c.optional(FoundationRedactionVerification.self, "redactionVerification")
