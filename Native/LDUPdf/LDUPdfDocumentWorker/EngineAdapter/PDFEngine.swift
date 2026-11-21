@@ -18,6 +18,57 @@ nonisolated enum PDFEngine {
         return result
     }
 
+    /// Comparison-only observation of the supplied immutable descriptor bytes.
+    /// Calls the SAME native/PDFKit authored-permission intersection as inspect;
+    /// no alternate command is manufactured to bypass the legacy authorizer.
+    static func inspectComparison(_ bytes: Data, source: WorkerSourceDescriptor, manifest: PageManifest,
+                                  credential: EphemeralPDFCredential?, safePoint: () throws -> Void)
+        throws -> (inspection: FoundationStageInspection, observation: CompareSource) {
+        dispatchPrecondition(condition: .onQueue(NativeExecutionLane.queue))
+        try safePoint()
+        _ = try manifest.validated()
+        guard manifest.pageIDs.count <= 1_000 else { throw OperationError(code: .resourceLimit) }
+        guard !manifest.pageIDs.isEmpty else { throw OperationError(code: .verificationFailed) }
+        guard Int64(bytes.count) == source.byteCount, ReceiverCapabilities.hash(bytes) == source.revision.contentHash,
+              source.identity.contentHash == source.revision.contentHash else { throw OperationError(code: .sourceChanged) }
+        return try autoreleasepool {
+            let document = try PDFKitStage.authenticated(bytes, credential: credential)
+            guard document.pageCount > 0 else { throw OperationError(code: .invalidPDF) }
+            guard document.pageCount <= 1_000 else { throw OperationError(code: .resourceLimit) }
+            guard document.pageCount == manifest.pageIDs.count else { throw OperationError(code: .verificationFailed) }
+            try safePoint()
+            let result = try observed(bytes, source: source, credential: credential, expectedPages: document.pageCount).inspection
+            guard result.source == source, !result.permissions.locked,
+                  result.signatureCount >= 0, result.signatureCount <= 64,
+                  result.certificationPermissions.count == result.signatureCount,
+                  result.certificationPermissions.allSatisfy({ (0...3).contains($0) }),
+                  result.securityRevision == -1 || (2...6).contains(result.securityRevision),
+                  result.permissions.encrypted == (result.securityRevision != -1),
+                  !result.permissions.encrypted || result.permissions.authenticatedRole != .none else {
+                throw OperationError(code: .verificationFailed)
+            }
+            try result.permissions.authorize(.copy)
+            guard document.allowsCopying else { throw OperationError(code: .permissionDenied) }
+            var pages: [ComparePage] = []
+            for index in manifest.pageIDs.indices {
+                try safePoint()
+                try autoreleasepool {
+                    guard let page = document.page(at: index), let ref = page.pageRef else { throw OperationError(code: .invalidPDF) }
+                    func rect(_ r: CGRect) -> PDFRect { PDFRect(x: r.minX, y: r.minY, width: r.width, height: r.height) }
+                    let geometry = try PageGeometry(mediaBox: rect(ref.getBoxRect(.mediaBox)), cropBox: rect(ref.getBoxRect(.cropBox)),
+                        rotationDegrees: Int(ref.rotationAngle)).validated()
+                    pages.append(ComparePage(pageID: manifest.pageIDs[index], geometry: geometry))
+                }
+                try safePoint()
+            }
+            let observation = CompareSource(binding: OperationSourceBinding(sessionID: source.sessionID, revisionID: source.revision.revisionID),
+                identity: source.identity, pages: pages)
+            try observation.validate()
+            try safePoint()
+            return (result, observation)
+        }
+    }
+
     /// Actual import metadata from the descriptor bytes, independently cross-checked
     /// by the existing PDFium facts/PDFKit permission inspection on this lane.
     static func describeReader(_ bytes: Data, request: FoundationStageRequest, credential: EphemeralPDFCredential?,
