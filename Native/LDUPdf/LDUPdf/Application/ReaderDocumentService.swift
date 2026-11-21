@@ -15,6 +15,7 @@ import PDFKit
         case open(FileAccessSelection, EphemeralPDFCredential?), query, bookmarks, bookmark
         case save(FileAccessSelection), history(Bool), close
         case presentation(Bool), render(ReaderRenderRequest), editor(EditorServiceInput)
+        case review(ReviewCommand, [SelectedAttachmentResource])
     }
     let store: SessionStore
     private let grants: FileGrantStore
@@ -45,6 +46,18 @@ import PDFKit
     private var cancelledBeforeAdmission: [UUID] = []
 
     #if DEBUG
+    // Temporary T041 diagnosis. Fixed labels only: no path, document text,
+    // exception detail or authority is recorded. Remove after parent capture.
+    nonisolated enum ReviewBoundaryForQualification: String, Sendable {
+        case idle, openEntered, metadataReservationEntered, metadataReservationPassed, sourceReadEntered, sourceReadPassed
+        case ingressEntered, ingressPassed, workerInspectEntered, workerInspectReturned
+        case bootstrapValidationEntered, bootstrapValidationPassed, storeImportEntered, storeImportPassed
+        case bootstrapPassed, reviewEntered, reviewWorkerEntered, reviewWorkerReturned
+    }
+    private(set) var reviewBoundaryForQualification: ReviewBoundaryForQualification = .idle
+    func recordReviewBoundaryForQualification(_ boundary: ReviewBoundaryForQualification) {
+        reviewBoundaryForQualification = boundary
+    }
     private var nextStageCleanup: (@Sendable (URL) async -> Void)?
     func observeNextStageCleanupForQualification(_ observer: @escaping @Sendable (URL) async -> Void) {
         nextStageCleanup = observer
@@ -77,6 +90,9 @@ import PDFKit
     }
 
     func open(_ selection: FileAccessSelection, credential: EphemeralPDFCredential? = nil) async throws -> DocumentSession {
+        #if DEBUG
+        recordReviewBoundaryForQualification(.openEntered)
+        #endif
         guard selection.role == .sourceRead, selection.bookmark.isEmpty else { throw OperationError(code: .permissionDenied) }
         let request = OperationRequest(operationID: UUID(), sessionID: SessionID(rawValue: UUID()),
             expectedRevisionID: RevisionID(rawValue: UUID()), command: .reader(command: .describe), idempotencyKey: UUID())
@@ -346,7 +362,7 @@ import PDFKit
         try await scheduler.submit(request)
         if cancelledBeforeAdmission.contains(request.operationID) { await scheduler.cancel(request.operationID) }
         switch input {
-        case .open, .presentation, .bookmarks, .render, .close, .editor:
+        case .open, .presentation, .bookmarks, .render, .close, .editor, .review:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
             return try await scheduler.takeEphemeralReaderValue(for: request.operationID).get()
@@ -358,6 +374,11 @@ import PDFKit
     private func execute(_ request: OperationRequest, reporter: SchedulerReporter) async -> SchedulerCompletion<ResultValue> {
         do {
             try request.validate()
+            // T047 admits value models only; no legacy input may execute a page intent.
+            switch request.command {
+            case .pages, .compare: throw OperationError(code: .unsupportedContent)
+            default: break
+            }
             guard let input = inputs[request.operationID] else { throw OperationError(code: .revisionConflict) }
             _ = await reporter.report(.phaseStarted(.preflight))
             let result: ResultValue
@@ -367,6 +388,7 @@ import PDFKit
             case .presentation(let includePDFBytes): result = .presentation(try await loadPresentation(request, includePDFBytes: includePDFBytes))
             case .render(let render): result = .render(try await renderCurrent(request, render: render, reporter: reporter))
             case .editor(let input): result = .editor(try await executeEditor(request, input: input, reporter: reporter))
+            case .review(let command, let resources): result = .editor(try await executeReview(request, command: command, resources: resources, reporter: reporter))
             case .bookmarks: result = .bookmarks(try await inspectCurrent(request, reporter: reporter))
             case .bookmark: result = .session(try await mutateBookmark(request, reporter: reporter))
             case .save(let selection): result = .session(try await publishCurrent(request, selection: selection, reporter: reporter))
@@ -385,24 +407,52 @@ import PDFKit
 
     private func importSelected(_ selection: FileAccessSelection, request: OperationRequest,
                                 credential: EphemeralPDFCredential?, reporter: SchedulerReporter) async throws -> DocumentSession {
+        #if DEBUG
+        recordReviewBoundaryForQualification(.metadataReservationEntered)
+        #endif
         try reserveMetadata()
+        #if DEBUG
+        recordReviewBoundaryForQualification(.metadataReservationPassed)
+        recordReviewBoundaryForQualification(.sourceReadEntered)
+        #endif
         let selected = try await grants.readSnapshot(for: selection, operationID: request.operationID)
+        #if DEBUG
+        recordReviewBoundaryForQualification(.sourceReadPassed)
+        #endif
         guard !selected.bytes.isEmpty else { throw OperationError(code: .invalidPDF) }
         guard selected.bytes.count <= WorkerTransportCodec.maximumInputBytes else { throw OperationError(code: .resourceLimit) }
         let root = workspaceURL
         let ingress: ReaderImportIO.Ingress
+        #if DEBUG
+        recordReviewBoundaryForQualification(.ingressEntered)
+        #endif
         do { ingress = try await Task.detached { try ReaderImportIO.prepare(selected.bytes, root: root, request: request) }.value }
         catch { if (error as? OperationError)?.code == .recoveryRequired { cleanupUncertain = true }; throw error }
+        #if DEBUG
+        recordReviewBoundaryForQualification(.ingressPassed)
+        #endif
         do {
             _ = await reporter.report(.phaseStarted(.worker))
             let wire = FoundationStageRequest(transport: ingress.transport, manifest: PageManifest(pageIDs: []), phase: .readerInspect)
+            #if DEBUG
+            recordReviewBoundaryForQualification(.workerInspectEntered)
+            #endif
             let reply = try await client.execute(wire, credential: credential, sources: [ingress.handle], stages: [])
+            #if DEBUG
+            recordReviewBoundaryForQualification(.workerInspectReturned)
+            #endif
             if let error = reply.error { throw error }
             try reply.validate(for: wire)
             guard let description = reply.readerDescription, let inspected = reply.inspection,
                   let bookmarks = reply.readerBookmarks else { throw OperationError(code: .verificationFailed) }
             _ = await reporter.report(.phaseStarted(.validation))
+            #if DEBUG
+            recordReviewBoundaryForQualification(.bootstrapValidationEntered)
+            #endif
             try await Task.detached { try ReaderImportIO.verify(ingress, expected: selected.bytes, description: description, bookmarks: bookmarks, credential: credential) }.value
+            #if DEBUG
+            recordReviewBoundaryForQualification(.bootstrapValidationPassed)
+            #endif
             try Task.checkCancellation()
             let sourceNow = try await grants.readSnapshot(for: selection, operationID: request.operationID)
             guard sourceNow.fingerprint == selected.fingerprint else { throw OperationError(code: .sourceChanged) }
@@ -418,8 +468,14 @@ import PDFKit
                 pageIDs: description.manifest.pageIDs, titleForUI: selection.selectedURL?.lastPathComponent ?? "PDF",
                 dirty: false, lockState: .unlocked, permissionSnapshot: inspected.permissions, recoveryState: .none)
             try await Task.detached { try ingress.file.validate(ingress.handle) }.value
+            #if DEBUG
+            recordReviewBoundaryForQualification(.storeImportEntered)
+            #endif
             let imported = try await store.importSnapshot(session: session, snapshotFile: ingress.path,
                 closedReaderSessions: closed)
+            #if DEBUG
+            recordReviewBoundaryForQualification(.storeImportPassed)
+            #endif
             try await Task.detached { try ingress.file.validate(ingress.handle) }.value
             // Duplicate-source import may return an existing session with different IDs.
             selections[imported.sessionID] = (selection, selected.fingerprint)
@@ -431,6 +487,9 @@ import PDFKit
             guard await Task.detached(operation: { ReaderImportIO.cleanup(ingress) }).value else {
                 cleanupUncertain = true; throw OperationError(code: .recoveryRequired)
             }
+            #if DEBUG
+            recordReviewBoundaryForQualification(.bootstrapPassed)
+            #endif
             return imported
         } catch {
             // The success-cleanup failure has already consumed the sole close attempt.
@@ -748,7 +807,18 @@ nonisolated struct ReaderPrivateFile: Sendable {
 
     static func status(_ fd: Int32, directory: Bool) throws -> stat {
         var value = stat()
-        guard fstat(fd, &value) == 0,
+        let observed=fstat(fd, &value)
+        #if DEBUG
+        // Temporary fixed-label observation of the EXISTING refusal. No
+        // metadata values, document bytes, path or exception text is logged.
+        if observed != 0 {NSLog("T041-private-status-fstat")}
+        else if value.st_mode & mode_t(S_IFMT) != mode_t(directory ? S_IFDIR:S_IFREG) {NSLog("T041-private-status-kind")}
+        else if value.st_uid != geteuid() {NSLog("T041-private-status-owner")}
+        else if value.st_mode & 0o7777 != (directory ? 0o700:0o600) {NSLog("T041-private-status-mode")}
+        else if directory && value.st_nlink < 2 {NSLog("T041-private-directory-link-count")}
+        else if !directory && value.st_nlink != 1 {NSLog("T041-private-file-link-count")}
+        #endif
+        guard observed == 0,
               value.st_mode & mode_t(S_IFMT) == mode_t(directory ? S_IFDIR : S_IFREG),
               value.st_uid == geteuid(), value.st_mode & 0o7777 == (directory ? 0o700 : 0o600),
               (directory ? value.st_nlink >= 2 : value.st_nlink == 1) else {

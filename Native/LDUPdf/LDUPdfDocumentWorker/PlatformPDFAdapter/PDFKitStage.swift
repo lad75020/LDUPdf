@@ -2,6 +2,9 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import PDFKit
+#if T035_TEST_HOST
+@testable import LDUPdf
+#endif
 
 /// Lane-owned platform transition. Framework objects never escape to XPC/UI.
 nonisolated enum PDFKitStage {
@@ -99,5 +102,20 @@ nonisolated enum PDFKitStage {
             return Inventory(attributes: NSDictionary(dictionary: document.documentAttributes ?? [:]), encrypted: document.isEncrypted,
                 lockedWithoutCredential: locked, role: document.permissionsStatus.rawValue, access: document.accessPermissions.rawValue, pages: pages)
         }
+    }
+}
+
+// Existing component/test callers with no metadata retain strict byte import.
+// Only the validated production producers pass the new immutable intent.
+extension LDUPdfNativeStage {
+    nonisolated static func observeSDKReview(_ data:Data,candidate:Data,page:Int,annotationID:String,subtype:String,
+                                             bounds:[NSNumber],safePoint:()->Bool)throws->LDUPdfSDKReviewObservation {
+        try observeSDKReview(data,candidate:candidate,page:page,annotationID:annotationID,subtype:subtype,
+            bounds:bounds,metadata:nil,safePoint:safePoint)
+    }
+    nonisolated static func applySDKReview(_ data:Data,expectedFacts:[String:Any],candidate:Data,observation:LDUPdfSDKReviewObservation,
+                                           page:Int,annotationID:String,subtype:String,bounds:[NSNumber],safePoint:()->Bool)throws->Data {
+        try applySDKReview(data,expectedFacts:expectedFacts,candidate:candidate,observation:observation,page:page,
+            annotationID:annotationID,subtype:subtype,bounds:bounds,metadata:nil,safePoint:safePoint)
     }
 }

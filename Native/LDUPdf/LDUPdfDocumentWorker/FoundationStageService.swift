@@ -100,6 +100,7 @@ private nonisolated struct FoundationStageProduct {
     var imageExtraction: ImageExtractionArtifact? = nil
     var contentElements: [ContentElement]? = nil
     var importedPresentations: [ImportedPresentationSelector]? = nil
+    var pageTransform: PageTransformResult? = nil
     #if DEBUG
     var review: FoundationRedactionReview? = nil
     var verification: FoundationRedactionVerification? = nil
@@ -206,22 +207,75 @@ private nonisolated final class FoundationStageJob: Sendable {
             guard NativeExecutionLane.begin(token) else { throw OperationError(code: .verificationFailed) }
             try safePoint()
             try request.validate()
-            guard sources.count == 1, stages.count == (request.phase.requiresStage ? 1 : 0) else {
+            guard sources.count == request.transport.sources.count,
+                  (request.phase == .pageTransform || sources.count == 1),
+                  stages.count == (request.phase.requiresStage ? 1 : 0) else {
                 throw OperationError(code: .verificationFailed)
             }
             let before: ReceiverCapabilities.Stamp
+            let sourceBaselines: [ReceiverCapabilities.Stamp]
             if request.phase.requiresStage {
                 let admission = try ReceiverCapabilities.admit(request.transport, sources: sources, stages: stages)
-                before = admission.0[0]; stageBaseline = admission.1
+                sourceBaselines = admission.0; before = admission.0[0]; stageBaseline = admission.1
             } else {
                 before = try ReceiverCapabilities.stamp(sources[0])
                 guard before.links == 1, before.identity == request.transport.sources[0].identity.resourceIdentifier,
                       before.size == request.transport.sources[0].byteCount else { throw OperationError(code: .sourceChanged) }
+                sourceBaselines = [before]
             }
             let (bytes, _) = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+            var capturedInputs = [bytes]
+            for index in sources.indices.dropFirst() {
+                capturedInputs.append(try ReceiverCapabilities.read(sources[index], expected: request.transport.sources[index],
+                    baseline: sourceBaselines[index], safePoint: safePoint).0)
+            }
+            func revalidateSources() throws {
+                for index in sources.indices {
+                    _ = try ReceiverCapabilities.read(sources[index], expected: request.transport.sources[index],
+                        baseline: sourceBaselines[index], safePoint: safePoint)
+                }
+            }
             let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if request.phase == .pageTransform {
+                    let transformed = try PageTransformService.execute(request, capturedInputs: capturedInputs,
+                        credential: secret, safePoint: safePoint)
+                    guard let first = transformed.result.outputs.first else { throw OperationError(code: .verificationFailed) }
+                    var product = FoundationStageProduct(bytes: first.bytes, inspection: transformed.inspection)
+                    product.pageTransform = transformed.result
+                    return product
+                }
+                if case .review(let command) = request.transport.operation.command {
+                    try ReviewStageAdmission.validate(request, command: command)
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    let inspected = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                    #if DEBUG
+                    let capture: ((Data) -> Void)? = { [self] in probe?.recordReader($0) }
+                    #else
+                    let capture: ((Data) -> Void)? = nil
+                    #endif
+                    let output: Data
+                    switch command {
+                    case .measure, .placeAsset, .placeVisualSignature, .addAttachment:
+                        let resources = request.linkAttachmentResources ?? []
+                        let context = try ReviewInventoryReader.prepare(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            resources: resources, safePoint: safePoint).context
+                        let asset: ReviewBundledAsset?
+                        if case .placeAsset(_, _, _, let kind, let id) = command {
+                            asset = try ReviewAssetCatalog.bundled(id: id, kind: kind)
+                        } else { asset = nil }
+                        output = try ReviewAssetService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            context: context, asset: asset, resources: resources, captureCandidate: capture, safePoint: safePoint).bytes
+                    default:
+                        output = try AnnotationService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            captureCandidate: capture, safePoint: safePoint).bytes
+                    }
+                    return FoundationStageProduct(bytes: output, inspection: inspected)
+                }
                 if request.phase.isTextStage {
                     guard let options = request.textEditing else { throw OperationError(code: .unsupportedContent) }
                     #if DEBUG
@@ -576,6 +630,7 @@ private nonisolated final class FoundationStageJob: Sendable {
                 #endif
                 return FoundationStageProduct(bytes: result.0, inspection: result.1)
             }
+            if request.phase == .pageTransform { try validatePageBudget(product) }
             if request.phase.isEditingStage {
                 guard (product.bytes != nil) == request.phase.requiresStage else { throw OperationError(code: .verificationFailed) }
                 if let artifact = product.imageExtraction {
@@ -590,7 +645,7 @@ private nonisolated final class FoundationStageJob: Sendable {
                 }
             }
             try safePoint()
-            _ = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+            try revalidateSources()
             var receipt: WorkerStageReceipt?
             if let output = product.bytes, let stageBaseline {
                 receipt = try ReceiverCapabilities.write(output, to: stages[0], baseline: stageBaseline,
@@ -601,12 +656,18 @@ private nonisolated final class FoundationStageJob: Sendable {
                         #endif
                     })
                 guard fsync(stages[0].fileDescriptor) == 0 else { throw OperationError(code: .verificationFailed) }
-                _ = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
+                try revalidateSources()
             }
             #if DEBUG
             if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
             #endif
             if request.phase.isEditingStage { try validateEditingProduct(product, receipt: receipt) }
+            if request.phase == .pageTransform {
+                guard let receipt, let first = product.pageTransform?.outputs.first,
+                      receipt.byteCount == first.bytes.count, receipt.contentHash == ReceiverCapabilities.hash(first.bytes) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+            }
             try safePoint()
             finish(inspection: product.inspection, stage: receipt, error: nil, cleanRollback: true, product: product)
         } catch {
@@ -634,6 +695,21 @@ private nonisolated final class FoundationStageJob: Sendable {
                 } catch { rollback = false; NativeExecutionLane.poison() }
             }
             finish(inspection: nil, stage: nil, error: (error as? OperationError) ?? OperationError(code: .verificationFailed), cleanRollback: rollback)
+        }
+    }
+    private func validatePageBudget(_ product: FoundationStageProduct) throws {
+        guard let pages = product.pageTransform, product.bytes == pages.outputs.first?.bytes else {
+            throw OperationError(code: .verificationFailed)
+        }
+        try PageTransformAdmission.validate(pages, for: request)
+        var envelope = FoundationStageReply(operationID: request.transport.operation.operationID,
+            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+            stageID: request.transport.stage.stageID, inspection: product.inspection, stage: nil, error: nil, cleanup: nil)
+        envelope.pageTransform = pages
+        // Conservative envelope reservation for the fixed receipt/real close
+        // acknowledgement. No invented receipt or drain is encoded/delivered.
+        guard try JSONEncoder().encode(envelope).count <= WorkerTransportCodec.maximumWireBytes - 4_096 else {
+            throw OperationError(code: .resourceLimit)
         }
     }
     private func validateEditingProduct(_ product: FoundationStageProduct, receipt: WorkerStageReceipt?) throws {
@@ -686,6 +762,7 @@ private nonisolated final class FoundationStageJob: Sendable {
             error: clean ? error : OperationError(code: .verificationFailed), cleanup: ack)
         #endif
         if clean, error == nil {
+            result.pageTransform = product?.pageTransform
             result.readerQuery = product?.readerQuery
             result.readerBookmarks = product?.readerBookmarks
             result.readerDescription = product?.readerDescription

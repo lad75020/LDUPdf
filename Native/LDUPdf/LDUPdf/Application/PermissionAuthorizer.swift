@@ -56,6 +56,11 @@ nonisolated enum PermissionAuthorizer {
             throw OperationError(code: .unsupportedContent)
         }
         try request.validate()
+        // Models do not qualify page execution or comparison through this legacy policy.
+        switch request.command {
+        case .pages, .compare: throw OperationError(code: .unsupportedContent)
+        default: break
+        }
         // This bounded seam inspects one source; never authorize uninspected inputs.
         guard (request.additionalSources ?? []).isEmpty else { throw OperationError(code: .unsupportedContent) }
         try source.revision.validate()

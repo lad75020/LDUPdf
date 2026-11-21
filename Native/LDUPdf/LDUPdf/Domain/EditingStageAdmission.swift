@@ -18,12 +18,17 @@ extension FoundationStageRequest {
         guard phase.isTextStage || textEditing == nil,
               phase.isImageStage || (imageResources == nil && imageExtractionDestinationID == nil),
               phase.isLinkAttachmentStage || linkAttachmentResources == nil,
-              phase == .presentationEdit || presentation == nil else {
+              phase == .presentationEdit || presentation == nil,
+              phase == .pageTransform || pageTransform == nil else {
             throw OperationError(code: .unsupportedContent)
         }
     }
 
     nonisolated func validateEditing() throws {
+        if case .review(let command) = transport.operation.command {
+            try ReviewStageAdmission.validate(self, command: command)
+            return
+        }
         guard phase.isEditingStage, readerBookmarks == nil, readerRender == nil,
               !manifest.pageIDs.isEmpty, manifest.pageIDs.count <= 1_000,
               transport.sources.count == 1, (transport.operation.additionalSources ?? []).isEmpty,
@@ -162,7 +167,7 @@ extension FoundationStageReply {
     /// Shared with the kernel AFTER it has the actual bounded write receipt.
     /// Full validate(for:) separately requires real descriptor-close/drain proof.
     nonisolated func validateEditingPayload(for request: FoundationStageRequest) throws {
-        guard (request.phase == .presentationInspect || importedPresentations == nil),
+        guard pageTransform == nil, (request.phase == .presentationInspect || importedPresentations == nil),
               request.phase.isEditingStage, readerQuery == nil, readerBookmarks == nil,
               readerDescription == nil, readerRender == nil else { throw OperationError(code: .verificationFailed) }
         #if DEBUG
