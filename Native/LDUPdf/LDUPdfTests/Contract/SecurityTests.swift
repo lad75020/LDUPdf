@@ -4,6 +4,36 @@ import Testing
 
 @Suite("T075 security schema admission (not worker or publication evidence)")
 nonisolated struct SecurityTests {
+    @Test func protectAdmitsRevisionBoundIntentWithoutSerializingCredentials() throws {
+        let wire = try T075SecurityWire()
+        // Proposed T075 test contract: the command carries intent, not authority.
+        // Password material and authenticated roles come from execution context.
+        func protect(_ action: [String: Any], revision: RevisionID = T075SecurityWire.revision,
+                     extra: [String: Any] = [:]) throws -> [String: Any] {
+            var payload = extra
+            payload["revisionID"] = try T075SecurityWire.object(revision)
+            payload["command"] = action
+            return ["protect": payload]
+        }
+        let add = ["apply": ["canCopy": false, "canEdit": false, "canAnnotate": false,
+                             "canFill": true, "canSign": false, "canPrint": false]]
+        guard try wire.admits(protect(add), name: "Protect.run apply") else { return }
+        try wire.refuses(protect(add, revision: T075SecurityWire.otherRevision),
+                         reason: "protection settings belong to a stale revision")
+        try wire.refuses(protect(add, extra: ["ownerPassword": "SYNTHETIC-WIRE-ONLY-CANARY"]),
+                         reason: "raw credentials must not enter the serialized request")
+    }
+
+    @Test func removeProtectionAdmitsIntentButNotCallerAssertedAuthority() throws {
+        let wire = try T075SecurityWire()
+        let removal: [String: Any] = ["revisionID": try T075SecurityWire.object(T075SecurityWire.revision),
+                                      "command": ["remove": [String: Any]()]]
+        guard try wire.admits(["protect": removal], name: "Protect.run remove") else { return }
+        var forged = removal
+        forged["authenticatedRole"] = "owner"
+        try wire.refuses(["protect": forged], reason: "request cannot self-assert owner authority")
+    }
+
     @Test func redactionApplyRequiresReviewedRevisionManifestAndLossConsent() throws {
         let wire = try T075SecurityWire()
         let manifestHash = String(repeating: "a", count: 64)
@@ -108,5 +138,65 @@ private nonisolated struct T075SecurityWire {
 
     private static func uuid(_ value: Int) -> UUID {
         UUID(uuidString: String(format: "75000000-0000-0000-0000-%012d", value))!
+    }
+}
+
+@Suite("T075 protection authorization policy (synthetic facts; no Protect.run execution)")
+nonisolated struct ProtectionAuthorizationPolicyTests {
+    @Test func removalRejectsOwnerInspectionFromAnotherOperation() throws {
+        let operationID = UUID(), sessionID = SessionID(rawValue: UUID())
+        let revisionID = RevisionID(rawValue: UUID())
+        let hash = String(repeating: "a", count: 64)
+        let token = SelectionToken(sessionID: sessionID, revisionID: revisionID,
+            pageID: PageID(rawValue: UUID()), engineObjectLocator: "synthetic",
+            boundingQuads: [], contentFingerprint: hash)
+        let request = OperationRequest(operationID: operationID, sessionID: sessionID,
+            expectedRevisionID: revisionID, command: .inspectSelection(token: token), idempotencyKey: UUID())
+        let revision = RevisionBinding(revisionID: revisionID, contentHash: hash)
+        let identity = SourceIdentity(resourceIdentifier: Data(repeating: 1, count: 16), contentHash: hash)
+        func descriptor(_ operationID: UUID) -> WorkerSourceDescriptor {
+            WorkerSourceDescriptor(operationID: operationID, sessionID: sessionID,
+                                   revision: revision, identity: identity, byteCount: 1)
+        }
+        let source = descriptor(operationID)
+        let permissions = PermissionSnapshot(encrypted: true, locked: false, authenticatedRole: .owner,
+            canCopy: true, canEdit: true, canAnnotate: true, canFill: true, canSign: true, canPrint: true)
+        func authorize(using inspectedSource: WorkerSourceDescriptor) throws {
+            let inspection = PermissionInspection(source: inspectedSource, permissions: permissions,
+                                                  certificateSignatures: .absent)
+            try PermissionAuthorizer.authorize(.removeProtection, request: request, source: source, inspection: inspection)
+        }
+        try authorize(using: source)
+        #expect(throws: OperationError(code: .verificationFailed)) {
+            try authorize(using: descriptor(UUID()))
+        }
+    }
+
+    @Test func removalRequiresApplicableAuthorizationForProtectedSource() throws {
+        let operationID = UUID()
+        let sessionID = SessionID(rawValue: UUID())
+        let revisionID = RevisionID(rawValue: UUID())
+        let hash = String(repeating: "a", count: 64)
+        let selection = SelectionToken(sessionID: sessionID, revisionID: revisionID,
+            pageID: PageID(rawValue: UUID()), engineObjectLocator: "synthetic",
+            boundingQuads: [], contentFingerprint: hash)
+        let request = OperationRequest(operationID: operationID, sessionID: sessionID,
+            expectedRevisionID: revisionID, command: .inspectSelection(token: selection), idempotencyKey: UUID())
+        let source = WorkerSourceDescriptor(operationID: operationID, sessionID: sessionID,
+            revision: RevisionBinding(revisionID: revisionID, contentHash: hash),
+            identity: SourceIdentity(resourceIdentifier: Data(repeating: 1, count: 16), contentHash: hash),
+            byteCount: 1)
+
+        func authorize(role: AuthenticatedRole, locked: Bool = false) throws {
+            let permissions = PermissionSnapshot(encrypted: true, locked: locked, authenticatedRole: role,
+                canCopy: true, canEdit: true, canAnnotate: true, canFill: true, canSign: true, canPrint: true)
+            let inspection = PermissionInspection(source: source, permissions: permissions, certificateSignatures: .absent)
+            try PermissionAuthorizer.authorize(.removeProtection, request: request, source: source, inspection: inspection)
+        }
+
+        try authorize(role: .owner)
+        #expect(throws: OperationError(code: .permissionDenied)) { try authorize(role: .user) }
+        #expect(throws: OperationError(code: .authenticationFailed)) { try authorize(role: .none) }
+        #expect(throws: OperationError(code: .passwordRequired)) { try authorize(role: .none, locked: true) }
     }
 }
