@@ -38,8 +38,10 @@ nonisolated struct FormTests {
         #expect(T068PDF.integer(combo, "Ff") == 131072)
         #expect(try T068PDF.options(list) == [["design", "Design"], ["qa", "Quality"]])
         #expect(try T068PDF.options(combo) == [["north", "North"], ["south", "South"]])
-        #expect(T068PDF.name(try #require(fields["initials"]), "FT") == "Sig")
-        #expect(T068PDF.dictionary(try #require(fields["initials"]), "V") == nil)
+        let signatureField = try #require(fields["initials"])
+        #expect(T068PDF.name(signatureField, "FT") == "Sig")
+        #expect((T068PDF.integer(signatureField, "Ff") ?? 0) & 1 == 0)
+        #expect(T068PDF.object(signatureField, "V") == nil)
         for page in 1...2 {
             let expected = T068Fixture.widgets.filter { $0.page == page }
             let actual = try raw.annotations(page).filter { T068PDF.name($0, "Subtype") == "Widget" }
@@ -165,6 +167,226 @@ nonisolated struct FormTests {
             "bounds": try T068Wire.object(T068Wire.bounds), "mark": try T068Wire.object(mark.mark),
             "markID": T068Wire.uuid(15).uuidString
         ]))
+    }
+
+    @Test func visualMarksCannotEnterSignatureFieldValueStage() throws {
+        let bytes = T068Fixture.make(.plain)
+        let manifest = PageManifest(pageIDs: [T068Wire.page, PageID(rawValue: T068Wire.uuid(16))])
+        let stage = WorkerStageDescriptor(stageID: T068Wire.uuid(5), resourceIdentifier: Data(repeating: 2, count: 16),
+            byteLimit: 1_048_576)
+
+        func formSetValueStage(_ command: FormCommand) throws -> FoundationStageRequest {
+            let request = try T068Wire.control(.forms(command: command))
+            let transport = WorkerTransportRequest(schemaVersion: 1, operation: request,
+                sources: [T068Wire.source(request, bytes)], stage: stage)
+            return FoundationStageRequest(transport: transport, manifest: manifest, phase: .formSetValue)
+        }
+
+        let control = try formSetValueStage(.setValue(FormValueChange(field: "person.name", value: .text("After"))))
+        let admitted = try WorkerTransportCodec.decode(FoundationStageRequest.self, JSONEncoder().encode(control))
+        #expect(admitted == control)
+        for kind in ["typed", "drawn"] {
+            let signature = try VisualSignature(signatureID: T068Wire.uuid(15), pageID: T068Wire.page,
+                bounds: T068Wire.bounds, mark: T068Wire.mark(kind))
+            let placement = try FormVisualPlacement(field: "initials", signature: signature)
+            let payload = try JSONEncoder().encode(formSetValueStage(.placeVisualSignature(placement)))
+            try T068Wire.expectError(.unsupportedContent) {
+                _ = try WorkerTransportCodec.decode(FoundationStageRequest.self, payload)
+            }
+        }
+    }
+
+    @Test func certificateSigningPreparationIsAdmittedForExistingSignatureField() throws {
+        let payload = try T068Wire.bytes(T068Wire.forms("prepareCertificateSigning", ["field": "initials"]))
+        let admitted = try JSONDecoder().decode(OperationRequest.self, from: payload)
+        try admitted.validate()
+        try #require(T068Wire.canonical(T068Wire.object(admitted)) == payload,
+            "The selected field and the operation's session and revision bindings must survive admission")
+    }
+
+    @Test func certificateSigningPreparationRejectsMalformedOrAmbiguousPayloads() throws {
+        let malformed: [(String, Any)] = [
+            ("missing field", [:] as [String: String]),
+            ("null field", ["field": NSNull()]),
+            ("non-string field", ["field": 7]),
+            ("empty field", ["field": ""]),
+            ("invalid field key", ["field": "person..initials"]),
+            ("non-object payload", "initials"),
+            ("extra payload key", ["field": "initials", "unexpected": "value"])
+        ]
+        for (reason, payload) in malformed {
+            try T068Wire.refuse(["forms": ["command": ["prepareCertificateSigning": payload]]], reason)
+        }
+        try T068Wire.refuse(T068Wire.forms("prepareCertificateSignature", ["field": "initials"]), "unknown tag")
+        let tags: [String: Any] = ["prepareCertificateSigning": ["field": "initials"], "inventory": [:] as [String: String]]
+        try T068Wire.refuse(["forms": ["command": tags]], "multiple tags")
+    }
+
+    @Test func certificateSigningPreparationRefusesRuntimeAdmission() async throws {
+        let preparation = try CertificateSigningPreparation(field: "initials")
+        let request = try T068Wire.control(.forms(command: .prepareCertificateSigning(preparation)))
+        let source = T068Wire.source(request, Data("T073 descriptor-only control".utf8))
+        let stage = WorkerStageDescriptor(stageID: T068Wire.uuid(5), resourceIdentifier: Data(repeating: 2, count: 16), byteLimit: 4096)
+        let transport = WorkerTransportRequest(schemaVersion: 1, operation: request, sources: [source], stage: stage)
+        let legacy = try JSONEncoder().encode(transport)
+        try T068Wire.expectError(.unsupportedContent) { _ = try WorkerTransportCodec.decodeRequest(legacy) }
+
+        let manifest = PageManifest(pageIDs: [T068Wire.page])
+        for phase in [FoundationStagePhase.formInventory, .formSetValue, .selectiveFlatten, .readerInspect] {
+            let foundation = FoundationStageRequest(transport: transport, manifest: manifest, phase: phase)
+            let modern = try JSONEncoder().encode(foundation)
+            try T068Wire.expectError(.unsupportedContent) { try foundation.validate() }
+            try T068Wire.expectError(.unsupportedContent) { _ = try WorkerTransportCodec.decode(FoundationStageRequest.self, modern) }
+        }
+
+        let inspection = PermissionInspection(source: source, permissions: T068Wire.permissions(fill: true), certificateSignatures: .absent)
+        try T068Wire.expectError(.unsupportedContent) {
+            try PermissionAuthorizer.authorize(.sign, request: request, source: source, inspection: inspection)
+        }
+
+        let scheduler = try OperationScheduler<Bool> { _, _ in
+            Issue.record("Certificate signing preparation reached the executor")
+            return SchedulerCompletion(result: .success(true), drain: .drained)
+        }
+        do {
+            try await scheduler.submit(request)
+            Issue.record("Certificate signing preparation was queued")
+        } catch { #expect(error.code == .unsupportedContent) }
+        let snapshot = await scheduler.snapshot(for: request.operationID)
+        #expect(snapshot?.request == nil)
+    }
+
+    @Test func signingPreparationDecodesOnlyOnItsReadOnlyPhase() throws {
+        let inventory = try signingPreparationInventoryControl()
+        let operation = try T068Wire.control(.forms(command: .prepareCertificateSigning(
+            CertificateSigningPreparation(field: "initials"))))
+        let stage = WorkerStageDescriptor.readOnlyCorrelation(inventory.transport.stage.stageID)
+        let transport = WorkerTransportRequest(schemaVersion: 1, operation: operation,
+            sources: inventory.transport.sources, stage: stage)
+        let request = FoundationStageRequest(transport: transport, manifest: inventory.manifest, phase: .formSigningPreparation)
+        let wire = try JSONEncoder().encode(request)
+        let decoded = try WorkerTransportCodec.decode(FoundationStageRequest.self, wire)
+        #expect(decoded.phase == .formSigningPreparation)
+        #expect(!decoded.phase.requiresStage)
+        #expect(decoded.transport.operation == operation)
+        #expect(decoded.transport.sources == inventory.transport.sources)
+        #expect(decoded.replyCorrelation == inventory.transport.sources.first?.revision)
+        try T068Wire.expectError(.unsupportedContent) { try decoded.validateForExecution() }
+        try decoded.validateForWorkerExecution(hasCredential: false)
+        try T068Wire.expectError(.unsupportedContent) { try decoded.validateForWorkerExecution(hasCredential: true) }
+        let wrongPhase = FoundationStageRequest(transport: transport, manifest: inventory.manifest, phase: .formInventory)
+        try T068Wire.expectError(.unsupportedContent) { try wrongPhase.validateForWorkerExecution(hasCredential: false) }
+        try T068Wire.expectError(.unsupportedContent) {
+            try FoundationStageRequest(transport: inventory.transport, manifest: inventory.manifest,
+                phase: .formSigningPreparation).validateForWorkerExecution(hasCredential: false)
+        }
+
+        let rawRequest = try #require(T068Wire.object(request) as? [String: Any])
+        let rawTransport = try #require(rawRequest["transport"] as? [String: Any])
+        let sources = try #require(rawTransport["sources"] as? [[String: Any]])
+        var wrongSource = try #require(sources.first)
+        var wrongRevision = try #require(wrongSource["revision"] as? [String: Any])
+        wrongRevision["revisionID"] = try T068Wire.object(RevisionID(rawValue: T068Wire.uuid(22)))
+        wrongSource["revision"] = wrongRevision
+        let mutations: [(String, Any)] = [
+            ("operation", try T068Wire.object(inventory.transport.operation)),
+            ("stage", try T068Wire.object(inventory.transport.stage)),
+            ("sources", [] as [[String: Any]]),
+            ("sources", sources + sources),
+            ("sources", [wrongSource])
+        ]
+        for (key, replacement) in mutations {
+            var mutatedTransport = rawTransport
+            mutatedTransport[key] = replacement
+            var mutatedRequest = rawRequest
+            mutatedRequest["transport"] = mutatedTransport
+            #expect(throws: (any Error).self) {
+                try WorkerTransportCodec.decode(FoundationStageRequest.self, T068Wire.canonical(mutatedRequest))
+            }
+        }
+        var requestWithDestination = rawRequest
+        requestWithDestination["imageExtractionDestinationID"] = T068Wire.uuid(23).uuidString
+        try T068Wire.expectError(.unsupportedContent) {
+            _ = try WorkerTransportCodec.decode(FoundationStageRequest.self, T068Wire.canonical(requestWithDestination))
+        }
+        try T068Wire.expectError(.unsupportedContent) {
+            _ = try WorkerTransportCodec.decodeRequest(T068Wire.canonical(rawTransport))
+        }
+    }
+
+    @Test func signingPreparationReplyOnlyAdmitsBoundEligibility() throws {
+        let inventory = try signingPreparationInventoryControl()
+        let operation = try T068Wire.control(.forms(command: .prepareCertificateSigning(
+            CertificateSigningPreparation(field: "initials"))))
+        let stage = WorkerStageDescriptor.readOnlyCorrelation(inventory.transport.stage.stageID)
+        let request = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation,
+            sources: inventory.transport.sources, stage: stage), manifest: inventory.manifest, phase: .formSigningPreparation)
+        let cleanup = FoundationStageCleanup(operationID: operation.operationID, stageID: stage.stageID, received: 1, closed: 1)
+        let envelope = FoundationStageReply(schemaVersion: 2, operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: request.replyCorrelation, stageID: stage.stageID, inspection: nil, stage: nil, error: nil, cleanup: cleanup)
+        var rawReply = try #require(T068Wire.object(envelope) as? [String: Any])
+        let eligibility: [String: Any] = ["field": "initials", "eligible": true]
+        rawReply["signingEligibility"] = eligibility
+
+        func decode(_ payload: [String: Any]) throws -> FoundationStageReply {
+            try FoundationStageReply.decode(T068Wire.canonical(payload), for: request)
+        }
+
+        let reply = try decode(rawReply)
+        #expect(reply.signingEligibility == FoundationSigningEligibility(field: "initials", eligible: true))
+        #expect(reply.revision == request.replyCorrelation)
+        #expect(reply.cleanup == cleanup)
+        #expect(try T068Wire.canonical(T068Wire.object(reply)) == T068Wire.canonical(rawReply))
+        var inventoryFailure = rawReply
+        inventoryFailure["error"] = ["code": OperationErrorCode.verificationFailed.rawValue]
+        #expect(throws: (any Error).self) {
+            try FoundationStageReply.decode(T068Wire.canonical(inventoryFailure), for: inventory)
+        }
+        inventoryFailure.removeValue(forKey: "signingEligibility")
+        let inventoryControl = try FoundationStageReply.decode(T068Wire.canonical(inventoryFailure), for: inventory)
+        #expect(inventoryControl.error?.code == .verificationFailed)
+
+        var badRevision = try #require(rawReply["revision"] as? [String: Any])
+        badRevision["contentHash"] = String(repeating: "0", count: 64)
+        let mutations: [(String, Any?)] = [
+            ("signingEligibility", nil), ("signingEligibility", NSNull()),
+            ("signingEligibility", ["field": "other", "eligible": true]),
+            ("signingEligibility", ["field": "initials"]),
+            ("signingEligibility", ["field": "initials", "eligible": NSNull()]),
+            ("signingEligibility", ["field": "initials", "eligible": true, "identity": "unexpected"]),
+            ("operationID", T068Wire.uuid(23).uuidString),
+            ("sessionID", try T068Wire.object(SessionID(rawValue: T068Wire.uuid(23)))),
+            ("stageID", T068Wire.uuid(23).uuidString), ("revision", badRevision),
+            ("cleanup", try T068Wire.object(FoundationStageCleanup(operationID: cleanup.operationID,
+                stageID: cleanup.stageID, received: 2, closed: 2))),
+            ("cleanup", try T068Wire.object(FoundationStageCleanup(operationID: cleanup.operationID,
+                stageID: cleanup.stageID, received: 1, closed: 0))),
+            ("stage", try T068Wire.object(WorkerStageReceipt(contentHash: request.replyCorrelation.contentHash, byteCount: 1))),
+            ("publication", "unexpected")
+        ]
+        for (key, replacement) in mutations {
+            var mutated = rawReply
+            mutated[key] = replacement
+            #expect(throws: (any Error).self) { try decode(mutated) }
+        }
+        for code in [OperationErrorCode.cancelled, .verificationFailed] {
+            var failed = rawReply
+            failed["error"] = ["code": code.rawValue]
+            #expect(throws: (any Error).self) { try decode(failed) }
+            failed.removeValue(forKey: "signingEligibility")
+            let failure = try decode(failed)
+            #expect(failure.error?.code == code)
+            #expect(failure.signingEligibility == nil)
+        }
+    }
+
+    private func signingPreparationInventoryControl() throws -> FoundationStageRequest {
+        let operation = try T068Wire.control(.forms(command: .inventory))
+        let source = T068Wire.source(operation, Data("T073 wire control".utf8))
+        let stage = WorkerStageDescriptor(stageID: T068Wire.uuid(5), resourceIdentifier: Data(repeating: 2, count: 16), byteLimit: 4096)
+        let control = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation, sources: [source], stage: stage),
+            manifest: PageManifest(pageIDs: [T068Wire.page]), phase: .formInventory)
+        return try WorkerTransportCodec.decode(FoundationStageRequest.self, JSONEncoder().encode(control))
     }
 
     @Test func existingCertificateSignaturePolicyReusesSourceRequestAndActionBoundConsent() throws {

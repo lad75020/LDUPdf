@@ -125,7 +125,7 @@ nonisolated enum SelectiveFlattenService {
         }
     }
 
-    private static func isWidget(_ annotation: PDFAnnotation) -> Bool {
+    static func isWidget(_ annotation: PDFAnnotation) -> Bool {
         annotation.type == "Widget" || annotation.type == "/Widget"
     }
 
@@ -133,9 +133,13 @@ nonisolated enum SelectiveFlattenService {
         annotation.value(forAnnotationKey: .name) as? String
     }
 
-    private static func annotationIdentity(_ annotation: PDFAnnotation, _ revision: RevisionBinding, _ page: Int, _ index: Int) -> UUID {
-        if let name = annotationName(annotation), let identity = UUID(uuidString: name) { return identity }
-        let digest = Array(SHA256.hash(data: Data("\(revision.contentHash):\(page):\(index)".utf8)))
+    static func annotationIdentity(_ annotation: PDFAnnotation, _ revision: RevisionBinding, _ page: Int, _ index: Int) -> UUID {
+        annotationIdentity(name: annotationName(annotation), revisionHash: revision.contentHash, pageIndex: page, ordinal: index)
+    }
+
+    static func annotationIdentity(name: String?, revisionHash: String, pageIndex: Int, ordinal: Int) -> UUID {
+        if let name, let identity = UUID(uuidString: name) { return identity }
+        let digest = Array(SHA256.hash(data: Data("\(revisionHash):\(pageIndex):\(ordinal)".utf8)))
         return UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
                            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
     }

@@ -219,8 +219,8 @@ extension ReaderDocumentService {
         }
         guard receipt.contentHash != source.revision.contentHash else { throw OperationError(code: .verificationFailed) }
         let newID = RevisionID(rawValue: UUID())
-        let after = try await inspectEditorCandidate(bytes, revision: newID, session: session,
-            manifest: source.revision.pageManifest, before: before, command: command, reporter: reporter)
+        let after = try await inspectRevisionCandidate(bytes, revision: newID, session: session,
+            manifest: source.revision.pageManifest, before: before, affectedPages: command.affectedPages, editorCommand: command)
         try Task.checkCancellation()
         _ = try await selectedSource(session, operationID: envelope.operationID)
         guard try await current(envelope) == session else { throw OperationError(code: .revisionConflict) }
@@ -252,8 +252,8 @@ extension ReaderDocumentService {
         return .committed(committed, delta)
     }
 
-    private func inspectEditorCandidate(_ bytes: Data, revision: RevisionID, session: DocumentSession, manifest: PageManifest,
-                                        before: Metadata, command: EditorCommand, reporter: SchedulerReporter) async throws -> Metadata {
+    func inspectRevisionCandidate(_ bytes: Data, revision: RevisionID, session: DocumentSession, manifest: PageManifest,
+                                  before: Metadata, affectedPages: [PageID], editorCommand: EditorCommand? = nil) async throws -> Metadata {
         let root = workspaceURL
         let request = localRequest(session.sessionID, revision, UUID())
         let ingress: ReaderImportIO.Ingress
@@ -272,12 +272,16 @@ extension ReaderDocumentService {
                   inspection.permissions == session.permissionSnapshot, client.foundationDrained else { throw OperationError(code: .verificationFailed) }
             try await Task.detached {
                 try ReaderImportIO.verify(ingress, expected: bytes, description: description, bookmarks: bookmarks, credential: nil)
-                try EditorHostReadback.geometry(command, before: before.description, after: description)
+                if let editorCommand {
+                    try EditorHostReadback.geometry(editorCommand, before: before.description, after: description)
+                } else if description.geometry != before.description.geometry {
+                    throw OperationError(code: .verificationFailed)
+                }
             }.value
             // Metadata inspection alone does not prove ordinary annotation
             // display admission. Exercise the existing real tile preparation on
             // every changed page before adopting otherwise undisplayable bytes.
-            let pages = command.affectedPages.isEmpty ? Array(manifest.pageIDs.prefix(1)) : command.affectedPages
+            let pages = affectedPages.isEmpty ? Array(manifest.pageIDs.prefix(1)) : affectedPages
             for page in pages {
                 try await validateEditorDisplay(ingress, page: page, description: description)
             }

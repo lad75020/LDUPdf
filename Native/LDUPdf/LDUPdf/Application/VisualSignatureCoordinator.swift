@@ -106,17 +106,19 @@ import Security
 
     private let store: any VisualSignatureStore
     private let execute: Executor
+    private let formsPlacement: Bool
     private(set) var current: VisualSignatureValue?
     private(set) var selection: Selection = .current
     private(set) var currentRetainedID: UUID?
 
-    init(store: any VisualSignatureStore, execute: @escaping Executor) {
+    init(store: any VisualSignatureStore, formsPlacement: Bool = false, execute: @escaping Executor) {
         self.store = store
         self.execute = execute
+        self.formsPlacement = formsPlacement
     }
 
     convenience init(service: ReaderDocumentService, store: any VisualSignatureStore = KeychainVisualSignatureStore()) {
-        self.init(store: store) { request, consent in
+        self.init(store: store, formsPlacement: true) { request, consent in
             guard consent == nil else { throw OperationError(code: .fidelityRequiresReview) }
             guard case .review(let command) = request.command else { throw OperationError(code: .unsupportedContent) }
             let envelope = OperationRequest(operationID: request.operationID, sessionID: request.sessionID,
@@ -191,8 +193,9 @@ import Security
         }
         let signature = try VisualSignature(signatureID: UUID(), pageID: pageID, bounds: bounds,
             mark: value(for: selection).mark, reusePolicy: assetID.map { .encryptedOptIn(assetID: $0) } ?? .ephemeral)
-        let command = ReviewCommand.placeVisualSignature(pageID: pageID, annotationID: signature.signatureID,
-            bounds: bounds, mark: signature.mark)
+        let command: ReviewCommand = formsPlacement
+            ? .placeFormsVisualSignature(pageID: pageID, annotationID: signature.signatureID, bounds: bounds, mark: signature.mark)
+            : .placeVisualSignature(pageID: pageID, annotationID: signature.signatureID, bounds: bounds, mark: signature.mark)
         try command.validate()
         let request = OperationRequest(operationID: operationID, sessionID: sessionID, expectedRevisionID: revisionID,
             command: .review(command: command), idempotencyKey: UUID())

@@ -334,6 +334,7 @@ nonisolated enum ReviewCommand: Codable, Sendable, Equatable {
     case deleteAnnotations(annotationIDs: [UUID])
     case placeAsset(pageID: PageID, annotationID: UUID, bounds: PDFRect, kind: ReviewAssetKind, bundledAssetID: String)
     case placeVisualSignature(pageID: PageID, annotationID: UUID, bounds: PDFRect, mark: ReviewVisualMark)
+    case placeFormsVisualSignature(pageID: PageID, annotationID: UUID, bounds: PDFRect, mark: ReviewVisualMark)
     case addAttachment(pageID: PageID, annotationID: UUID, bounds: PDFRect, resourceID: UUID, fileName: String)
 
     func validate() throws(OperationError) {
@@ -359,7 +360,8 @@ nonisolated enum ReviewCommand: Codable, Sendable, Equatable {
         case .exportComments: break
         case .placeAsset(_, _, let bounds, let kind, let asset):
             try ReviewAdmission.rect(bounds); try ReviewAdmission.asset(asset, kind: kind)
-        case .placeVisualSignature(_, _, let bounds, let mark): try ReviewAdmission.rect(bounds); try mark.validate()
+        case .placeVisualSignature(_, _, let bounds, let mark), .placeFormsVisualSignature(_, _, let bounds, let mark):
+            try ReviewAdmission.rect(bounds); try mark.validate()
         case .addAttachment(_, _, let bounds, _, let name): try ReviewAdmission.rect(bounds); try ReviewAdmission.filename(name)
         }
     }
@@ -426,7 +428,8 @@ extension ReviewCommand {
             try admit(page, points: path)
             for target in targets { try admit(page, bounds: target.geometry.bounds) }
         case .addShape(let page, let id, _, let points, _, _), .measure(let page, let id, _, _, let points): try admit(page, id: id, points: points)
-        case .placeAsset(let page, let id, let bounds, _, _), .placeVisualSignature(let page, let id, let bounds, _): try admit(page, id: id, bounds: bounds)
+        case .placeAsset(let page, let id, let bounds, _, _), .placeVisualSignature(let page, let id, let bounds, _),
+             .placeFormsVisualSignature(let page, let id, let bounds, _): try admit(page, id: id, bounds: bounds)
         case .addAttachment(let page, let id, let bounds, let resource, _):
             try admit(page, id: id, bounds: bounds)
             guard context.attachmentResourceIDs.contains(resource) else { throw OperationError(code: .permissionDenied) }

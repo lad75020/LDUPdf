@@ -188,6 +188,7 @@ nonisolated enum ReviewAssetService {
             defer { withExtendedLifetime(native) {} }
             let pageID: PageID, annotationID: UUID, annotation: PDFAnnotation
             var signature: VisualSignatureValue?, assetHash: String?, measured: ReviewMeasurement?
+            var typedPlacement: ReviewStageVerifier.FormsSignaturePlacement?, requestedStrokes: [[PDFPoint]]?
             switch command {
             case .measure(let page, let id, let kind, let calibration, let points):
                 guard resources.isEmpty, asset == nil else { throw unsupported() }
@@ -198,14 +199,33 @@ nonisolated enum ReviewAssetService {
                 try admitBounds(bounds, page: page, context: context)
                 let label = try measurementLabel(measurement)
                 annotation = try ReviewMeasurementAnnotation(bounds: rect(bounds), points: points, closed: kind != .length, label: label)
-            case .placeVisualSignature(let page, let id, let bounds, let mark):
+            case .placeVisualSignature(let page, let id, let bounds, let mark),
+                 .placeFormsVisualSignature(let page, let id, let bounds, let mark):
                 guard resources.isEmpty, asset == nil else { throw unsupported() }
-                pageID = page; annotationID = id; signature = try VisualSignatureValue(mark: mark)
+                let value = try VisualSignatureValue(mark: mark)
+                pageID = page; annotationID = id; signature = value
+                let placement: ReviewStageVerifier.FormsSignaturePlacement?
+                if case .placeFormsVisualSignature = command {
+                    guard let geometry = context.pages.first(where: { $0.pageID == page })?.geometry else {
+                        throw OperationError(code: .revisionConflict)
+                    }
+                    let rotation = geometry.rotationDegrees
+                    if rotation == 0 { placement = nil }
+                    else { placement = try ReviewStageVerifier.FormsSignaturePlacement(bounds: rect(bounds), rotation: rotation) }
+                } else { placement = nil }
                 switch mark {
-                case .typed(let text, let name): annotation = try typed(text, fontName: name, bounds: rect(bounds))
+                case .typed(let text, let name):
+                    if let placement {
+                        guard name == "Helvetica" else { throw unsupported() }
+                        annotation = try ReviewPracticalSignatureAnnotation(bounds: placement.logicalBounds, text: text)
+                        typedPlacement = placement
+                    } else { annotation = try typed(text, fontName: name, bounds: rect(bounds)) }
                 case .drawn:
                     annotation = PDFAnnotation(bounds: rect(bounds), forType: .ink, withProperties: nil)
-                    try addPaths(try VisualSignatureValue(mark: mark).placedStrokes(in: bounds), to: annotation)
+                    let strokes = if let placement { try placement.placedStrokes(value) }
+                                  else { try value.placedStrokes(in: bounds) }
+                    try addPaths(strokes, to: annotation)
+                    requestedStrokes = strokes
                     annotation.color = NSColor(srgbRed:0,green:0,blue:0,alpha:1)
                     let border = PDFBorder(); border.lineWidth = 1; annotation.border = border
                 }
@@ -258,25 +278,24 @@ nonisolated enum ReviewAssetService {
             let priorCount = page.annotations.count
             guard priorCount < 4096 else { throw OperationError(code: .resourceLimit) }
             let metadata:LDUPdfSDKReviewMetadata?
-            if case .placeVisualSignature(_,_,_,.typed(let text,let fontName))=command {
+            if case .typed(let text,let fontName)?=signature?.mark {
                 // Requested text/name and the fitted public producer font are
                 // operation facts, captured before any raw candidate readback.
                 guard let font=annotation.font,font.fontName==fontName else {throw unsupported()}
                 guard let author=annotation.userName, let ascii=author.data(using:.ascii),
                       !ascii.isEmpty,ascii.count<=128,ascii.allSatisfy({(32...126).contains($0)}) else {throw unsupported()}
                 if let practical=annotation as? ReviewPracticalSignatureAnnotation {
-                    metadata=practical.plan.metadata(author:author)
+                    metadata=practical.plan.metadata(author:author,formsRotation:typedPlacement?.rotation)
                 } else {metadata=LDUPdfSDKReviewMetadata(singleLineText:text,fontName:fontName,fontSize:Double(font.pointSize),producerAuthor:author)}
             } else {metadata=nil}
             annotation.modificationDate = nil; annotation.shouldDisplay = true; annotation.shouldPrint = true
             guard annotation.setValue(annotationID.uuidString, forAnnotationKey: .name) else { throw unsupported() }
             let expectedInk: ExpectedInkGeometry?
-            if case .placeVisualSignature(_, _, let box, .drawn) = command, let signature {
-                expectedInk = try expectedInkGeometry(annotation, id: annotationID,
-                    requestedStrokes: signature.placedStrokes(in: box))
+            if let requestedStrokes {
+                expectedInk = try expectedInkGeometry(annotation, id: annotationID, requestedStrokes: requestedStrokes)
             } else { expectedInk = nil }
             #if DEBUG && (T035_TEST_HOST || T042_TEST_HOST)
-            if let metadata, case .placeVisualSignature(_,_,_,.typed(let requestedText,let requestedFont)) = command {
+            if let metadata, case .typed(let requestedText,let requestedFont)? = signature?.mark {
                 // Immutable operation/producer facts, BEFORE serialization or
                 // candidate readback. Test-host attachment, never an admission.
                 let intent = ["status=UNQUALIFIED_OUTPUT intentBeforeSDKSerialization=1",
@@ -301,10 +320,10 @@ nonisolated enum ReviewAssetService {
             guard let subtype = annotation.type else { throw unsupported() }
             let final = try ReviewStageVerifier.importAdded(candidate, original: bytes, facts: prepared.facts,
                 page: pageIndex, index: priorCount, id: annotationID, subtype: subtype, bounds: annotation.bounds, metadata: metadata,
-                capture: captureImportedCandidate, safePoint: safePoint)
+                savedBounds: typedPlacement?.bounds, capture: captureImportedCandidate, safePoint: safePoint)
             try verifySaved(final, pageIndex: pageIndex, index: priorCount, expected: annotation,
                 annotationID: annotationID, visibleText: measured == nil ? nil:annotation.contents,
-                expectedInk: expectedInk, safePoint: safePoint)
+                expectedInk: expectedInk, formsPlacement: typedPlacement, safePoint: safePoint)
             if let measurement=measured,let label=annotation.contents {
                 try ReviewStageVerifier.measurementAppearance(final,page:pageIndex,id:annotationID,bounds:annotation.bounds,
                     measurement:measurement,label:label,safePoint:safePoint)
@@ -313,11 +332,11 @@ nonisolated enum ReviewAssetService {
                 switch signature.mark {
                 case .drawn:
                     let b=annotation.bounds
-                    let placement=PDFRect(x:b.minX,y:b.minY,width:b.width,height:b.height)
+                    guard let requestedStrokes else { throw loss() }
                     try ReviewStageVerifier.authoredSRGB(final,page:pageIndex,index:priorCount,
                         color:.init(red:0,green:0,blue:0,alpha:1),safePoint:safePoint)
                     try ReviewStageVerifier.inkAppearance(final,page:pageIndex,index:priorCount,bounds:b,
-                        strokes:signature.placedStrokes(in:placement),color:.init(red:0,green:0,blue:0,alpha:1),
+                        strokes:requestedStrokes,color:.init(red:0,green:0,blue:0,alpha:1),
                         width:1,opacity:1,safePoint:safePoint)
                 case .typed(let text,let fontName):
                     guard (annotation is ReviewTypedSignatureAnnotation || annotation is ReviewPracticalSignatureAnnotation),Array(annotation.contents?.utf16 ?? "".utf16)==Array(text.utf16),
@@ -495,6 +514,7 @@ nonisolated enum ReviewAssetService {
     static func verifySaved(_ bytes: Data, pageIndex: Int, index: Int, expected: PDFAnnotation,
                                     annotationID: UUID, visibleText: String? = nil,
                                     expectedInk: ExpectedInkGeometry? = nil, verifiedCalloutIntent: Bool = false,
+                                    formsPlacement: ReviewStageVerifier.FormsSignaturePlacement? = nil,
                                     safePoint: @escaping () throws -> Void) throws {
         try safePoint()
         ReviewStageVerifier.trace(.semanticEntered)
@@ -511,7 +531,7 @@ nonisolated enum ReviewAssetService {
         defer { withExtendedLifetime(reopened) {} }
         guard let page = reopened.page(at: pageIndex), page.annotations.indices.contains(index) else { throw loss() }
         let saved = page.annotations[index]
-        guard (expected.type == "Text" || saved.bounds == expected.bounds), saved.type == expected.type, saved.hasAppearanceStream,
+        guard (expected.type == "Text" || saved.bounds == (formsPlacement?.bounds ?? expected.bounds)), saved.type == expected.type, saved.hasAppearanceStream,
               saved.contents?.utf8.map({ $0 }) == expected.contents?.utf8.map({ $0 }),
               saved.value(forAnnotationKey: .name) as? String == annotationID.uuidString,
               saved.shouldDisplay, saved.shouldPrint, saved.action == nil, saved.value(forAnnotationKey: .widgetFieldType) == nil else { throw loss() }
@@ -645,7 +665,8 @@ nonisolated enum ReviewAssetService {
         // Text-note SDK getters expand their display icon. The independent
         // stored /Rect check in importAdded uses the requested rectangle.
         if expected.type != "Text" {
-            guard coordinates == [expected.bounds.minX, expected.bounds.minY, expected.bounds.maxX, expected.bounds.maxY].map(Double.init) else { throw loss() }
+            let bounds = formsPlacement?.bounds ?? expected.bounds
+            guard coordinates == [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].map(Double.init) else { throw loss() }
         }
         var subtype: UnsafePointer<CChar>?
         guard CGPDFDictionaryGetName(raw, "Subtype", &subtype), let subtype, String(cString: subtype) == expected.type else { throw loss() }
@@ -681,7 +702,8 @@ nonisolated enum ReviewAssetService {
         if let practical=expected as? any ReviewPracticalTextProducer {
             guard let text=expected.contents,let author=expected.userName else {throw loss()}
             try ReviewStageVerifier.practicalSingleLineAppearance(bytes,page:pageIndex,index:index,id:annotationID,
-                bounds:expected.bounds,text:text,author:author,mode:practical.plan.mode,safePoint:safePoint)
+                bounds:formsPlacement?.bounds ?? expected.bounds,text:text,author:author,mode:practical.plan.mode,
+                formsPlacement:formsPlacement,safePoint:safePoint)
         } else if expected is ReviewTypedSignatureAnnotation {
             // Mandatory even for a semantic-only call with the genuine private
             // producer. Trusted class selects the full NEW proof; candidate Q

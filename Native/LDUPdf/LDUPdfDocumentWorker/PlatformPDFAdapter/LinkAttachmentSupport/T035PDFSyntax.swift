@@ -16,6 +16,7 @@ nonisolated indirect enum T035PDFValue: Equatable, Sendable {
 nonisolated final class T035PDFSyntax {
     static let maximumObjects = 20_000
     static let maximumNodes = 100_000
+    private static let maximumObjectLoadingDepth = 32
     private nonisolated enum InputBytes: RandomAccessCollection {
         case mutation([UInt8])
         case selectedContent(Data)
@@ -44,9 +45,11 @@ nonisolated final class T035PDFSyntax {
     private var ends: [T035PDFReference: Int] = [:]
     private var parsed: [T035PDFReference: T035PDFValue] = [:]
     private var loading = Set<T035PDFReference>()
+    private let objectLoadingLimit: Int?
     private var nodes = 0
     private let safePoint: () throws -> Void
     private var streamExtents: [T035PDFReference: Range<Int>]?
+    private var signatureContents: [T035PDFReference: Range<Int>]?
     private nonisolated struct StreamKey: Hashable { let flate: Bool; let bytes: Data }
     private var decoded: [StreamKey: Data] = [:]
 
@@ -54,12 +57,26 @@ nonisolated final class T035PDFSyntax {
         try self.init(data, captureStreamExtents: false, safePoint: safePoint)
     }
 
-    private init(_ data: Data, captureStreamExtents: Bool, safePoint: @escaping () throws -> Void) throws {
+    convenience init(_ data: Data, captureSignatureContents: Bool, signatureObjectLoadingLimit: Int? = nil,
+                     safePoint: @escaping () throws -> Void = {}) throws {
+        try self.init(data, captureStreamExtents: false, captureSignatureContents: captureSignatureContents,
+            signatureObjectLoadingLimit: signatureObjectLoadingLimit, safePoint: safePoint)
+    }
+
+    private init(_ data: Data, captureStreamExtents: Bool, captureSignatureContents: Bool = false,
+                 signatureObjectLoadingLimit: Int? = nil, safePoint: @escaping () throws -> Void) throws {
         guard !data.isEmpty, data.count <= WorkerTransportCodec.maximumStageBytes,
               data.starts(with: Data("%PDF-1.".utf8)) else { throw OperationError(code: .invalidPDF) }
         bytes = captureStreamExtents ? .selectedContent(data) : .mutation(Array(data))
         self.safePoint = safePoint
         streamExtents = captureStreamExtents ? [:] : nil
+        signatureContents = captureSignatureContents ? [:] : nil
+        if captureSignatureContents {
+            let maximum = Self.maximumObjectLoadingDepth
+            objectLoadingLimit = min(signatureObjectLoadingLimit ?? maximum, maximum)
+        } else {
+            objectLoadingLimit = captureStreamExtents ? Self.maximumObjectLoadingDepth : nil
+        }
         guard bytes.count > 8, (48...55).contains(bytes[7]), bytes[8] == 10 || bytes[8] == 13 else { throw unsupported() }
         let tailStart = max(0, data.count - 4096), tail = data.suffix(4096)
         guard let marker = tail.range(of: Data("startxref".utf8), options: .backwards) else { throw unsupported() }
@@ -117,6 +134,10 @@ nonisolated final class T035PDFSyntax {
         var expanded = 0
         for value in parsed.values {
             if case .stream(let dictionary, let raw) = value {
+                if captureSignatureContents {
+                    guard dictionary[key("F")] == nil, dictionary[key("FFilter")] == nil,
+                          dictionary[key("FDecodeParms")] == nil else { throw unsupported() }
+                }
                 let key = try streamKey(dictionary, raw: raw)
                 let remaining = Int(WorkerTransportCodec.maximumStageBytes) - expanded
                 let payload: Data
@@ -185,7 +206,7 @@ nonisolated final class T035PDFSyntax {
     func object(_ ref: T035PDFReference) throws -> T035PDFValue {
         try safePoint()
         if let value = parsed[ref] { return value }
-        guard streamExtents == nil || loading.count < 32,
+        guard objectLoadingLimit.map({ loading.count < $0 }) ?? true,
               loading.insert(ref).inserted, let start = offsets[ref], let end = ends[ref] else { throw unsupported() }
         defer { loading.remove(ref) }
         var c = Cursor(owner: self, position: start, limit: end)
@@ -215,7 +236,52 @@ nonisolated final class T035PDFSyntax {
         try c.expect("endobj"); try c.space()
         guard c.position == end else { throw unsupported() }
         if let extent { streamExtents?[ref] = extent }
+        if let span = c.contentsToken, case .dictionary(let entries) = value,
+           entries[key("Type")] == .name(key("Sig")) {
+            signatureContents?[ref] = span
+        }
         parsed[ref] = value; return value
+    }
+
+    func signatureContentsSpan(for reference: T035PDFReference) -> Range<Int>? { signatureContents?[reference] }
+
+    func requirePassiveSignatureProfile(field: T035PDFReference, signature: T035PDFReference) throws {
+        guard signatureContents?[signature] != nil else { throw unsupported() }
+        func check(_ value: T035PDFValue, reference: T035PDFReference? = nil) throws {
+            try safePoint()
+            switch value {
+            case .dictionary(let entries), .stream(let entries, _):
+                func resolved(_ entry: String) throws -> T035PDFValue {
+                    try entries[key(entry)].map(resolve) ?? .null
+                }
+                let type = try resolved("Type")
+                let subtype = try resolved("Subtype")
+                let transform = try resolved("TransformMethod")
+                guard type != .name(key("Action")), entries[key("PresSteps")] == nil,
+                      try resolved("A") == .null,
+                      subtype != .name(key("RichMedia")), subtype != .name(key("Screen")),
+                      subtype != .name(key("3D")), type != .name(key("DocTimeStamp")),
+                      transform != .name(key("DocMDP")), transform != .name(key("FieldMDP")),
+                      reference == signature || (type != .name(key("Sig")) && entries[key("ByteRange")] == nil) else {
+                    throw unsupported()
+                }
+                if try resolved("FT") == .name(key("Sig")) {
+                    guard try resolved("DV") == .null else { throw unsupported() }
+                    if reference == field {
+                        guard entries[key("V")] == .reference(signature), try resolved("SV") == .null,
+                              try resolved("Lock") == .null else { throw unsupported() }
+                    } else {
+                        guard try resolved("V") == .null else { throw unsupported() }
+                    }
+                }
+                for item in entries.values { try check(item) }
+            case .array(let items):
+                for item in items { try check(item) }
+            default: break
+            }
+        }
+        try check(.dictionary(trailer))
+        for (reference, value) in parsed { try check(value, reference: reference) }
     }
 
     var root: T035PDFValue { trailer[key("Root")]! }
@@ -277,6 +343,7 @@ nonisolated final class T035PDFSyntax {
             default: break
             }
         }
+        if signatureContents != nil { try check(.dictionary(trailer), depth: 0) }
         for value in parsed.values { try safePoint(); try check(value, depth: 0) }
     }
 
@@ -284,6 +351,7 @@ nonisolated final class T035PDFSyntax {
         let owner: T035PDFSyntax
         var position: Int
         let limit: Int
+        var contentsToken: Range<Int>? = nil
         var peek: UInt8? { position < limit ? owner.bytes[position] : nil }
         func starts(_ text: String) -> Bool {
             let token = Array(text.utf8)
@@ -335,6 +403,15 @@ nonisolated final class T035PDFSyntax {
                     guard entries.count < 10_000, peek == 47 else { throw owner.unsupported() }
                     let name = try readName()
                     guard entries[name] == nil else { throw owner.unsupported() }
+                    if depth == 0, owner.signatureContents != nil, name == owner.key("Contents") {
+                        try space()
+                        if peek == 60, !starts("<<") {
+                            let start = position
+                            entries[name] = try value(depth: depth + 1)
+                            contentsToken = start..<position
+                            continue
+                        }
+                    }
                     entries[name] = try value(depth: depth + 1)
                 }
             }

@@ -18,6 +18,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case presentation(ReaderPresentationSnapshot), render(ReaderRenderPage), editor(EditorServiceResult)
         case reviewComments(ReviewCommentListResult), reviewExport(OutputPublicationReceipt)
         case reviewCommitted(ReviewCommitResult)
+        case forms(FormsResult)
         case moved(MultiDocumentMoveResult)
         case pages(PagesHostResult), comparison(CompareResult)
         case conversion(ConversionResult), created(CreateResult), ocr(OCRResult)
@@ -28,6 +29,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case save(FileAccessSelection), history(Bool), close
         case presentation(Bool), render(ReaderRenderRequest), editor(EditorServiceInput)
         case review(ReviewCommand, [SelectedAttachmentResource])
+        case forms(FormsAction)
         case reviewRead(ReviewCommand, FileAccessSelection?)
         case move(MultiDocumentMoveRequest)
         case pages(FileAccessSelection?), comparison
@@ -394,9 +396,10 @@ nonisolated struct ReaderMoveReservation: Sendable {
         guard !cleanupUncertain else { throw OperationError(code: .recoveryRequired) }
         guard completedCloseTickets[request.operationID] == nil else { throw OperationError(code: .revisionConflict) }
         guard inputs.count < 8, inputs[request.operationID] == nil else { throw OperationError(code: .resourceLimit) }
+        guard !cancelledBeforeAdmission.contains(request.operationID) else { throw OperationError(code: .cancelled) }
+        try request.command.requireImplementedFormsExecution(allowsSelectiveFlatten: true)
         inputs[request.operationID] = input
         defer { inputs.removeValue(forKey: request.operationID) }
-        guard !cancelledBeforeAdmission.contains(request.operationID) else { throw OperationError(code: .cancelled) }
         try await scheduler.submit(request)
         if cancelledBeforeAdmission.contains(request.operationID) { await scheduler.cancel(request.operationID) }
         switch input {
@@ -404,7 +407,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
             return try await scheduler.takeEphemeralPagesValue(for: request).get()
         case .move:
             return try await scheduler.takeEphemeralMoveValue(for: request).get()
-        case .open, .presentation, .bookmarks, .render, .close, .editor, .review, .reviewRead,
+        case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .review, .reviewRead,
              .t101Export, .t101Capabilities, .t101OCR:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
@@ -443,6 +446,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
             case .t101Capabilities: result = .t101Capabilities(try await executeT101Capabilities(request, reporter: reporter))
             case .t101OCR(let input): result = .t101OCR(try await executeT101OCR(request, input: input, reporter: reporter))
             case .editor(let input): result = .editor(try await executeEditor(request, input: input, reporter: reporter))
+            case .forms(let action): result = .forms(try await executeForms(request, action: action, reporter: reporter))
             case .review(let command, let resources): result = .reviewCommitted(try await executeReview(request, command: command, resources: resources, reporter: reporter))
             case .reviewRead(let command, let selection): result = try await executeReviewRead(request, command: command, selection: selection, reporter: reporter)
             case .move(let move):
@@ -578,6 +582,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
     func current(_ request: OperationRequest) async throws -> DocumentSession {
         let session = try await snapshot(session: request.sessionID)
         guard session.currentRevisionID == request.expectedRevisionID else { throw OperationError(code: .revisionConflict) }
+        try request.command.requireImplementedFormsExecution(allowsSelectiveFlatten: true)
         return session
     }
 

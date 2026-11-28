@@ -137,6 +137,22 @@ final class DocumentSessionViewModel {
         return output
     }
 
+    func formsOperation<Value>(expected: RevisionID,
+        execute: @MainActor (SessionID, RevisionID, UUID) async throws -> (Value, DocumentSession?)) async throws -> Value {
+        var output: Value?
+        try await perform { ticket in
+            try self.requireReadable()
+            let revision = try self.revision(ticket)
+            guard revision == expected else { throw OperationError(code: .revisionConflict) }
+            let (value, committed) = try await execute(ticket.session, revision, ticket.id)
+            output = value
+            if let committed { return .editorCommitted(committed) }
+            return .unchanged
+        }
+        guard let output else { throw OperationError(code: .verificationFailed) }
+        return output
+    }
+
     /// Review uses the same operation ticket, cancellation and canonical snapshot
     /// adoption as the editor. The reader supplies its existing shared service.
     func review(_ command: ReviewCommand,

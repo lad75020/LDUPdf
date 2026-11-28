@@ -12,6 +12,7 @@
 #include <qpdf/Pipeline.hh>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -1433,7 +1434,7 @@ void ReviewSingleLineFontSource(QPDF& pdf,NSData *candidate,SelectedFontPrograms
     Need(fonts.bytes.size()==1,9);
     auto const& captured=*fonts.bytes.begin();const bool canary=ReviewStringEqual(metadata.text,@"Ada e\u0301");
     if(ReviewPracticalIntent(metadata)) {
-        NSMutableArray<NSNumber *> *pairs=[NSMutableArray array];for(NSUInteger i=0;i<metadata.glyphLayout.count;i+=8){[pairs addObject:metadata.glyphLayout[i+1]];[pairs addObject:metadata.glyphLayout[i]];}
+        NSMutableArray<NSNumber *> *pairs=[NSMutableArray array];for(NSUInteger i=0;i<metadata.text.length*8;i+=8){[pairs addObject:metadata.glyphLayout[i+1]];[pairs addObject:metadata.glyphLayout[i]];}
         auto proof=ReviewProveTrustedSubset(captured.second,metadata.trustedTables,pairs,checkpoint);Need(proof.end==captured.second.size(),9);
     } else {
     Need(captured.second.size()==(canary?7284u:6488u),9);
@@ -3175,6 +3176,14 @@ bool ReviewOrdinaryIntent(LDUPdfSDKReviewMetadata *m) {
 bool ReviewCalloutIntent(LDUPdfSDKReviewMetadata *metadata) {
     return ReviewOrdinaryIntent(metadata) && ReviewStringEqual(metadata.ordinaryKind,@"callout");
 }
+int ReviewFormsSignatureRotation(LDUPdfSDKReviewMetadata *metadata) {
+    if(!metadata || metadata.kind!=LDUPdfSDKReviewMetadataKindPracticalText || metadata.glyphLayout.count==metadata.text.length*8)return 0;
+    Need(metadata.glyphLayout.count==metadata.text.length*8+1,9);
+    id operand=metadata.glyphLayout.lastObject;
+    Need([operand isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)operand)!=CFBooleanGetTypeID(),9);
+    double value=[operand doubleValue];Need(value==90 || value==180 || value==270,9);
+    return static_cast<int>(value);
+}
 void ReviewMetadata(LDUPdfSDKReviewMetadata *m,NSString *subtype) {
     if(!m)return;
     Need([m isMemberOfClass:LDUPdfSDKReviewMetadata.class],9);
@@ -3204,9 +3213,11 @@ void ReviewMetadata(LDUPdfSDKReviewMetadata *m,NSString *subtype) {
             [m.producerAuthor lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<=128 &&
             [m.trustedTables isKindOfClass:NSArray.class] && m.trustedTables.count==13 &&
             [m.textBounds isKindOfClass:NSArray.class] && m.textBounds.count==4 &&
-            [m.glyphLayout isKindOfClass:NSArray.class] && m.glyphLayout.count==m.text.length*8,9);
+            [m.glyphLayout isKindOfClass:NSArray.class] && (m.glyphLayout.count==m.text.length*8 ||
+                (m.kind==LDUPdfSDKReviewMetadataKindPracticalText && m.glyphLayout.count==m.text.length*8+1)),9);
         for(NSArray *values in @[m.textBounds,m.glyphLayout])for(id v in values)
             Need([v isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)v)!=CFBooleanGetTypeID() && std::isfinite([v doubleValue]) && std::abs([v doubleValue])<=1e9,9);
+        (void)ReviewFormsSignatureRotation(m);
         Need(m.textBounds[2].doubleValue>4 && m.textBounds[3].doubleValue>4,9);
         NSData *encoded=[m.text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:NO];Need(encoded.length==m.text.length,9);
         NSString *roundTrip=[[NSString alloc] initWithData:encoded encoding:NSMacOSRomanStringEncoding];
@@ -3278,6 +3289,28 @@ std::set<std::string> ReviewRawKeys(H dictionary) {
 void ReviewExactNumber(H value,double expected) {
     Need(!value.isIndirect() && value.isNumber() && std::isfinite(value.getNumericValue()) &&
          value.unparseResolved()==H::newReal(expected,17).unparseResolved(),9);
+}
+int ReviewFormsPageRotation(QPDFPageObjectHelper& page) {
+    H value=page.getAttribute("/Rotate",false);
+    if(!value.isInteger())return 0;
+    auto remainder=value.getIntValue()%360;
+    return int((remainder+360)%360);
+}
+std::array<double,4> ReviewFormsSignatureRect(LDUPdfSDKReviewMetadata *metadata,int rotation) {
+    double x=metadata.textBounds[0].doubleValue,y=metadata.textBounds[1].doubleValue;
+    double width=metadata.textBounds[2].doubleValue,height=metadata.textBounds[3].doubleValue;
+    if(rotation==90 || rotation==270)std::swap(width,height);
+    return {x,y,x+width,y+height};
+}
+std::array<double,6> ReviewFormsSignatureMatrix(double width,double height,int rotation) {
+    if(rotation==90)return {0,1,-1,0,height,0};
+    if(rotation==180)return {-1,0,0,-1,width,height};
+    Need(rotation==270,9);return {0,-1,1,0,0,width};
+}
+template<size_t Count> H ReviewFormsSignatureNumbers(std::array<double,Count> const& values) {
+    std::vector<H> operands;operands.reserve(Count);
+    for(double value:values)operands.push_back(H::newReal(value,17));
+    return H::newArray(operands);
 }
 // Prove every actual stroke uses the sole measured GS1 alpha. q/Q restoration
 // is interpreted; an unused state or a later opaque stroke cannot certify it.
@@ -3351,13 +3384,21 @@ void ReviewUsedHelvetica(H font,H desc,H file,NSArray<NSData *> *trustedTables,N
     H widths=font.getKey("/Widths");Need(!widths.isIndirect() && widths.isArray() && widths.getArrayNItems()==last-first+1,9);
     for(unsigned code=first;code<=last;++code){H n=widths.getArrayItem(int(code-first));auto metric=evidence.codeWidth.find(code);Need(!n.isIndirect() && n.isInteger() && n.getIntValue()==(metric==evidence.codeWidth.end()?0:metric->second),9);}
 }
-void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
+void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void),int rotation=0) {
     Need(ReviewPracticalIntent(m),9);Safe(checkpoint);
-    double x=m.textBounds[0].doubleValue,y=m.textBounds[1].doubleValue,w=m.textBounds[2].doubleValue,h=m.textBounds[3].doubleValue;
-    H rect=selected.getKey("/Rect");Need(!rect.isIndirect() && rect.isArray() && rect.getArrayNItems()==4,9);double coordinates[4]={x,y,x+w,y+h};
+    double x=m.textBounds[0].doubleValue,y=m.textBounds[1].doubleValue;
+    double w=m.textBounds[2].doubleValue,h=m.textBounds[3].doubleValue;
+    H rect=selected.getKey("/Rect");Need(!rect.isIndirect() && rect.isArray() && rect.getArrayNItems()==4,9);auto coordinates=ReviewFormsSignatureRect(m,rotation);
     for(int i=0;i<4;++i)ReviewExactNumber(rect.getArrayItem(i),coordinates[i]);
     H ap=selected.getKey("/AP"),normal=ap.getKey("/N");Need(!ap.isIndirect() && ReviewRawKeys(ap)==std::set<std::string>{"/N"} && normal.isIndirect() && normal.isStream(),9);
-    H form=normal.getDict();Need(ReviewRawKeys(form)==std::set<std::string>{"/BBox","/Filter","/Length","/Resources","/Subtype","/Type"},9);
+    H form=normal.getDict();std::set<std::string> formKeys={"/BBox","/Filter","/Length","/Resources","/Subtype","/Type"};
+    if(rotation) {
+        formKeys.insert("/Matrix");H matrix=form.getKey("/Matrix");
+        Need(!matrix.isIndirect() && matrix.isArray() && matrix.getArrayNItems()==6,9);
+        auto expected=ReviewFormsSignatureMatrix(w,h,rotation);
+        for(int i=0;i<6;++i)ReviewExactNumber(matrix.getArrayItem(i),expected[i]);
+    }
+    Need(ReviewRawKeys(form)==formKeys,9);
     for(auto const& e:form.getDictAsMap())Need(!e.second.isIndirect(),9);
     Need(form.getKey("/Type").isNameAndEquals("/XObject") && form.getKey("/Subtype").isNameAndEquals("/Form") && form.getKey("/Filter").isNameAndEquals("/FlateDecode"),9);
     auto encoded=Stream(normal),program=Stream(normal,true);Need(encoded.size()>0 && encoded.size()<=1048576 && program.size()<=1048576 &&
@@ -3376,7 +3417,7 @@ void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontProgram
     for(auto const& e:profile.getDictAsMap())Need(!e.second.isIndirect(),9);
     ReviewDigest(Stream(icc),"80e79ecf6f2fbcc7641c08a003c5a2331c0e703281d8d934be5643eaa558bbdb");
     ReviewDigest(Stream(icc,true),"2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e");
-    NSMutableArray<NSNumber *> *pairs=[NSMutableArray array];for(NSUInteger i=0;i<m.glyphLayout.count;i+=8){[pairs addObject:m.glyphLayout[i+1]];[pairs addObject:m.glyphLayout[i]];}
+    NSMutableArray<NSNumber *> *pairs=[NSMutableArray array];for(NSUInteger i=0;i<m.text.length*8;i+=8){[pairs addObject:m.glyphLayout[i+1]];[pairs addObject:m.glyphLayout[i]];}
     ReviewUsedHelvetica(font,desc,file,m.trustedTables,pairs,fonts,checkpoint);
 #if DEBUG
     NSLog(@"T042-practical-subset-passed");
@@ -3388,7 +3429,7 @@ void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontProgram
     std::string expected="q Q q 0 0 "+ReviewSeven(w)+" "+ReviewSeven(h)+" re W n /CS1 cs ";
     if(textBox)expected+="1 1 1 sc 0 0 "+ReviewSeven(w)+" "+ReviewSeven(h)+" re f ";
     expected+="0 0 0 sc ";
-    for(NSUInteger i=0;i<m.glyphLayout.count;i+=8) {
+    for(NSUInteger i=0;i<m.text.length*8;i+=8) {
         Safe(checkpoint);expected+="q 1 0 0 1 "+ReviewSeven(-x)+" "+ReviewSeven(-y)+" cm BT "+ReviewSeven(m.fontSize)+" 0 0 "+ReviewSeven(m.fontSize)+" "+
             ReviewSeven(m.glyphLayout[i+4].doubleValue)+" "+ReviewSeven(m.glyphLayout[i+5].doubleValue)+" Tm /TT1 1 Tf "+
             H::newString(std::string(1,char(m.glyphLayout[i+1].unsignedIntValue))).unparse()+" Tj ET Q ";
@@ -4082,10 +4123,35 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
         for(int i=0;i<4;++i){double x=bbox[(i&1)?2:0],y=bbox[(i&2)?3:1];double a=m[0]*x+m[2]*y+m[4],b=m[1]*x+m[3]*y+m[5];loX=std::min(loX,a);hiX=std::max(hiX,a);loY=std::min(loY,b);hiY=std::max(hiY,b);}
         Need(hiX>loX && hiY>loY,9);double w=rect[2]-rect[0],h=rect[3]-rect[1],sx=w/(hiX-loX),sy=h/(hiY-loY);
         auto number=[](double n){Need(std::isfinite(n) && std::abs(n)<=1e9,9);return H::newReal(n,17).unparse();};
+        std::string transform=number(sx)+" 0 0 "+number(sy)+" "+number(-loX*sx)+" "+number(-loY*sy);
+        H normalDict=normal.getDict(),border=selected.getKey("/BS");
+        if([kind isEqual:@"reviewAppearanceText"] && matrix.isArray() && !matrix.isIndirect() && bbox[0]==0 && bbox[1]==0 &&
+           selected.getKey("/Subtype").isNameAndEquals("/FreeText") && selected.getKey("/Q").isInteger() && selected.getKey("/Q").getIntValue()==0 &&
+           selected.getKey("/F").isInteger() && selected.getKey("/F").getIntValue()==4 && selected.getKey("/P").isSameObjectAs(page) &&
+           border.isDictionary() && !border.isIndirect() && ReviewRawKeys(border)==std::set<std::string>{"/W"} &&
+           border.getKey("/W").isInteger() && border.getKey("/W").getIntValue()==0 &&
+           ReviewRawKeys(selected)==std::set<std::string>{"/AP","/BS","/Contents","/DA","/F","/NM","/P","/Q","/Rect","/Subtype","/T"} &&
+           ReviewRawKeys(normalDict)==std::set<std::string>{"/BBox","/Filter","/Length","/Matrix","/Resources","/Subtype","/Type"} &&
+           normalDict.getKey("/Type").isNameAndEquals("/XObject") && normalDict.getKey("/Subtype").isNameAndEquals("/Form")) {
+            const int rotation=ReviewFormsPageRotation(pages[pageIndex]);
+            if(rotation==90 || rotation==180 || rotation==270) {
+                const auto expected=ReviewFormsSignatureMatrix(bbox[2],bbox[3],rotation);
+                bool matches=true;
+                for(size_t index=0;index<expected.size();++index) {
+                    H operand=matrix.getArrayItem(int(index));
+                    matches=matches && !operand.isIndirect() && operand.unparseResolved()==H::newReal(expected[index],17).unparseResolved();
+                }
+                if(matches) {
+                    w=bbox[2];h=bbox[3];
+                    transform=number(m[0])+" "+number(m[2])+" "+number(m[1])+" "+number(m[3])+" "+
+                        number(-m[0]*m[4]-m[1]*m[5])+" "+number(-m[2]*m[4]-m[3]*m[5]);
+                }
+            }
+        }
         QPDF carrier;carrier.emptyPDF();H form=carrier.copyForeignObject(normal);
         H resources=H::newDictionary(),objects=H::newDictionary();objects.replaceKey("/Selected",form);resources.replaceKey("/XObject",objects);
         H p=H::newDictionary();p.replaceKey("/Type",H::newName("/Page"));p.replaceKey("/MediaBox",H::newArray({H::newInteger(0),H::newInteger(0),H::newReal(w,17),H::newReal(h,17)}));p.replaceKey("/Resources",resources);
-        p.replaceKey("/Contents",carrier.newStream("q "+number(sx)+" 0 0 "+number(sy)+" "+number(-loX*sx)+" "+number(-loY*sy)+" cm /Selected Do Q\n"));
+        p.replaceKey("/Contents",carrier.newStream("q "+transform+" cm /Selected Do Q\n"));
         QPDFPageDocumentHelper(carrier).addPage(QPDFPageObjectHelper(carrier.makeIndirectObject(p)),false);
         return Write(carrier,checkpoint);
     }
@@ -4273,7 +4339,14 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
         Need([o.source isEqualToData:source] && [o.candidate isEqualToData:candidate] && o.page==pageIndex &&
              [o.annotationID isEqual:identity] && [o.subtype isEqual:subtype] && [o.bounds isEqualToArray:intent[@"bounds"]] &&
              ReviewSameMetadata(o.metadata,metadata),9);
-        H bounds=ReviewBounds(intent[@"bounds"]);PageBounds(pages[pageIndex],bounds);
+        H bounds=ReviewBounds(intent[@"bounds"]);
+        const int rotation=ReviewFormsSignatureRotation(metadata);
+        H savedBounds=bounds;
+        if(rotation) {
+            Need(ReviewFormsPageRotation(pages[pageIndex])==rotation,9);
+            savedBounds=ReviewFormsSignatureNumbers(ReviewFormsSignatureRect(metadata,rotation));
+        }
+        PageBounds(pages[pageIndex],savedBounds);
         SelectedFontPrograms fonts;QPDF generated;ReadChecked(generated,candidate,checkpoint,&fonts);
         if(ReviewSingleLineIntent(metadata) || ReviewPracticalIntent(metadata))ReviewSingleLineFontSource(generated,candidate,fonts,metadata,checkpoint);
         ReviewFontBoundary(generated,"read-checked",&fonts);
@@ -4327,6 +4400,12 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
 #endif
         ReviewFontBoundary(generated,"exact-compare",&fonts);Need(!generated.anyWarnings(),9);
         if(ReviewCalloutIntent(metadata))ReviewAdaptCalloutAppearance(base,imported,metadata);
+        if(rotation) {
+            imported.replaceKey("/Rect",savedBounds);
+            H normal=imported.getKey("/AP").getKey("/N");
+            normal.getDict().replaceKey("/Matrix",ReviewFormsSignatureNumbers(
+                ReviewFormsSignatureMatrix(metadata.textBounds[2].doubleValue,metadata.textBounds[3].doubleValue,rotation)));
+        }
         imported.replaceKey("/P",page);annotations.push_back(imported);
     } else if([kind isEqual:@"sdkLink"]) {
         NSArray *keys=@[@"kind",@"page",@"index",@"change",@"candidate",@"observedIDs"];
@@ -4442,7 +4521,9 @@ BOOL LDUPdfVerifyPracticalReview(NSData *bytes,NSInteger page,NSInteger index,NS
         Need(page>=0 && size_t(page)<pages.size() && index>=0,9);auto items=Annotations(pages[page].getObjectHandle()).getArrayAsVector();Need(size_t(index)<items.size(),9);
         H a=items[index];Need(a.isDictionary() && a.getKey("/Subtype").isNameAndEquals("/FreeText") && a.getKey("/NM").isString() && a.getKey("/NM").getUTF8Value()==identity.UTF8String,9);
         Need(fonts.bytes.empty(),9); // final bytes have ordinary exact Lengths
-        ReviewPracticalAP(a,metadata,fonts,checkpoint);Safe(checkpoint);return YES;
+        const int rotation=ReviewFormsSignatureRotation(metadata);
+        if(rotation)Need(ReviewFormsPageRotation(pages[page])==rotation,9);
+        ReviewPracticalAP(a,metadata,fonts,checkpoint,rotation);Safe(checkpoint);return YES;
     }catch(Refusal const& e){code=e.code;}catch(...){code=4;}}@catch(NSException *){code=4;}return NO;
 }
 

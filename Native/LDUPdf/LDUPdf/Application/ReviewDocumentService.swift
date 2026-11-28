@@ -150,7 +150,11 @@ extension ReaderDocumentService {
         let session = try await current(envelope)
         let identity = try ReviewStageAdmission.identity(command)
         let signature: VisualSignatureValue?
-        if case .placeVisualSignature(_, _, _, let mark) = command { signature = try VisualSignatureValue(mark: mark) } else { signature = nil }
+        switch command {
+        case .placeVisualSignature(_, _, _, let mark), .placeFormsVisualSignature(_, _, _, let mark):
+            signature = try VisualSignatureValue(mark: mark)
+        default: signature = nil
+        }
         try session.permissionSnapshot.authorize(.annotate)
         _ = try await selectedSource(session, operationID: envelope.operationID)
         try reserveMetadata()

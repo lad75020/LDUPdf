@@ -12,6 +12,7 @@ import Observation
     let model: DocumentSessionViewModel
     let editor = EditorViewModel()
     let review = ReviewViewModel()
+    let forms = FormsViewModel()
     private let service: ReaderDocumentService
     private(set) var displayPayload: ReaderPresentationSnapshot?
     private(set) var loadState: ReaderPresentationLoadState = .idle
@@ -297,6 +298,72 @@ import Observation
             return value
         } catch {
             fail(error, clearsDisplay: false)
+            throw error
+        }
+    }
+
+    func cancelCurrentAction() {
+        guard let operation = forms.cancellationTicket(currentOperation: model.presentation.operationID) else { return }
+        Task { @MainActor in
+            guard model.presentation.operationID == operation else { return }
+            await model.cancelCurrentOperation()
+        }
+    }
+
+    func performForms(_ action: FormsAction, revision: RevisionID) async throws -> FormsResult {
+        try await runForms(revision: revision) { session, current, operation in
+            let applying: Bool
+            if case .setValue = action { applying = self.forms.applyInProgress } else { applying = false }
+            if applying {
+                try self.forms.checkApplyCancellation()
+                self.forms.activeApplyOperation = operation
+            }
+            defer { if applying { self.forms.activeApplyOperation = nil } }
+            let result = try await self.service.forms(session: session, revision: current, action: action, operationID: operation)
+            if case .committed(let committed) = result { return (result, committed) }
+            return (result, nil)
+        }
+    }
+
+    func placeFormsSignature(revision: RevisionID, page: PageID, bounds: PDFRect, mark: ReviewVisualMark) async throws -> RevisionID {
+        try await runForms(revision: revision) { session, current, operation in
+            guard self.selectedPageID == page, self.displayPayload?.revisionID == current else {
+                throw OperationError(code: .revisionConflict)
+            }
+            guard self.forms.snapshot?.inspection.source.sessionID == session,
+                  self.forms.restriction([.annotate], revision: current) == nil else {
+                throw OperationError(code: .permissionDenied)
+            }
+            let coordinator = VisualSignatureCoordinator(service: self.service)
+            switch mark {
+            case .typed(let text, let font): try coordinator.createTyped(name: text, fontName: font)
+            case .drawn(let strokes): try coordinator.createDrawn(strokes: strokes)
+            }
+            let placement = try coordinator.preparePlacement(sessionID: session, revisionID: current,
+                destination: .page(pageID: page, bounds: bounds), operationID: operation)
+            guard case .review(let command) = placement.request.command else { throw OperationError(code: .unsupportedContent) }
+            let result = try await self.service.review(session: session, revision: current, command: command, operationID: operation)
+            guard let revision = result.session.currentRevisionID else { throw OperationError(code: .verificationFailed) }
+            return (revision, result.session)
+        }
+    }
+
+    private func runForms<Value>(revision: RevisionID,
+        execute: @MainActor (SessionID, RevisionID, UUID) async throws -> (Value, DocumentSession?)) async throws -> Value {
+        guard model.snapshot.currentRevisionID == revision else { throw OperationError(code: .revisionConflict) }
+        guard canRead, !commandsBlocked, admission?.begin() ?? true else { throw OperationError(code: .resourceLimit) }
+        defer { admission?.end() }
+        do {
+            let result = try await model.formsOperation(expected: revision, execute: execute)
+            if model.snapshot.currentRevisionID != revision {
+                redoTargets = []
+                await loadPresentation()
+            }
+            return result
+        } catch {
+            if let failure = error as? OperationError, [.workerCrashed, .recoveryRequired].contains(failure.code) {
+                fail(error, clearsDisplay: false)
+            }
             throw error
         }
     }

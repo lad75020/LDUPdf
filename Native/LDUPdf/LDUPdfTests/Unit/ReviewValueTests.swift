@@ -93,6 +93,25 @@ import XCTest
         }
     }
 
+    func testFormsVisualSignatureIntentIsDistinctAndRejectsCallerRotation() throws {
+        let mark = ReviewVisualMark.typed(text: "Signer", fontName: "Helvetica")
+        let legacy = ReviewCommand.placeVisualSignature(pageID: second, annotationID: rootID, bounds: rect, mark: mark)
+        let forms = ReviewCommand.placeFormsVisualSignature(pageID: second, annotationID: rootID, bounds: rect, mark: mark)
+        try closedRoundTrip(forms)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let operation = request(forms)
+        XCTAssertEqual(try decoder.decode(OperationRequest.self, from: encoder.encode(operation)), operation)
+        for (command, tag) in [(legacy, "placeVisualSignature"), (forms, "placeFormsVisualSignature")] {
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(command)) as? [String: Any])
+            XCTAssertEqual(Set(json.keys), Set([tag]))
+            var payload = try XCTUnwrap(json[tag] as? [String: Any])
+            payload["rotationDegrees"] = 90
+            let injected = try JSONSerialization.data(withJSONObject: [tag: payload])
+            XCTAssertThrowsError(try decoder.decode(ReviewCommand.self, from: injected))
+        }
+    }
+
     func testExistingReaderAndContentEnvelopeShapesRemainCompatible() throws {
         for command in [DocumentCommand.reader(command: .describe),
                         .content(command: .addAttachment(pageID: second, fileName: "selected.txt", resourceID: resourceID)),

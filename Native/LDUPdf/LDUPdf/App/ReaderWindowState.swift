@@ -121,12 +121,14 @@ import UniformTypeIdentifiers
     func showOrganizer() {
         guard !application.isBusy, let active, active.canRead else { return }
         active.editor.hide(); active.review.hide()
+        active.forms.visible = false
         comparison.invalidate(); pages.show(reader: active)
     }
     func showComparison() {
         guard !application.isBusy, active?.canRead == true else { return }
         pages.visible = false; pages.comparing = true
         active?.editor.hide(); active?.review.hide()
+        active?.forms.visible = false
         comparison.show(window: self)
     }
     /// Independent of the active document: creation reads only inputs chosen
@@ -173,13 +175,21 @@ import UniformTypeIdentifiers
         guard !application.isBusy, let active, active.canRead else { return }
         pages.visible = false; pages.comparing = false
         active.review.hide()
+        active.forms.visible = false
         active.editor.show(tool)
     }
     func showReview() {
         guard !application.isBusy, let active, active.canRead else { return }
         pages.visible = false; pages.comparing = false
         active.editor.hide()
+        active.forms.visible = false
         active.review.show()
+    }
+    func showForms() {
+        guard !application.isBusy, let active, active.canRead, !active.commandsBlocked else { return }
+        pages.visible = false; pages.comparing = false
+        active.editor.hide(); active.review.hide()
+        active.forms.visible = true
     }
     func chooseReviewAttachment() async {
         guard let document = active, let revision = document.model.snapshot.currentRevisionID,

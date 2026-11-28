@@ -1,0 +1,1 @@
+../../LDUPdfDocumentWorker/PlatformPDFAdapter/SavedPDFSignatureVerifier.swift

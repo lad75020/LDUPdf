@@ -158,11 +158,16 @@ import SwiftUI
             }
             HStack {
                 Text(state.status).accessibilityIdentifier("reader.status").accessibilityValue(state.status)
-                if state.model.presentation.isBusy {
+                if state.model.presentation.isBusy || state.forms.applyInProgress {
                     ProgressView().controlSize(.mini)
-                    Button("Cancel Action") { Task { await state.model.cancelCurrentOperation() } }
-                        .disabled(state.model.presentation.cancellationRequested)
-                        .help("Request cancellation and wait for the active action to finish")
+                    if !state.forms.applyInProgress || state.forms.canCancelApply {
+                        Button("Cancel Action") {
+                            state.cancelCurrentAction()
+                        }
+                            .disabled(state.model.presentation.cancellationRequested || state.forms.applyCancellationRequested)
+                            .accessibilityIdentifier("reader.cancelAction")
+                            .help("Request cancellation and wait for the active action to finish")
+                    }
                 }
                 Spacer()
                 Text(state.model.snapshot.dirty ? "Unsaved changes" : "Unchanged")

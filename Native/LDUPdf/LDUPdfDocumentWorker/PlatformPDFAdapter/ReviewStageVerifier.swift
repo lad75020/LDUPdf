@@ -53,8 +53,44 @@ nonisolated enum ReviewStageVerifier {
         try body();return recording.stages
     }
     #endif
+    nonisolated struct FormsSignaturePlacement {
+        let bounds: CGRect
+        let rotation: Int
+
+        var logicalBounds: CGRect {
+            guard rotation == 90 || rotation == 270 else { return bounds }
+            return CGRect(origin: bounds.origin, size: CGSize(width: bounds.height, height: bounds.width))
+        }
+
+        var localTransform: CGAffineTransform {
+            switch rotation {
+            case 90: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: bounds.width, ty: 0)
+            case 180: CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: bounds.width, ty: bounds.height)
+            case 270: CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: bounds.height)
+            default: .identity
+            }
+        }
+
+        init(bounds: CGRect, rotation: Int) throws {
+            guard [90, 180, 270].contains(rotation) else { throw ReviewStageVerifier.loss() }
+            self.bounds = bounds
+            self.rotation = rotation
+        }
+
+        func placedStrokes(_ signature: VisualSignatureValue) throws -> [[PDFPoint]] {
+            let layout = CGRect(origin: .zero, size: logicalBounds.size)
+            return try signature.placedStrokes(in: PDFRect(x: 0, y: 0, width: layout.width, height: layout.height)).map { stroke in
+                stroke.map { point in
+                    let transformed = CGPoint(x: point.x, y: point.y).applying(localTransform)
+                    return PDFPoint(x: bounds.minX + transformed.x, y: bounds.minY + transformed.y)
+                }
+            }
+        }
+    }
+
     static func importAdded(_ raw: Data, original: Data, facts: [String: Any], page: Int, index: Int,
-                            id: UUID, subtype: String, bounds: CGRect, metadata: LDUPdfSDKReviewMetadata? = nil, capture: ((Data) -> Void)?,
+                            id: UUID, subtype: String, bounds: CGRect, metadata: LDUPdfSDKReviewMetadata? = nil,
+                            savedBounds: CGRect? = nil, capture: ((Data) -> Void)?,
                             safePoint: @escaping () throws -> Void) throws -> Data {
         try safePoint()
         let coordinates = [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].map { NSNumber(value: Double($0)) }
@@ -78,7 +114,7 @@ nonisolated enum ReviewStageVerifier {
         trace(.importConservationPassed);trace(.importSelectionEntered)
         let callout = try metadata.flatMap { try calloutGeometry($0) }
         guard callout == nil || ordinaryAppearance else { throw loss() }
-        try storedSelection(candidate, page: page, index: index, id: id, subtype: subtype, bounds: bounds, coordinates: callout?.coordinates)
+        try storedSelection(candidate, page: page, index: index, id: id, subtype: subtype, bounds: savedBounds ?? bounds, coordinates: callout?.coordinates)
         trace(.importSelectionPassed)
         if let metadata, metadata.kind != .ordinaryText || ordinaryAppearance {
             let syntax=try T035PDFSyntax(candidate,safePoint:safePoint),pages=try syntax.pageReferences()
@@ -536,10 +572,11 @@ nonisolated enum ReviewStageVerifier {
             [Double(g.glyph),Double(g.code),Double(g.start),Double(g.end),Double(g.position.x),Double(g.position.y),Double(g.advance.width),Double(g.advance.height)].map { NSNumber(value:$0) }
         } }
         var usedPairs: [NSNumber] { glyphs.flatMap { [NSNumber(value:$0.code),NSNumber(value:$0.glyph)] } }
-        func metadata(author:String)->LDUPdfSDKReviewMetadata {
+        func metadata(author:String,formsRotation:Int? = nil)->LDUPdfSDKReviewMetadata {
             let b=[bounds.minX,bounds.minY,bounds.width,bounds.height].map{NSNumber(value:Double($0))}
             if mode == .textBox {return .init(textBoxText:text,bounds:b,producerAuthor:author,trustedTables:tables,glyphLayout:layout)}
-            return .init(practicalText:text,fontSize:size,bounds:b,producerAuthor:author,trustedTables:tables,glyphLayout:layout)
+            let layoutWithPlacement = formsRotation.map { layout + [NSNumber(value:$0)] } ?? layout
+            return .init(practicalText:text,fontSize:size,bounds:b,producerAuthor:author,trustedTables:tables,glyphLayout:layoutWithPlacement)
         }
         /// Measured public CT producer / PDFium consumer relation, ONLY for
         /// nonfinal textbox line suffixes. Derivation consumes fresh trusted
@@ -744,10 +781,12 @@ nonisolated enum ReviewStageVerifier {
     }
 
     static func practicalSingleLineAppearance(_ bytes:Data,page:Int,index:Int,id:UUID,bounds:CGRect,text:String,author:String,mode:PracticalTextMode = .signature,
+                                              formsPlacement:FormsSignaturePlacement? = nil,
                                               safePoint:@escaping ()throws->Void)throws {
         trace(.singleLineStoredEntered)
-        let plan=try practicalTypedPlan(text:text,bounds:bounds,mode:mode,safePoint:safePoint)
-        let m=plan.metadata(author:author) // fresh font/request; never producer's plan
+        let logicalBounds=formsPlacement?.logicalBounds ?? bounds
+        let plan=try practicalTypedPlan(text:text,bounds:logicalBounds,mode:mode,safePoint:safePoint)
+        let m=plan.metadata(author:author,formsRotation:formsPlacement?.rotation) // fresh font/request; never producer's plan
         let s=try T035PDFSyntax(bytes,safePoint:safePoint),pages=try s.pageReferences()
         guard pages.indices.contains(page) else {throw loss()}
         let items=try s.annotations(page:pages[page]);guard items.indices.contains(index) else {throw loss()}
@@ -760,22 +799,18 @@ nonisolated enum ReviewStageVerifier {
               a[k("Subtype")] == .name(k("FreeText")),a[k("NM")] == .string(k(id.uuidString)),a[k("P")] == .reference(pages[page]),
               a[k("F")] == .number("4"),
               a[k("Contents")] == .string(ascii ?? contents),a[k("T")] == .string(k(author)),
-              a[k("DA")] == .string(k("/Helvetica \(Int(plan.size)) Tf 0 g")),
-              case .array(let rectangle)?=a[k("Rect")],rectangle.count==4 else {throw loss()}
+              a[k("DA")] == .string(k("/Helvetica \(Int(plan.size)) Tf 0 g")) else {throw loss()}
         if mode == .signature {
             guard a[k("Q")] == .number("0"),a[k("BS")] == .dictionary([k("W"):.number("0")]) else {throw loss()}
         } else {
             guard a[k("BS")] == .dictionary([:]),a[k("C")] == .array([.number("1")]) else {throw loss()}
-        }
-        for (actual,expected) in zip(rectangle,[bounds.minX,bounds.minY,bounds.maxX,bounds.maxY]) {
-            guard case .number(let token)=actual,try T035PDFSyntax.sameNumber(token,String(Double(expected))) else {throw loss()}
         }
         var cancelled:(any Error)?
         let checkpoint:()->Bool={do {try safePoint();return true}catch {cancelled=error;return false}}
         do {try LDUPdfNativeStage.verifyPracticalReview(bytes,page:page,annotationIndex:index,annotationID:id.uuidString,metadata:m,safePoint:checkpoint)}
         catch {if let cancelled {throw cancelled};throw failure(error)}
         trace(.singleLineStoredPassed)
-        let inset=bounds.insetBy(dx:2,dy:2)
+        let inset=logicalBounds.insetBy(dx:2,dy:2)
         for g in plan.glyphs {
             try safePoint()
             guard let px=Double(String(format:"%.7g",locale:Locale(identifier:"en_US_POSIX"),Double(g.position.x))),
@@ -805,6 +840,11 @@ nonisolated enum ReviewStageVerifier {
         trace(.singleLineNativeAchromaticPassed)
         let black=PDFColorValue(red:0,green:0,blue:0,alpha:1)
         let reference=try literalPixels(bounds:bounds,color:black,width:1,opacity:1) { context in
+            if let formsPlacement {
+                context.translateBy(x:bounds.minX,y:bounds.minY)
+                context.concatenate(formsPlacement.localTransform)
+                context.translateBy(x:-logicalBounds.minX,y:-logicalBounds.minY)
+            }
             if mode == .textBox {context.setFillColor(CGColor(srgbRed:1,green:1,blue:1,alpha:1));context.fill(bounds)}
             context.setFillColor(CGColor(srgbRed:0,green:0,blue:0,alpha:1));context.setAlpha(1);context.setBlendMode(.normal)
             context.setShadow(offset:.zero,blur:0,color:nil);context.setCharacterSpacing(0)

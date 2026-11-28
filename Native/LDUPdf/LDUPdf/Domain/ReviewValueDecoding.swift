@@ -127,7 +127,7 @@ extension ReviewVisualMark {
 extension ReviewCommand {
     nonisolated init(from decoder: any Decoder) throws {
         let c = try ReviewAdmission.container(decoder, keys: ["addMarkup", "addComment", "addInk", "eraseInk", "addShape", "measure", "setVisibility",
-            "listComments", "exportComments", "deleteAnnotations", "placeAsset", "placeVisualSignature", "addAttachment"])
+            "listComments", "exportComments", "deleteAnnotations", "placeAsset", "placeVisualSignature", "placeFormsVisualSignature", "addAttachment"])
         guard c.allKeys.count == 1, let key = c.allKeys.first else { throw OperationError(code: .unsupportedContent) }
         let p = try c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: key)
         try WorkerTransportCodec.refuseNulls(p)
@@ -176,6 +176,9 @@ extension ReviewCommand {
         case "placeVisualSignature":
             try keys(["pageID", "annotationID", "bounds", "mark"])
             self = .placeVisualSignature(pageID: try page(), annotationID: try id(), bounds: try bounds(), mark: try p.value(ReviewVisualMark.self, "mark"))
+        case "placeFormsVisualSignature":
+            try keys(["pageID", "annotationID", "bounds", "mark"])
+            self = .placeFormsVisualSignature(pageID: try page(), annotationID: try id(), bounds: try bounds(), mark: try p.value(ReviewVisualMark.self, "mark"))
         default:
             try keys(["pageID", "annotationID", "bounds", "resourceID", "fileName"])
             self = .addAttachment(pageID: try page(), annotationID: try id(), bounds: try bounds(), resourceID: try p.value(UUID.self, "resourceID"), fileName: try p.value(String.self, "fileName"))

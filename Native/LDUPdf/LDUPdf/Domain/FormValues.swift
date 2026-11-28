@@ -204,8 +204,9 @@ nonisolated struct FormField: Codable, Sendable, Equatable {
 
 nonisolated struct FormInventory: Codable, Sendable, Equatable {
     let fields: [FormField]
+    let flattenAnnotations: FormFlattenAnnotationCatalog?
 
-    init(fields: [FormField]) throws(OperationError) {
+    init(fields: [FormField], flattenAnnotations: FormFlattenAnnotationCatalog? = nil) throws(OperationError) {
         guard fields.count <= FormValueAdmission.maximumFields,
               fields.reduce(0, { $0 + $1.widgets.count }) <= FormValueAdmission.maximumInventoryWidgets else {
             throw OperationError(code: .resourceLimit)
@@ -215,11 +216,13 @@ nonisolated struct FormInventory: Codable, Sendable, Equatable {
         try FormValueAdmission.unique(fields.compactMap(\.groupID), limit: FormValueAdmission.maximumFields)
         try FormValueAdmission.unique(fields.flatMap { $0.widgets.map(\.widgetID) }, limit: FormValueAdmission.maximumInventoryWidgets)
         self.fields = fields
+        self.flattenAnnotations = flattenAnnotations
     }
 
     init(from decoder: any Decoder) throws {
-        let fields = try FormValueAdmission.fields(decoder, ["fields"])
-        try self.init(fields: FormValueAdmission.array(FormField.self, in: fields, key: "fields", limit: FormValueAdmission.maximumFields))
+        let fields = try FormValueAdmission.fields(decoder, ["fields", "flattenAnnotations"])
+        try self.init(fields: FormValueAdmission.array(FormField.self, in: fields, key: "fields", limit: FormValueAdmission.maximumFields),
+                      flattenAnnotations: fields.optional(FormFlattenAnnotationCatalog.self, "flattenAnnotations"))
     }
 }
 
@@ -320,20 +323,39 @@ nonisolated struct FormVisualPlacement: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct CertificateSigningPreparation: Codable, Sendable, Equatable {
+    let field: String
+
+    init(field: String) throws(OperationError) {
+        try FormValueAdmission.name(field)
+        self.field = field
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try FormValueAdmission.fields(decoder, ["field"])
+        try self.init(field: fields.value(String.self, "field"))
+    }
+}
+
 nonisolated enum FormCommand: Codable, Sendable, Equatable {
     case inventory
     case setValue(FormValueChange)
     case placeVisualSignature(FormVisualPlacement)
+    case prepareCertificateSigning(CertificateSigningPreparation)
 
     init(from decoder: any Decoder) throws {
-        let (fields, tag) = try FormValueAdmission.tag(decoder, ["inventory", "setValue", "placeVisualSignature"])
+        let (fields, tag) = try FormValueAdmission.tag(decoder,
+            ["inventory", "setValue", "placeVisualSignature", "prepareCertificateSigning"])
         switch tag.stringValue {
         case "inventory":
             let payload = try fields.nestedContainer(keyedBy: FoundationValueKey.self, forKey: tag)
             try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: [])
             self = .inventory
         case "setValue": self = .setValue(try fields.decode(FormValueChange.self, forKey: tag))
-        default: self = .placeVisualSignature(try fields.decode(FormVisualPlacement.self, forKey: tag))
+        case "placeVisualSignature": self = .placeVisualSignature(try fields.decode(FormVisualPlacement.self, forKey: tag))
+        case "prepareCertificateSigning":
+            self = .prepareCertificateSigning(try fields.decode(CertificateSigningPreparation.self, forKey: tag))
+        default: throw OperationError(code: .unsupportedContent)
         }
     }
 
@@ -343,6 +365,8 @@ nonisolated enum FormCommand: Codable, Sendable, Equatable {
         case .inventory: _ = fields.nestedContainer(keyedBy: FoundationValueKey.self, forKey: .init("inventory"))
         case .setValue(let change): try fields.encode(change, forKey: .init("setValue"))
         case .placeVisualSignature(let placement): try fields.encode(placement, forKey: .init("placeVisualSignature"))
+        case .prepareCertificateSigning(let preparation):
+            try fields.encode(preparation, forKey: .init("prepareCertificateSigning"))
         }
     }
 }
@@ -387,6 +411,57 @@ nonisolated struct FlattenTarget: Codable, Sendable, Hashable {
             try FoundationValueAdmission.refuseUnknownKeys(fields, allowed: ["kind", "pageID", "annotationID"])
             self.init(pageID: pageID, annotationID: try fields.value(UUID.self, "annotationID"))
         }
+    }
+}
+
+nonisolated struct FormsAnnotationChoice: Codable, Sendable, Equatable {
+    let target: FlattenTarget
+    let ordinal: Int
+    let bounds: PDFRect
+
+    init(target: FlattenTarget, ordinal: Int, bounds: PDFRect) throws(OperationError) {
+        let maxX = bounds.x + bounds.width, maxY = bounds.y + bounds.height
+        guard target.kind == .annotation, (0..<FormFlattenAnnotationCatalog.maximumAnnotations).contains(ordinal),
+              maxX > bounds.x, maxY > bounds.y,
+              [bounds.x, bounds.y, maxX, maxY].allSatisfy({ abs($0) <= FormFlattenAnnotationCatalog.maximumCoordinate }) else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        self.target = target
+        self.ordinal = ordinal
+        self.bounds = bounds
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try FormValueAdmission.fields(decoder, ["target", "ordinal", "bounds"])
+        try self.init(target: fields.value(FlattenTarget.self, "target"), ordinal: fields.value(Int.self, "ordinal"),
+                      bounds: FormValueAdmission.bounds(fields))
+    }
+}
+
+nonisolated struct FormFlattenAnnotationCatalog: Codable, Sendable, Equatable {
+    static let maximumAnnotations = 4096
+    static let maximumCoordinate = 100_000.0
+
+    let choices: [FormsAnnotationChoice]
+    let isComplete: Bool
+
+    init(choices: [FormsAnnotationChoice], isComplete: Bool) throws(OperationError) {
+        try FormValueAdmission.unique(choices.compactMap(\.target.annotationID), limit: Self.maximumAnnotations)
+        var ordinals: [PageID: Set<Int>] = [:]
+        for choice in choices {
+            guard ordinals[choice.target.pageID, default: []].insert(choice.ordinal).inserted else {
+                throw OperationError(code: .unsupportedContent)
+            }
+        }
+        self.choices = choices
+        self.isComplete = isComplete
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try FormValueAdmission.fields(decoder, ["choices", "isComplete"])
+        try self.init(choices: FormValueAdmission.array(FormsAnnotationChoice.self, in: fields,
+                                                       key: "choices", limit: Self.maximumAnnotations),
+                      isComplete: fields.value(Bool.self, "isComplete"))
     }
 }
 

@@ -228,7 +228,7 @@ nonisolated enum FoundationStagePhase: String, Codable, Sendable {
     case textInspect, textPreview, textEdit, imageInspect, imageEdit, imageExtract
     case contentInspect, contentEdit, presentationInspect, presentationEdit, pageTransform
     case reviewList, reviewExport, pdfCreation, conversionExport, ocrCapabilities, ocrApply
-    case formInventory, formSetValue, selectiveFlatten
+    case formInventory, formSigningPreparation, formSetValue, selectiveFlatten
     #if DEBUG
     case redactionPrepare, redactionApply
     #endif
@@ -236,11 +236,12 @@ nonisolated enum FoundationStagePhase: String, Codable, Sendable {
         #if DEBUG
         if self == .redactionPrepare { return false }
         #endif
-        return self != .formInventory && self != .ocrCapabilities && self != .reviewList && self != .compare && self != .inspect && self != .readerInspect && self != .readerQuery
+        return self != .formSigningPreparation && self != .formInventory && self != .ocrCapabilities && self != .reviewList
+            && self != .compare && self != .inspect && self != .readerInspect && self != .readerQuery
             && self != .textInspect && self != .textPreview && self != .imageInspect && self != .contentInspect && self != .presentationInspect
     }
     var isConversionStage: Bool { self == .conversionExport || self == .ocrCapabilities || self == .ocrApply }
-    var isFormStage: Bool { self == .formInventory || self == .formSetValue || self == .selectiveFlatten }
+    var isFormStage: Bool { self == .formInventory || self == .formSigningPreparation || self == .formSetValue || self == .selectiveFlatten }
 }
 
 /// Fixed by operation kind, never by a wire value or elapsed-time progress.
@@ -351,13 +352,29 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     }
 
     var usesT101Cancellation: Bool {
-        phase.isConversionStage || (t101OCRReaderPass == true && (phase == .readerInspect || phase == .readerRender))
+        phase == .formInventory || phase == .formSigningPreparation || phase.isConversionStage ||
+            (t101OCRReaderPass == true && (phase == .readerInspect || phase == .readerRender))
+    }
+
+    func requireImplementedPhase() throws {
+        guard phase != .formSigningPreparation else { throw OperationError(code: .unsupportedContent) }
+    }
+
+    func validateForExecution() throws {
+        try requireImplementedPhase()
+        try validate()
+    }
+
+    func validateForWorkerExecution(hasCredential: Bool) throws {
+        guard phase == .formSigningPreparation else { return try validateForExecution() }
+        guard !hasCredential else { throw OperationError(code: .unsupportedContent) }
+        try validate()
     }
 
     func validate() throws {
         guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
         try WorkerTransportCodec.validate(transport, allowsPDFCreation: phase == .pdfCreation,
-            allowsSelectiveFlatten: phase == .selectiveFlatten)
+            allowsSelectiveFlatten: phase == .selectiveFlatten, forSigningPreparationModel: phase == .formSigningPreparation)
         _ = try manifest.validated()
         try validateEditingSidebands()
         if phase.isFormStage { try validateFormStage(); return }
@@ -446,7 +463,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         #endif
         let revision = transport.sources[0].revision
         switch (phase, operation.command) {
-        case (.formInventory, .forms(.inventory)):
+        case (.formInventory, .forms(.inventory)), (.formSigningPreparation, .forms(.prepareCertificateSigning)):
             guard consent == nil, operation.outputIntent == nil else { throw OperationError(code: .unsupportedContent) }
         case (.formSetValue, .forms(.setValue)), (.selectiveFlatten, .flatten):
             if let output = operation.outputIntent {
@@ -476,7 +493,8 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         schemaVersion = try c.value(Int.self, "schemaVersion")
         phase = try c.value(FoundationStagePhase.self, "phase")
         transport = try WorkerTransportRequest(from: c.superDecoder(forKey: FoundationValueKey("transport")),
-            allowsPDFCreation: phase == .pdfCreation, allowsSelectiveFlatten: phase == .selectiveFlatten)
+            allowsPDFCreation: phase == .pdfCreation, allowsSelectiveFlatten: phase == .selectiveFlatten,
+            forSigningPreparationModel: phase == .formSigningPreparation)
         // Decode PageManifest strictly here without changing persisted v1 behavior.
         let m = try c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("manifest"))
         try FoundationValueAdmission.refuseUnknownKeys(m, allowed: ["pageIDs"])
@@ -570,6 +588,23 @@ nonisolated struct FoundationStageCleanup: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct FoundationSigningEligibility: Codable, Sendable, Equatable {
+    let field: String
+    let eligible: Bool
+
+    init(field: String, eligible: Bool) {
+        self.field = field
+        self.eligible = eligible
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try FoundationValueAdmission.container(decoder, keys: ["field", "eligible"])
+        try WorkerTransportCodec.refuseNulls(container)
+        field = try CertificateSigningPreparation(field: container.value(String.self, "field")).field
+        eligible = try container.value(Bool.self, "eligible")
+    }
+}
+
 nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     let schemaVersion: Int
     let operationID: UUID
@@ -583,6 +618,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     let cleanup: FoundationStageCleanup?
     var reviewComments: ReviewCommentListResult? = nil
     var formInventory: FormInventory? = nil
+    var signingEligibility: FoundationSigningEligibility? = nil
     var comparison: CompareResult? = nil
     var readerQuery: ReaderQueryResult? = nil
     var readerBookmarks: [ReaderBookmark]? = nil
@@ -608,6 +644,9 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
               stageID == request.transport.stage.stageID, let cleanup else { throw OperationError(code: .verificationFailed) }
         try cleanup.validate(for: request)
         guard request.phase == .formInventory || formInventory == nil else { throw OperationError(code: .verificationFailed) }
+        guard request.phase == .formSigningPreparation || signingEligibility == nil else {
+            throw OperationError(code: .verificationFailed)
+        }
         guard request.phase.isConversionStage || conversion == nil else { throw OperationError(code: .verificationFailed) }
         guard request.phase == .pdfCreation || pdfCreation == nil else { throw OperationError(code: .verificationFailed) }
         if request.phase == .reviewList || request.phase == .reviewExport {
@@ -632,6 +671,18 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         }
         guard readerQuery == nil, readerBookmarks == nil, readerDescription == nil, readerRender == nil else {
             throw OperationError(code: .verificationFailed)
+        }
+        if request.phase == .formSigningPreparation {
+            guard inspection == nil, stage == nil else { throw OperationError(code: .verificationFailed) }
+            if error != nil {
+                guard signingEligibility == nil else { throw OperationError(code: .verificationFailed) }
+            } else {
+                guard let signingEligibility, case .forms(.prepareCertificateSigning(let preparation)) = request.transport.operation.command,
+                      signingEligibility.field.utf8.elementsEqual(preparation.field.utf8) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+            }
+            return
         }
         if request.phase.isConversionStage {
             guard inspection == nil else { throw OperationError(code: .verificationFailed) }
@@ -698,7 +749,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             if request.phase == .formInventory {
                 let pages = Set(request.manifest.pageIDs)
                 guard stage == nil, let formInventory,
-                      formInventory.fields.allSatisfy({ $0.widgets.allSatisfy { pages.contains($0.pageID) } }) else {
+                      formInventory.fields.allSatisfy({ $0.widgets.allSatisfy { pages.contains($0.pageID) } }),
+                      formInventory.flattenAnnotations?.choices.allSatisfy({ pages.contains($0.target.pageID) }) ?? true else {
                     throw OperationError(code: .verificationFailed)
                 }
                 guard try JSONEncoder().encode(self).count <= WorkerTransportCodec.maximumWireBytes else {
@@ -730,7 +782,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         #else
         let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison", "reviewComments", "pdfCreation"]
         #endif
-        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "formInventory"]))
+        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "formInventory", "signingEligibility"]))
         try WorkerTransportCodec.refuseNulls(c)
         schemaVersion = try c.value(Int.self, "schemaVersion"); operationID = try c.value(UUID.self, "operationID")
         sessionID = SessionID(rawValue: try c.value(FoundationUUIDPayload.self, "sessionID").rawValue)
@@ -743,6 +795,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         } else { error = nil }
         reviewComments = try c.optional(ReviewCommentListResult.self, "reviewComments")
         formInventory = try c.optional(FormInventory.self, "formInventory")
+        signingEligibility = try c.optional(FoundationSigningEligibility.self, "signingEligibility")
         comparison = try c.optional(CompareResult.self, "comparison")
         cleanup = try c.optional(FoundationStageCleanup.self, "cleanup")
         readerQuery = try c.optional(ReaderQueryResult.self, "readerQuery")

@@ -2421,6 +2421,148 @@ import ImageIO
         }
     }
 
+    func testT073TypedSignatureStaysUprightAfterReopen() async {
+        await t073SignatureRotationMatrix("typed", mark: .typed(text: "Width", fontName: "Helvetica"))
+    }
+
+    func testT073DrawnSignatureStaysUprightAfterReopen() async {
+        await t073SignatureRotationMatrix("drawn", mark: .drawn(strokes: [[
+            .init(x: 0, y: 0), .init(x: 192, y: 0), .init(x: 48, y: 56)
+        ]]))
+    }
+
+    private func t073SignatureRotationMatrix(_ kind: String, mark: ReviewVisualMark) async {
+        let side = 300
+        var upright: [Bool]?
+        for rotation in [0, 90, 180, 270] {
+            let label = "T073-\(kind)-\(rotation)"
+            do {
+                guard let mask = try await t073PublishedSignatureMask(mark, rotation: rotation, side: side, label: label) else {
+                    continue
+                }
+                if rotation == 0 {
+                    let rotatedOverlaps = (1...3).map {
+                        Self.t073MaskOverlap(mask, reference: mask, side: side, quarterTurns: $0)
+                    }
+                    guard rotatedOverlaps.allSatisfy({ $0 < 0.60 }) else {
+                        XCTFail("\(label): control does not distinguish quarter turns: \(rotatedOverlaps)")
+                        continue
+                    }
+                    upright = mask
+                } else if let upright {
+                    let overlap = Self.t073MaskOverlap(mask, reference: upright, side: side)
+                    XCTAssertGreaterThanOrEqual(overlap, 0.85, "\(label): saved viewer-space mark differs from the 0° control")
+                }
+            } catch {
+                qualificationError(error, label: "\(label): source open, save, or appearance readback")
+                XCTFail("\(label): source open, save, or appearance readback failed: \(error)")
+            }
+        }
+    }
+
+    private func t073PublishedSignatureMask(_ mark: ReviewVisualMark, rotation: Int, side: Int, label: String) async throws -> [Bool]? {
+        let fixture = T039ReviewFixture.pdf(replacing: ("/Rotate 90", "/Rotate \(rotation)"))
+        let (root, service, original, source) = try await host(fixture: fixture)
+        let sourceURL = root.appendingPathComponent("original.pdf")
+        defer { XCTAssertEqual(try Data(contentsOf: sourceURL), source, label) }
+        let page = try XCTUnwrap(original.pageIDs.dropFirst().first, label)
+        let base = try XCTUnwrap(original.currentRevisionID, label)
+        let destination = root.appendingPathComponent("\(label).pdf")
+        let bounds = PDFRect(x: 64, y: 150, width: 100, height: 100)
+        let id = UUID()
+        let result: ReviewCommitResult
+        do {
+            result = try await service.review(session: original.sessionID, revision: base,
+                command: .placeFormsVisualSignature(pageID: page, annotationID: id, bounds: bounds, mark: mark), operationID: UUID())
+        } catch {
+            let code = (error as? OperationError)?.code.rawValue ?? "non-OperationError"
+            XCTFail("\(label): worker admission/commit failed before orientation (\(code), \(service.reviewBoundaryForQualification.rawValue))")
+            add(boundary(service))
+            let unchanged = try await service.snapshot(session: original.sessionID)
+            XCTAssertEqual(unchanged, original, label)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path), label)
+            return nil
+        }
+        XCTAssertEqual(result.annotationID, id, label)
+        XCTAssertEqual(result.delta.affectedPageIDs, [page], label)
+        let revision = try XCTUnwrap(result.session.currentRevisionID, label)
+        XCTAssertNotEqual(revision, base, label)
+        _ = try await service.saveCopy(session: original.sessionID, revision: revision,
+            selection: .init(id: UUID(), selectedURL: destination, role: .outputWrite), operationID: UUID())
+        let published = try Data(contentsOf: destination)
+        add(pdf(published, "\(label)-published"))
+        let reopened = try await service.open(.init(id: UUID(), selectedURL: destination, role: .sourceRead))
+        XCTAssertNotEqual(reopened.sessionID, original.sessionID, label)
+        try await qualificationPrivateBytes(service, session: reopened, expected: published)
+        return try await Task.detached {
+            try NativeExecutionLane.queue.sync {
+                try autoreleasepool {
+                    try Self.t073SavedSignatureMask(published, id: id, bounds: bounds, rotation: rotation, side: side, label: label)
+                }
+            }
+        }.value
+    }
+
+    nonisolated private static func t073SavedSignatureMask(_ bytes: Data, id: UUID, bounds: PDFRect,
+        rotation: Int, side: Int, label: String) throws -> [Bool] {
+        let document = try XCTUnwrap(PDFDocument(data: bytes), label)
+        let selected = try XCTUnwrap(document.page(at: 1), label)
+        let annotation = try XCTUnwrap(selected.annotations.first {
+            ($0.value(forAnnotationKey: .name) as? String) == id.uuidString
+        }, label)
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData), label)
+        let savedPDF = try XCTUnwrap(CGPDFDocument(provider), label)
+        let page = try XCTUnwrap(savedPDF.page(at: 2), label)
+        _ = try XCTUnwrap(Int(page.rotationAngle) == rotation ? page : nil, "\(label): saved page rotation changed")
+        let crop = page.getBoxRect(.cropBox)
+        let viewport = CGRect(x: 0, y: 0, width: rotation % 180 == 0 ? crop.width : crop.height,
+            height: rotation % 180 == 0 ? crop.height : crop.width)
+        let viewer = page.getDrawingTransform(.cropBox, rect: viewport, rotate: 0, preserveAspectRatio: true)
+        let placement = CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height).applying(viewer)
+        let facts = try LDUPdfNativeStage.inspect(bytes, password: nil)
+        let carrier = try LDUPdfNativeStage.reviewAppearance(bytes, expectedFacts: facts, page: 1, annotationID: id.uuidString, safePoint: { true })
+        let carrierProvider = try XCTUnwrap(CGDataProvider(data: carrier as CFData), label)
+        let carrierPDF = try XCTUnwrap(CGPDFDocument(carrierProvider), label)
+        let appearance = try XCTUnwrap(carrierPDF.page(at: 1), label)
+        let appearanceBox = appearance.getBoxRect(.mediaBox)
+        let savedBounds = annotation.bounds
+        var pixels = Data(count: side * side * 4)
+        try pixels.withUnsafeMutableBytes { storage in
+            let context = try XCTUnwrap(CGContext(data: storage.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), label)
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
+            let scale = CGFloat(side) / placement.width
+            context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: -placement.minX, y: -placement.minY)
+            context.concatenate(viewer)
+            context.translateBy(x: savedBounds.minX, y: savedBounds.minY)
+            context.scaleBy(x: savedBounds.width / appearanceBox.width, y: savedBounds.height / appearanceBox.height)
+            context.translateBy(x: -appearanceBox.minX, y: -appearanceBox.minY)
+            context.drawPDFPage(appearance)
+        }
+        let mask = stride(from: 0, to: pixels.count, by: 4).map { pixels[$0] < 160 }
+        return try XCTUnwrap(mask.filter { $0 }.count > 100 ? mask : nil, "\(label): no visible saved mark in the viewer-space placement")
+    }
+
+    nonisolated private static func t073MaskOverlap(_ observed: [Bool], reference: [Bool], side: Int, quarterTurns: Int = 0) -> Double {
+        var intersection = 0, union = 0
+        for row in 0..<side {
+            for column in 0..<side {
+                let index = row * side + column
+                let referenceIndex = switch quarterTurns {
+                case 1: (side - 1 - column) * side + row
+                case 2: (side - 1 - row) * side + (side - 1 - column)
+                case 3: column * side + (side - 1 - row)
+                default: index
+                }
+                if observed[index] || reference[referenceIndex] { union += 1 }
+                if observed[index] && reference[referenceIndex] { intersection += 1 }
+            }
+        }
+        return Double(intersection) / Double(max(union, 1))
+    }
+
     private func t045PublishAndReopen(_ label: String, rotated: Bool = true,
         command: (PageID, UUID) -> ReviewCommand) async throws {
         let (root, service, original, source) = try await host(fixture: rotated ? T039ReviewFixture.pdf(importFlags: 1) : nil)

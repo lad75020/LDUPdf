@@ -223,7 +223,7 @@ A user creates a PDF from supported source material, converts a PDF to another u
 
 ### User Story 6 - Fill, create, and sign PDF forms (Priority: P2)
 
-**Refined**: 2026-11-28 — The owner deferred T073 as technical debt and directed development to continue. This is a scheduling decision, not acceptance of Forms UI, live certificate signing, or signed Save As. Keep existing requirements and historical evidence; qualify available Q6 service behavior separately and leave unexercised acceptance criteria open. Preserve ordinary Open/Edit and Save As a new copy, the original, no-overwrite behavior, selected-file authority, and the existing worker boundary.
+**Refined**: 2026-11-28 — The owner superseded the T073 scheduling deferral and accepted integration. This is not T074/Q6 acceptance or qualification of live certificate signing or signed Save As. Keep existing requirements and historical evidence. Preserve ordinary Open/Edit and Save As a new copy, the original, no-overwrite behavior, selected-file authority, and the existing worker boundary.
 
 A user completes an interactive PDF form or prepares a reusable fillable form, then adds a visible signature where required.
 

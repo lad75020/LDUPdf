@@ -51,6 +51,8 @@ extension FocusedValues {
                 .disabled(window?.active?.canRead != true || application.isBusy)
             Button("Review") { window?.showReview() }.keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(window?.active?.canRead != true || application.isBusy)
+            Button("Forms…") { window?.showForms() }
+                .disabled(window?.active?.canRead != true || window?.active?.commandsBlocked == true || application.isBusy)
             Button("Organize") { visibleWindow?.showOrganizer() }.keyboardShortcut("o", modifiers: [.command, .option])
                 .disabled(visibleWindow?.active?.canRead != true || application.isBusy)
             Button("Compare") { visibleWindow?.showComparison() }.keyboardShortcut("c", modifiers: [.command, .option])

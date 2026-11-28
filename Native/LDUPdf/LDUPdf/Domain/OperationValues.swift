@@ -68,7 +68,8 @@ nonisolated enum DocumentCommand: Codable, Sendable, Equatable {
 
     func requireImplementedFormsExecution(allowsSelectiveFlatten: Bool = false) throws(OperationError) {
         switch self {
-        case .forms(.placeVisualSignature): throw OperationError(code: .unsupportedContent)
+        case .forms(.placeVisualSignature), .forms(.prepareCertificateSigning):
+            throw OperationError(code: .unsupportedContent)
         case .flatten where !allowsSelectiveFlatten: throw OperationError(code: .unsupportedContent)
         default: break
         }
@@ -261,6 +262,10 @@ nonisolated struct WorkerStageDescriptor: Codable, Sendable, Equatable {
     let stageID: UUID
     let resourceIdentifier: Data
     let byteLimit: Int64
+
+    static func readOnlyCorrelation(_ stageID: UUID) -> Self {
+        Self(stageID: stageID, resourceIdentifier: Data(), byteLimit: 0)
+    }
 }
 
 nonisolated struct WorkerTransportRequest: Codable, Sendable, Equatable {
@@ -322,10 +327,17 @@ nonisolated enum WorkerTransportCodec {
         }
     }
     static func validate(_ request: WorkerTransportRequest, allowsPDFCreation: Bool = false,
-                         allowsSelectiveFlatten: Bool = false) throws {
+                         allowsSelectiveFlatten: Bool = false, forSigningPreparationModel: Bool = false) throws {
         try FoundationValueAdmission.version(request.schemaVersion, current: 1)
         try request.operation.validate(allowPDFCreationBindings: allowsPDFCreation)
-        try request.operation.command.requireImplementedFormsExecution(allowsSelectiveFlatten: allowsSelectiveFlatten)
+        if forSigningPreparationModel {
+            guard case .forms(.prepareCertificateSigning) = request.operation.command,
+                  request.stage == .readOnlyCorrelation(request.stage.stageID) else {
+                throw OperationError(code: .unsupportedContent)
+            }
+        } else {
+            try request.operation.command.requireImplementedFormsExecution(allowsSelectiveFlatten: allowsSelectiveFlatten)
+        }
         if case .create = request.operation.command, allowsPDFCreation {
             // Only the validated foundation creation phase opts into dispatch.
         } else {
@@ -361,10 +373,12 @@ nonisolated enum WorkerTransportCodec {
             }
             total += source.byteCount
         }
-        guard request.stage.resourceIdentifier.count == 16, request.stage.byteLimit > 0 else {
-            throw OperationError(code: .unsupportedContent)
+        if !forSigningPreparationModel {
+            guard request.stage.resourceIdentifier.count == 16, request.stage.byteLimit > 0 else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            guard request.stage.byteLimit <= maximumStageBytes else { throw OperationError(code: .resourceLimit) }
         }
-        guard request.stage.byteLimit <= maximumStageBytes else { throw OperationError(code: .resourceLimit) }
     }
 }
 
@@ -389,7 +403,8 @@ extension WorkerTransportRequest {
         try self.init(from: decoder, allowsPDFCreation: false)
     }
 
-    nonisolated init(from decoder: any Decoder, allowsPDFCreation: Bool, allowsSelectiveFlatten: Bool = false) throws {
+    nonisolated init(from decoder: any Decoder, allowsPDFCreation: Bool, allowsSelectiveFlatten: Bool = false,
+                     forSigningPreparationModel: Bool = false) throws {
         let c = try FoundationValueAdmission.container(decoder, keys: ["schemaVersion", "operation", "sources", "stage"])
         let version = try c.value(Int.self, "schemaVersion")
         try FoundationValueAdmission.version(version, current: 1)
@@ -404,7 +419,7 @@ extension WorkerTransportRequest {
             allowPDFCreationBindings: allowsPDFCreation),
             sources: try c.value([WorkerSourceDescriptor].self, "sources"), stage: try c.value(WorkerStageDescriptor.self, "stage"))
         try WorkerTransportCodec.validate(self, allowsPDFCreation: allowsPDFCreation,
-            allowsSelectiveFlatten: allowsSelectiveFlatten)
+            allowsSelectiveFlatten: allowsSelectiveFlatten, forSigningPreparationModel: forSigningPreparationModel)
     }
 }
 extension WorkerStageReceipt {

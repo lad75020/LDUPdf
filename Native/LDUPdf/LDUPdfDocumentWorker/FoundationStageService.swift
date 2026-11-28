@@ -22,8 +22,15 @@ nonisolated final class FoundationStageService: Sendable {
     func execute(_ bytes: Data, credential: Data?, sources: [FileHandle], stages: [FileHandle],
                  reply: @escaping @Sendable (Data) -> Void) {
         let request: FoundationStageRequest
-        do { request = try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes) }
-        catch {
+        do {
+            request = try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes)
+            if request.phase == .formSigningPreparation {
+                try request.validateForWorkerExecution(hasCredential: credential != nil)
+                guard sources.count == 1, stages.isEmpty else { throw OperationError(code: .verificationFailed) }
+            } else {
+                try request.requireImplementedPhase()
+            }
+        } catch {
             _ = ReceiverCapabilities.close(sources + stages)
             reply(Data()); return // Unadmitted: no fabricated correlation/clean acknowledgement.
         }
@@ -120,6 +127,7 @@ private nonisolated struct FoundationStageProduct {
     var conversion: T101StageResult? = nil
     var reviewComments: ReviewCommentListResult? = nil
     var formInventory: FormInventory? = nil
+    var signingEligibility: FoundationSigningEligibility? = nil
     var readerQuery: ReaderQueryResult? = nil
     var readerBookmarks: [ReaderBookmark]? = nil
     var readerDescription: ReaderDocumentDescription? = nil
@@ -244,7 +252,7 @@ private nonisolated final class FoundationStageJob: Sendable {
         do {
             guard NativeExecutionLane.begin(token) else { throw OperationError(code: .verificationFailed) }
             try safePoint()
-            try request.validate()
+            try request.validateForWorkerExecution(hasCredential: credential != nil)
             // Comparison owns its complete read-only path BEFORE any legacy
             // single-source admission/read/edit dispatch. Never write a stage.
             if request.phase == .compare {
@@ -320,9 +328,21 @@ private nonisolated final class FoundationStageJob: Sendable {
                 }
                 if request.phase.isFormStage {
                     switch request.transport.operation.command {
+                    case .forms(.prepareCertificateSigning(let preparation)):
+                        try FormService.requireCertificateSigningEligibility(for: request.transport.operation,
+                            source: request.transport.sources[0], in: bytes, manifest: request.manifest, safePoint: safePoint)
+                        var product = FoundationStageProduct(bytes: nil, inspection: nil)
+                        product.signingEligibility = FoundationSigningEligibility(field: preparation.field, eligible: true)
+                        return product
                     case .forms(.inventory):
+                        #if DEBUG
+                        probe?.enteredNative()
+                        defer { probe?.balancedNative() }
+                        #endif
+                        try safePoint()
                         let inventory = try FormService.inventory(bytes, revision: request.replyCorrelation,
                             manifest: request.manifest, safePoint: safePoint)
+                        try safePoint()
                         let inspection = try PDFEngine.inspect(bytes, request: request, credential: secret)
                         var product = FoundationStageProduct(bytes: nil, inspection: inspection)
                         product.formInventory = inventory
@@ -371,7 +391,7 @@ private nonisolated final class FoundationStageJob: Sendable {
                         output = try CommentService.mutate(bytes, operation: request.transport.operation,
                             source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
                             captureCandidate: capture, safePoint: safePoint)
-                    case .measure, .placeAsset, .placeVisualSignature, .addAttachment:
+                    case .measure, .placeAsset, .placeVisualSignature, .placeFormsVisualSignature, .addAttachment:
                         let resources = request.linkAttachmentResources ?? []
                         let context = try ReviewInventoryReader.prepare(bytes, operation: request.transport.operation,
                             source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
@@ -980,6 +1000,7 @@ private nonisolated final class FoundationStageJob: Sendable {
         if clean, finalError == nil {
             result.reviewComments = product?.reviewComments
             result.formInventory = product?.formInventory
+            result.signingEligibility = product?.signingEligibility
             result.pageTransform = product?.pageTransform
             result.pdfCreation = product?.pdfCreation
             result.conversion = product?.conversion

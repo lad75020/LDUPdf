@@ -3597,6 +3597,54 @@ extension ReviewAssetServiceTests {
             try finishFontNormalTyped("Laurent",box:.init(x:40,y:150,width:200,height:70))
         }}
     }
+    nonisolated func testT073TypedSavedAppearanceRejectsWrongMatrix() throws {
+        try NativeExecutionLane.queue.sync { try autoreleasepool {
+            let fixture = try Fixture(bytes: T039ReviewFixture.pdf())
+            let originalContext = try fixture.context()
+            var pages = originalContext.pages
+            pages[1] = .init(pageID: fixture.pages[1], geometry: .init(
+                mediaBox: .init(x: 0, y: 0, width: 300, height: 400),
+                cropBox: .init(x: 10, y: 20, width: 280, height: 360), rotationDegrees: 90))
+            let context = ReviewValidationContext(inventory: originalContext.inventory, pages: pages,
+                attachmentResourceIDs: [], permissions: originalContext.permissions)
+            let id = UUID(), text = "Width", bounds = CGRect(x: 64, y: 150, width: 100, height: 68)
+            let placement = try ReviewStageVerifier.FormsSignaturePlacement(bounds: bounds, rotation: 90)
+            let plan = try ReviewStageVerifier.practicalTypedPlan(text: text, bounds: placement.logicalBounds, safePoint: {})
+            let expected = try ReviewAssetService.typedExpectedForQualification(text: text, annotationID: id, bounds: placement.logicalBounds)
+            let metadata = plan.metadata(author: try XCTUnwrap(expected.userName), formsRotation: 90)
+            let index = try XCTUnwrap(PDFDocument(data: fixture.bytes)?.page(at: 1)).annotations.count
+            let result = try fixture.run(.placeFormsVisualSignature(pageID: fixture.pages[1], annotationID: id,
+                bounds: .init(x: 64, y: 150, width: 100, height: 68), mark: .typed(text: text, fontName: "Helvetica")), context: context)
+            func prove(_ bytes: Data) throws {
+                try LDUPdfNativeStage.verifyPracticalReview(bytes, page: 1, annotationIndex: index,
+                    annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+            }
+            try prove(result.bytes)
+            let syntax = try T035PDFSyntax(result.bytes, safePoint: {})
+            let items = try syntax.annotations(page: syntax.pageReferences()[1])
+            let annotation = try syntax.dictionary(items[index])
+            let appearance = try syntax.dictionary(XCTUnwrap(annotation[Data("AP".utf8)]))
+            guard case .reference(let formReference)? = appearance[Data("N".utf8)],
+                  case .stream(let form, _) = try syntax.object(formReference),
+                  case .array(let operands)? = form[Data("Matrix".utf8)], operands.count == 6 else {
+                return XCTFail("Expected a selected, rotation-aware Form matrix")
+            }
+            let tokens = try operands.map { operand in
+                guard case .number(let token) = operand else { throw OperationError(code: .unsupportedContent) }
+                return token
+            }
+            let translationIndex = 4
+            guard tokens[translationIndex].hasPrefix("1") else { return XCTFail("Expected the saved X translation to be 100") }
+            let needle = Data(tokens.joined(separator: " ").utf8)
+            let match = try XCTUnwrap(result.bytes.range(of: needle))
+            XCTAssertNil(result.bytes.range(of: needle, in: match.upperBound..<result.bytes.endIndex))
+            var damaged = result.bytes
+            let translationOffset = tokens.prefix(translationIndex).reduce(0) { $0 + $1.utf8.count + 1 }
+            damaged[match.lowerBound + translationOffset] = 50
+            _ = try LDUPdfNativeStage.inspect(damaged, password: nil)
+            XCTAssertThrowsError(try prove(damaged))
+        }}
+    }
     /// Actual normal Product first. Every loss keeps the original font labels,
     /// request and genuine expected object; none is a raster sensitivity claim.
     nonisolated func testFinishFontPracticalMetadataBindingsAndFontProgramLossPairs()throws {

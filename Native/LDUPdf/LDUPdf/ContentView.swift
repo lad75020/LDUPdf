@@ -48,6 +48,10 @@ import SwiftUI
                         // open/mutation/close paths explicitly own its lifecycle.
                         HStack(spacing: 0) {
                             ReaderView(state: document, managesDisplayLifetime: false, commandError: window.errorMessage)
+                            if document.forms.visible {
+                                Divider()
+                                FormsView(reader: document)
+                            }
                             if window.pages.visible {
                                 Divider()
                                 PagesView(window: window, model: window.pages, reader: document)
@@ -95,7 +99,7 @@ import SwiftUI
         }
         // Reader (740), sidebar (230) and inspector (380) must fit together;
         // otherwise the native form and its buttons extend outside the window.
-        .frame(minWidth: ((window.active?.editor.visible == true || window.active?.review.visible == true || window.pages.visible) ? 1360 : 1020)
+        .frame(minWidth: ((window.active?.editor.visible == true || window.active?.review.visible == true || window.active?.forms.visible == true || window.pages.visible) ? 1360 : 1020)
                           + (window.creation.visible || window.conversion.operation.visible || window.ocr.operation.visible ? 380 : 0), minHeight: 520)
         .navigationTitle(window.active?.title ?? "LDUPdf")
         .background(ReaderWindowBridge(state: window).frame(width: 0, height: 0))
@@ -111,6 +115,10 @@ import SwiftUI
             ToolbarItem {
                 Button("Review", systemImage: "text.bubble") { window.showReview() }
                     .disabled(application.isBusy || window.active?.canRead != true)
+            }
+            ToolbarItem {
+                Button("Forms…", systemImage: "list.bullet.rectangle") { window.showForms() }
+                    .disabled(application.isBusy || window.active?.canRead != true || window.active?.commandsBlocked == true)
             }
             ToolbarItem {
                 Button("Organize", systemImage: "square.grid.2x2") { window.showOrganizer() }

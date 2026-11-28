@@ -85,10 +85,16 @@ import Foundation
 
     func execute(_ request: FoundationStageRequest, credential: EphemeralPDFCredential?,
                  sources: [FileHandle], stages: [FileHandle], ocrProgress: OCRCoordinator.Report? = nil) async throws -> FoundationStageReply {
-        try request.validate()
+        try request.validateForWorkerExecution(hasCredential: credential != nil)
         let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: sources,
             stages: stages, qualification: false, foundation: request, credential: credential, ocrProgress: ocrProgress)
-        return try FoundationStageReply.decode(response, for: request)
+        let reply = try FoundationStageReply.decode(response, for: request)
+        // Transfer has drained. Check the caller's cancellation here rather than
+        // relying on the asynchronous cancellation notification during cleanup.
+        if request.phase == .formSigningPreparation, reply.error == nil, Task.isCancelled {
+            throw OperationError(code: .cancelled)
+        }
+        return reply
     }
 
     private func foundationBytes(_ request: FoundationStageRequest) throws -> Data {
@@ -120,6 +126,12 @@ import Foundation
     #if DEBUG
     private var nextFoundationMode: FoundationQualificationMode?
     private var nextFoundationArmCheckpoint: (@MainActor () async -> Void)?
+    private var nextSigningPreparationCleanupCheckpoint: (@MainActor () async -> Void)?
+
+    func pauseNextSigningPreparationCleanupForQualification(_ checkpoint: @escaping @MainActor () async -> Void) {
+        nextSigningPreparationCleanupCheckpoint = checkpoint
+    }
+
     /// Test scheduling witness only; no authority or timing-policy change.
     func pauseNextFoundationArmForQualification(_ checkpoint: @escaping @MainActor () async -> Void) {
         nextFoundationArmCheckpoint = checkpoint
@@ -590,6 +602,13 @@ import Foundation
         job.progressPoll?.cancel(); job.progressPoll = nil
         job.deadline?.cancel(); job.deadline = nil
         job.cancellationDeadline?.cancel(); job.cancellationDeadline = nil
+        #if DEBUG
+        if job.foundation?.phase == .formSigningPreparation, job.receiverClean,
+           let checkpoint = nextSigningPreparationCleanupCheckpoint {
+            nextSigningPreparationCleanupCheckpoint = nil
+            await checkpoint()
+        }
+        #endif
         job.closeFailed = await dispose(job.handles)
         job.handles.removeAll(); job.transferCompleted = true
         if job.closeFailed || job.remoteCloseFailed || (job.foundation != nil && !job.receiverClean) {

@@ -149,7 +149,7 @@ Low-confidence pages, cancellation, worker failure and page-range tests remain r
 
 ## Q6 — Forms and signatures (US6, SC-008)
 
-**Propagated**: 2026-11-28 — T073 is deferred technical debt. Run applicable service checks and record them separately; do not count the isolated candidate or unexercised UI, live signing, or signed Save As as Q6 acceptance.
+**Propagated**: 2026-11-28 — T073 was integrated and accepted by the owner. Record actual service and UI checks separately; do not count T073 closure or unexercised UI, live signing, or signed Save As as Q6 acceptance.
 Fill/create/edit text/check/radio/choice/signature fields, change bounds/options/labels, save/reopen and verify appearances/values/groups in another reader. Unsupported XFA fails/discloses; scripts do not run. Place typed/drawn visible signatures; no certificate-validity claim. Selectively flatten chosen fields/annotations with warning; other content preserved. Include a text field whose stored appearance paints one solid background under the text (T105 profile) and paired refusals for borders/strokes, extra paint, and text indistinguishable from the background. Check existing digital signatures show invalidation warning before edits. In a recorded first-time-user test, >=90% correctly distinguish a visible signature from a certified digital signature.
 
 ## Q7 — Protection, redaction and sanitization (US7)

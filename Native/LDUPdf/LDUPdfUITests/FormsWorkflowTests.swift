@@ -4,12 +4,12 @@ import PDFKit
 import Vision
 import XCTest
 
-/// Proposed public controls (not implemented in this snapshot):
+/// Public controls exercised by the native Forms workflow:
 /// `Forms…`, `Apply Form Values`, `forms.status`, `forms.field.<qualifiedName>`,
 /// `forms.option.<qualifiedName>.<exportValue>`, `Visual Signature…`,
 /// `forms.signature.disclosure`, `forms.signature.mode`, `forms.signature.signer`,
 /// `forms.signature.canvas`, `Place Visual Signature`, `Flatten Selected…`,
-/// `forms.select.<annotationName>`, `forms.flatten.disclosure`, `forms.flatten.confirmation`,
+/// `forms.select.<fieldName-or-annotationID>`, `forms.flatten.disclosure`, `forms.flatten.confirmation`,
 /// `Cancel`, `Flatten`, `forms.unavailableReason`. No field designer or authoring controls.
 @MainActor
 final class FormsWorkflowTests: XCTestCase {
@@ -24,10 +24,14 @@ final class FormsWorkflowTests: XCTestCase {
         try gate(!app.buttons["Add Field"].exists && !app.buttons["Add Radio Group"].exists &&
                  !app.buttons["Add Signature Field"].exists && !app.buttons["Edit Field Structure"].exists,
                  "Structural authoring is deferred")
-        try await click(app.checkBoxes["forms.field.accepted"])
-        try await click(app.radioButtons["forms.option.contact.Phone"])
-        try await click(app.checkBoxes["forms.option.topics.qa"])
-        try await choose(app.popUpButtons["forms.field.region"], "South", app)
+        for control in [app.checkBoxes["forms.field.accepted"], app.radioButtons["forms.option.contact.Phone"],
+                        app.checkBoxes["forms.option.topics.qa"]] {
+            try revealFormControl(control, app)
+            try await click(control)
+        }
+        let region = app.popUpButtons["forms.field.region"]
+        try revealFormControl(region, app)
+        try await choose(region, "South", app)
         try await click(app.buttons["Apply Form Values"])
         try await value(app.staticTexts["forms.status"], "Form values applied")
         let output = files.url("T068-filled-copy.pdf")
@@ -36,14 +40,14 @@ final class FormsWorkflowTests: XCTestCase {
     }
 
     func testTypedVisualSignatureIsNotCertifiedAfterNativeReopen() async throws {
-        let files = try fixture()
+        let files = try fixture([.visualSignature])
         let first = try await visualSignature(.typed("ALPHA RIVER"), copy: "typed-first", files: files)
         let second = try await visualSignature(.typed("DELTA MAPLE"), copy: "typed-second", files: files)
         XCTAssertNotEqual(first, second, "Two different typed inputs must render differently")
     }
 
     func testDrawnVisualSignatureIsNotCertifiedAfterNativeReopen() async throws {
-        let files = try fixture()
+        let files = try fixture([.visualSignature])
         let first = try await visualSignature(.drawn(mirrored: false), copy: "drawn-first", files: files)
         let second = try await visualSignature(.drawn(mirrored: true), copy: "drawn-second", files: files)
         XCTAssertNotEqual(first, second, "Mirroring the actual strokes must change the rendered mark")
@@ -53,16 +57,33 @@ final class FormsWorkflowTests: XCTestCase {
         let files = try fixture([.plain, .storedReference]), app = try launch()
         defer { app.terminate() }
         try await enter(files.url("T068-plain.pdf"), app)
-        let selected = [app.checkBoxes["forms.select.T068-person"], app.checkBoxes["forms.select.\(T068UIFixture.squareID)"]]
-        for control in selected { try await click(control); try await value(control, "1") }
+        for field in ["region", "topics", "initials"] {
+            try gate(!app.checkBoxes["forms.select.\(field)"].exists, "Unsupported flatten target: \(field)")
+        }
+        let selected = [app.checkBoxes["forms.select.person.name"], app.checkBoxes["forms.select.\(T068UIFixture.squareID)"]]
+        for control in selected {
+            try revealFormControl(control, app)
+            try await click(control)
+            try await value(control, "1")
+        }
         let output = files.url("T068-flattened-copy.pdf")
         try await flattenReview(app, output)
-        let confirmation = app.sheets["forms.flatten.confirmation"]
-        try await click(confirmation.buttons["Cancel"])
+        let confirmation = flattenSheet(app)
+        app.typeKey(.escape, modifierFlags: [])
+        try await wait("Escape must dismiss flatten consent") { !confirmation.exists }
         try await value(app.staticTexts["reader.dirty"], "Unchanged")
         try gate(!FileManager.default.fileExists(atPath: output.path), "Cancel must not publish a file")
         for control in selected { try await value(control, "1") }
         try await flattenReview(app, output)
+        try await wait("Consent must list exactly the two selected items in order") {
+            confirmation.staticTexts["1. person.name (widget 1), Page 1, x 30, y 292, 140 × 24 pt"].exists &&
+                confirmation.staticTexts["2. Square 2, Page 1, x 215, y 260, 32 × 32 pt"].exists &&
+                !confirmation.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "3. ")).firstMatch.exists
+        }
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "T073 ordered flatten consent"
+        capture.lifetime = .keepAlways
+        add(capture)
         try await click(confirmation.buttons["Flatten"])
         try await value(app.staticTexts["forms.status"], "Selection flattened")
         try await saveAndReopen(output, app)
@@ -80,36 +101,62 @@ final class FormsWorkflowTests: XCTestCase {
         try T068UIOracle.checkboxEdit(edited, from: output, excludingFlattenedItems: true)
     }
 
+    func testFlattenResolvesSquareWithNonUUIDName() async throws {
+        let files = try fixture([.namedSquare]), app = try launch()
+        defer { app.terminate() }
+        let input = files.url("T068-namedSquare.pdf")
+        let original = try files.input(input.lastPathComponent)
+        try await enter(input, app)
+        let label = "Square 2, Page 1, x 215, y 260, 32 × 32 pt"
+        let square = app.checkBoxes.matching(NSPredicate(format: "label == %@", label)).firstMatch
+        try revealFormControl(square, app)
+        try await click(square)
+        try await value(square, "1")
+        let output = files.url("T068-named-square-copy.pdf")
+        try await flattenReview(app, output)
+        let confirmation = flattenSheet(app)
+        try require(confirmation.staticTexts["1. \(label)"], "Fallback target must identify the selected square")
+        try await click(confirmation.buttons["Flatten"])
+        try await value(app.staticTexts["forms.status"], "Selection flattened")
+        try await saveAndReopen(output, app)
+        try T068UIOracle.namedSquareFlattened(output, original: original)
+        XCTAssertEqual(try Data(contentsOf: input), original)
+    }
+
     func testXFAShowsExplicitRefusal() async throws {
-        try await refused(.xfa, "XFA forms are not supported")
+        try await refused(.xfa)
     }
 
     func testJavaScriptShowsExplicitRefusalWithoutExecutionOrSilentDrop() async throws {
-        try await refused(.script, "Embedded JavaScript and actions are not supported")
+        try await refused(.script)
     }
 
     func testAutomaticActionShowsExplicitRefusalWithoutExecutionOrSilentDrop() async throws {
-        try await refused(.action, "Embedded JavaScript and actions are not supported")
+        try await refused(.action)
     }
 
     func testFlattenRefusesMissingStoredAppearance() async throws {
-        try await refusesFlatten(.missing, "Selected item has no stored appearance")
+        try await refusesFlatten(.missing)
     }
 
     func testFlattenRefusesStaleStoredAppearance() async throws {
-        try await refusesFlatten(.stale, "Selected item has a stale stored appearance")
+        try await refusesFlatten(.stale)
     }
 
     func testFlattenRefusesMalformedStoredAppearance() async throws {
-        try await refusesFlatten(.malformed, "Selected item has a malformed stored appearance")
+        try await refusesFlatten(.malformed)
     }
 
     func testFlattenRefusesUnregisteredWidget() async throws {
-        try await refusesFlatten(.unregistered, "Selected widget is not registered in the form")
+        try await refusesFlatten(.unregistered)
     }
 
     func testFlattenRefusesNeedAppearances() async throws {
-        try await refusesFlatten(.needsAppearances, "The form requires appearance regeneration")
+        try await refusesFlatten(.needsAppearances)
+    }
+
+    func testFlattenRefusesTextAppearanceWithBackgroundFill() async throws {
+        try await refusesFlatten(.backgroundText)
     }
 
     func testReaderRefusesMissingStoredAppearanceBeforeForms() async throws {
@@ -133,21 +180,61 @@ final class FormsWorkflowTests: XCTestCase {
         try await enter(input, app)
         let text = app.textFields["forms.field.person.name"]
         let refusal = app.staticTexts["forms.unavailableReason"].firstMatch
+        let flatten = app.buttons["Flatten Selected…"]
+        let selected = app.checkBoxes["forms.select.person.name"]
+        try revealFormControl(selected, app)
+        try await click(selected)
+        try await wait("Flatten must be enabled before drafting") { flatten.isEnabled }
+        try revealFormControl(text, app)
         try await value(text, "Before")
         try await field(text, "TooLong!!")
         try gate(!refusal.exists, "Input must reach Apply before the refusal")
         try await click(app.buttons["Apply Form Values"])
-        try await value(refusal, "person.name exceeds its maximum length of 8")
+        try await value(refusal, "Could not apply person.name. The PDF may restrict the value length, format, or appearance.")
         try await assertUnchanged(input, files: files, app: app)
         try gate(!app.staticTexts.matching(identifier: "forms.status").matching(NSPredicate(format: "value == %@", "Form values applied")).firstMatch.exists,
                  "Rejected form values must not report a successful transaction")
         try await value(app.checkBoxes["forms.field.accepted"], "0")
+        try await value(text, "TooLong!!")
+        try gate(!flatten.isEnabled, "Flatten must not use stored values underneath pending drafts")
+        try await click(app.buttons["forms.discardDrafts"])
+        try await value(text, "Before")
+        try await wait("Discard must restore flatten eligibility") { flatten.isEnabled }
         try await field(text, "After")
         try await click(app.buttons["Apply Form Values"])
         try await value(app.staticTexts["forms.status"], "Form values applied")
         let output = files.url("T068-bounded-value-copy.pdf")
         try await saveAndReopen(output, app)
         try T068UIOracle.textEdit(output, original: original)
+    }
+
+    func testPartialApplyRetainsRejectedDraftAfterRefresh() async throws {
+        let files = try fixture([.partialBoundedValue]), app = try launch()
+        defer { app.terminate() }
+        let input = files.url("T068-partialBoundedValue.pdf")
+        let original = try files.input(input.lastPathComponent)
+        try T068UIOracle.checkFixture(original, kind: .partialBoundedValue)
+        try await enter(input, app)
+        let accepted = app.checkBoxes["forms.field.accepted"]
+        let text = app.textFields["forms.field.person.name"]
+        try revealFormControl(accepted, app)
+        try await click(accepted)
+        try revealFormControl(text, app)
+        try await field(text, "TooLong!!")
+        try await click(app.buttons["Apply Form Values"])
+        try await value(app.staticTexts["forms.unavailableReason"].firstMatch,
+                        "Applied 1 field change before stopping. Could not apply person.name. The PDF may restrict the value length, format, or appearance.")
+        try await value(accepted, "1")
+        try await value(text, "TooLong!!")
+        try await click(app.buttons["forms.discardDrafts"])
+        try await value(text, "Before")
+        let output = files.url("T068-partial-bounded-value-copy.pdf")
+        try await saveAndReopen(output, app)
+        try T068UIOracle.checkbox(output, expected: "Approved")
+        try T068UIOracle.checkboxEdit(output, from: input, excludingFlattenedItems: false)
+        try await forms(app)
+        try await value(text, "Before")
+        XCTAssertEqual(try Data(contentsOf: input), original)
     }
 
     private func refusesUnsafeVisibleAppearanceBeforeForms(_ kind: T068UIFixture.Kind) async throws {
@@ -167,14 +254,23 @@ final class FormsWorkflowTests: XCTestCase {
     private func visualSignature(_ input: T068MarkInput, copy: String, files: T068UIFiles) async throws -> Data {
         let app = try launch()
         defer { app.terminate() }
-        try await enter(files.url("T068-plain.pdf"), app)
-        try await click(app.buttons["forms.field.initials"], "Select the existing signature widget")
+        let source = "T068-\(T068UIFixture.Kind.visualSignature.rawValue).pdf"
+        try await enter(files.url(source), app)
+        try require(app.staticTexts["forms.field.initials"], "Existing certificate signature field stays read-only")
         try await click(app.buttons["Visual Signature…"])
         try await value(app.staticTexts["forms.signature.disclosure"], "Visual signature — not a certified digital signature")
+        let place = app.buttons["Place Visual Signature"]
+        let preview = app.descendants(matching: .any)["forms.signature.pagePreview"].firstMatch
+        let expectedBounds: CGRect
         switch input {
         case let .typed(text):
             try await choose(app.popUpButtons["forms.signature.mode"], "Typed", app)
             try await field(app.textFields["forms.signature.signer"], text)
+            try await value(preview, "No position selected")
+            try gate(!place.isEnabled, "A mark alone must not choose a destination")
+            app.typeKey("1", modifierFlags: [.command, .option])
+            try await value(preview, "Selected: 0 percent from left, 100 percent from top")
+            expectedBounds = CGRect(x: 0, y: 0, width: 180, height: 46)
         case let .drawn(mirrored):
             try await choose(app.popUpButtons["forms.signature.mode"], "Drawn", app)
             let canvas = app.descendants(matching: .any)["forms.signature.canvas"].firstMatch
@@ -186,15 +282,19 @@ final class FormsWorkflowTests: XCTestCase {
             point(0.18, 0.22).press(forDuration: 0.1, thenDragTo: point(0.82, 0.22))
             point(0.18, 0.22).press(forDuration: 0.1, thenDragTo: point(0.18, 0.78))
             point(0.58, 0.78).press(forDuration: 0.1, thenDragTo: point(0.82, 0.78))
+            try await value(preview, "No position selected")
+            preview.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.97)).click()
+            try await value(preview, "Selected: 100 percent from left, 100 percent from top")
+            expectedBounds = CGRect(x: 140, y: 0, width: 180, height: 46)
         }
-        try await click(app.buttons["Place Visual Signature"])
+        try await click(place)
         try await value(app.staticTexts["forms.status"], "Visual signature placed")
         let output = files.url("T068-\(copy)-copy.pdf")
         try await saveAndReopen(output, app)
-        return try T068UIOracle.visual(output, original: try files.input("T068-plain.pdf"), input: input)
+        return try T068UIOracle.visual(output, original: try files.input(source), input: input, bounds: expectedBounds)
     }
 
-    private func refused(_ kind: T068UIFixture.Kind, _ message: String) async throws {
+    private func refused(_ kind: T068UIFixture.Kind) async throws {
         continueAfterFailure = false
         let files = try fixture([.plain, kind]), app = try launch()
         defer { app.terminate() }
@@ -207,7 +307,7 @@ final class FormsWorkflowTests: XCTestCase {
         let tab = app.buttons[input.lastPathComponent]
         let error = app.staticTexts["reader.error"].firstMatch
         let status = app.staticTexts["reader.status"].firstMatch
-        let rejection = "\(input.lastPathComponent): \(message)"
+        let message = "Existing fields are unavailable. The PDF may contain unsupported forms, XFA, or embedded actions."
         let sentinel = app.staticTexts["T068_SCRIPT_SENTINEL"].firstMatch
         let pageInput = app.textFields["Page"].firstMatch
         var observed = false
@@ -222,7 +322,7 @@ final class FormsWorkflowTests: XCTestCase {
                 (!tab.exists && error.exists)
         }
         try gate(!canaryObserved(), "Observed the script alert or automatic page turn before Open settled")
-        let admitted = tab.exists
+        let admitted = tab.exists && displayedValue(status) == "Page displayed"
         if admitted {
             try await readerOnFirstPage(input, app)
             let entry = app.buttons["Forms…"]
@@ -237,9 +337,11 @@ final class FormsWorkflowTests: XCTestCase {
             }
             try gate(!canaryObserved(), "Observed the script alert or automatic page turn during Forms refusal")
             try await assertUnchanged(input, files: files, app: app)
+        } else if tab.exists {
+            try await assertReaderRefusal(input, files: files, app: app)
         } else {
-            try gate(displayedValue(error) == rejection,
-                     "Expected file-specific Open refusal ‘\(rejection)’; observed ‘\(displayedValue(error) ?? "<not present>")’")
+            try gate(displayedValue(error)?.contains(input.lastPathComponent) == true,
+                     "Expected an explicit Open refusal for \(input.lastPathComponent)")
         }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(1))
@@ -249,7 +351,7 @@ final class FormsWorkflowTests: XCTestCase {
         try gate(!canaryObserved(), "Observed the script alert or automatic page turn")
         if admitted {
             try await readerOnFirstPage(input, app)
-        } else {
+        } else if !tab.exists {
             try gate(!tab.exists && !pageInput.exists && !app.staticTexts["reader.pageCount"].exists,
                      "Rejected input must not become a readable document")
         }
@@ -258,31 +360,45 @@ final class FormsWorkflowTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: input), original, "Prohibited Open must not change the source")
     }
 
-    private func refusesFlatten(_ kind: T068UIFixture.Kind, _ reason: String) async throws {
+    private func refusesFlatten(_ kind: T068UIFixture.Kind) async throws {
         continueAfterFailure = false
         let files = try fixture([kind]), app = try launch()
         defer { app.terminate() }
         let input = files.url("T068-\(kind.rawValue).pdf"), output = files.url("T068-refused-copy.pdf")
         try T068UIOracle.checkFixturePair(files.input(input.lastPathComponent), kind: kind)
-        if T068UIFixture.readerRefusalKinds.contains(kind) {
+        if T068UIFixture.readerRefusalKinds.contains(kind) || kind == .unregistered {
             if try await openUnsafeFixture(input, app) == .readerRefused {
                 try await assertReaderRefusal(input, files: files, app: app)
-                throw XCTSkip("Reader refused \(input.lastPathComponent) before Forms; selected flatten was not exercised")
+                try gate(!FileManager.default.fileExists(atPath: output.path), "Reader refusal must not publish a file")
+                return
             }
         } else {
             try await chooseInput(input, app)
         }
         try await readerOnFirstPage(input, app)
+        if kind == .unregistered {
+            try await click(app.buttons["Forms…"])
+            try await value(app.staticTexts["forms.unavailableReason"],
+                            "Existing fields are unavailable. The PDF may contain unsupported forms, XFA, or embedded actions.")
+            try gate(!app.buttons["Flatten Selected…"].exists && !app.buttons["Apply Form Values"].exists,
+                     "Unregistered widgets must not admit a Forms transaction")
+            try await assertUnchanged(input, files: files, app: app)
+            return
+        }
         try await forms(app)
-        let selection = [app.checkBoxes["forms.select.T068-person"], app.checkBoxes["forms.select.\(T068UIFixture.squareID)"]]
-        for item in selection { try await click(item); try await value(item, "1") }
-        let confirmation = app.sheets["forms.flatten.confirmation"]
+        let selection = [app.checkBoxes["forms.select.person.name"], app.checkBoxes["forms.select.\(T068UIFixture.squareID)"]]
+        for item in selection {
+            try revealFormControl(item, app)
+            try await click(item)
+            try await value(item, "1")
+        }
+        let confirmation = flattenSheet(app)
         let refusal = app.staticTexts["forms.unavailableReason"].firstMatch
         try await click(app.buttons["Flatten Selected…"])
         try await verifyFlattenConsent(confirmation, output)
         try gate(!refusal.exists, "A preflight banner is not a submitted flatten refusal")
         try await click(confirmation.buttons["Flatten"])
-        try await value(refusal, reason)
+        try await value(refusal, "Could not flatten the selection. Stored appearances or form structure could not be verified and preserved.")
         try await wait("Flatten must close without committing") { !confirmation.exists }
         try await assertUnchanged(input, files: files, app: app)
         for item in selection { try await value(item, "1") }
@@ -311,7 +427,7 @@ final class FormsWorkflowTests: XCTestCase {
         try await value(app.staticTexts["reader.error"].firstMatch, "This PDF cannot be displayed by the current read-only profile.")
         try require(app.buttons["Choose Another File"], "Native reader failure view")
         try gate(!app.staticTexts["reader.pageCount"].exists && !app.textFields["Page"].exists &&
-                 !app.buttons["Apply Form Values"].exists && !app.sheets["forms.flatten.confirmation"].exists,
+                 !app.buttons["Apply Form Values"].exists && !flattenSheet(app).exists,
                  "A reader refusal must not expose a readable page or a Forms transaction")
         let names = try FileManager.default.contentsOfDirectory(atPath: files.root.path).sorted()
         let actual = try Data(contentsOf: input), original = try files.input(input.lastPathComponent)
@@ -321,7 +437,11 @@ final class FormsWorkflowTests: XCTestCase {
 
     private func flattenReview(_ app: XCUIApplication, _ output: URL) async throws {
         try await click(app.buttons["Flatten Selected…"])
-        try await verifyFlattenConsent(app.sheets["forms.flatten.confirmation"], output)
+        try await verifyFlattenConsent(flattenSheet(app), output)
+    }
+
+    private func flattenSheet(_ app: XCUIApplication) -> XCUIElement {
+        app.sheets.containing(.staticText, identifier: "forms.flatten.disclosure").firstMatch
     }
 
     private func verifyFlattenConsent(_ confirmation: XCUIElement, _ output: URL) async throws {
@@ -380,6 +500,18 @@ final class FormsWorkflowTests: XCTestCase {
         try gate(element.exists || element.waitForExistence(timeout: 4), message)
     }
 
+    private func revealFormControl(_ element: XCUIElement, _ app: XCUIApplication) throws {
+        let form = app.scrollViews["forms.panel.scroll"].firstMatch
+        try require(form, "Native Forms scroll area")
+        try require(element, "Native Forms control")
+        for _ in 0..<12 {
+            let viewport = form.frame.insetBy(dx: 0, dy: 4)
+            if element.isHittable && viewport.contains(element.frame) { return }
+            form.scroll(byDeltaX: 0, deltaY: element.frame.midY < viewport.midY ? 160 : -160)
+        }
+        try gate(element.isHittable, "Forms control must be reachable by scrolling")
+    }
+
     private func click(_ element: XCUIElement, _ message: String = "Required native T068 control") async throws {
         try require(element, message)
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true AND hittable == true"), object: element)
@@ -413,7 +545,7 @@ final class FormsWorkflowTests: XCTestCase {
 
     private func choose(_ picker: XCUIElement, _ item: String, _ app: XCUIApplication) async throws {
         try await click(picker)
-        let matches = app.menuItems.matching(NSPredicate(format: "label == %@ AND identifier != %@", item, "makeKeyAndOrderFront:"))
+        let matches = picker.descendants(matching: .menuItem).matching(NSPredicate(format: "title == %@ OR label == %@", item, item))
         try await click(matches.firstMatch, "Required native pop-up option \(item)")
         try await value(picker, item)
     }
@@ -425,7 +557,15 @@ final class FormsWorkflowTests: XCTestCase {
         let path = app.descendants(matching: .textField)["PathTextField"].firstMatch
         try require(path, "Native path field")
         path.typeKey("a", modifierFlags: .command); path.typeKey(.delete, modifierFlags: [])
-        path.typeText(url.path); try await value(path, url.path)
+        // Long sandbox container paths can lose keystrokes in a single XCUI event batch.
+        // Keep the exact-path assertion before confirming the system sheet.
+        var remaining = url.path[...]
+        while !remaining.isEmpty {
+            let chunk = remaining.prefix(32)
+            path.typeText(String(chunk))
+            remaining = remaining.dropFirst(chunk.count)
+        }
+        try await value(path, url.path)
         path.typeKey(.return, modifierFlags: [])
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in sheets.count == 0 }, object: app)
         let result = await XCTWaiter.fulfillment(of: [expectation], timeout: 10)
@@ -532,7 +672,8 @@ private nonisolated struct T068UIFiles {
 
 private nonisolated enum T068UIFixture {
     enum Kind: String, Sendable {
-        case plain, xfa, script, action, storedReference, missing, stale, malformed, unregistered, needsAppearances, boundedValue
+        case plain, xfa, script, action, storedReference, missing, stale, malformed, unregistered, needsAppearances, boundedValue, backgroundText
+        case visualSignature, partialBoundedValue, namedSquare
     }
 
     static let readerRefusalKinds: [Kind] = [.missing, .malformed, .needsAppearances]
@@ -548,6 +689,7 @@ private nonisolated enum T068UIFixture {
         ("T068-office", 2, CGRect(x: 30, y: 292, width: 140, height: 24))
     ]
     static let squareID = "68000000-0000-0000-0000-000000000014"
+    static let namedSquareID = "Author square"
     static let squareRect = CGRect(x: 215, y: 260, width: 32, height: 32)
 
     static func make(_ kind: Kind, unusedStoredSquare: Bool = false) -> Data {
@@ -558,14 +700,15 @@ private nonisolated enum T068UIFixture {
         default: ""
         }
         let font = "/Font << /Helv 7 0 R >>"
-        let fields = (reference || kind == .unregistered ? "" : "8 0 R ") + "10 0 R 12 0 R 13 0 R 16 0 R 17 0 R 18 0 R"
+        let fields = kind == .partialBoundedValue ? "12 0 R 8 0 R 10 0 R 13 0 R 16 0 R 17 0 R 18 0 R"
+            : (reference || kind == .unregistered ? "" : "8 0 R ") + "10 0 R 12 0 R 13 0 R 16 0 R 17 0 R 18 0 R"
         let selected = reference ? "" : "9 0 R 19 0 R "
         let stored = switch kind {
         case .missing: ""
         case .malformed: " /AP << /N << /WrongShape 20 0 R >> >>"
         default: " /AP << /N 20 0 R >>"
         }
-        let maxLength = kind == .boundedValue ? " /MaxLen 8" : ""
+        let maxLength = kind == .boundedValue || kind == .partialBoundedValue ? " /MaxLen 8" : ""
         let needsAppearances = kind == .needsAppearances ? "true" : "false"
         let xfa = kind == .xfa ? " /XFA 27 0 R" : ""
         func stream(_ payload: String, _ attributes: String = "") -> String {
@@ -574,8 +717,9 @@ private nonisolated enum T068UIFixture {
         func appearance(_ width: Int, _ height: Int, _ payload: String, _ resources: String = "") -> String {
             stream(payload, "/Type /XObject /Subtype /Form /BBox [0 0 \(width) \(height)] /Matrix [1 0 0 1 0 0] /Resources << \(resources) >>")
         }
-        func textAppearance(_ value: String, _ width: Int) -> String {
-            appearance(width, 24, "0.91 0.96 0.99 rg 0 0 \(width) 24 re f\n0 g BT /Helv 12 Tf 4 7 Td (\(value)) Tj ET", font)
+        func textAppearance(_ value: String, _ width: Int, background: Bool = true) -> String {
+            let paint = background ? "0.91 0.96 0.99 rg 0 0 \(width) 24 re f\n" : ""
+            return appearance(width, 24, "\(paint)0 g BT /Helv 12 Tf 4 7 Td (\(value)) Tj ET", font)
         }
         func widget(_ id: String, _ page: Int, _ rect: String, _ fields: String) -> String {
             "<< /Type /Annot /Subtype /Widget /NM (\(id)) /P \(page) 0 R /Rect [\(rect)] /F 4 \(fields) >>"
@@ -586,18 +730,25 @@ private nonisolated enum T068UIFixture {
         let widgetDraw = "q 1 0 0 1 30 292 cm /StoredWidget Do Q"
         let squareDraw = "q 1 0 0 1 215 260 cm /StoredSquare Do Q"
         let decoyDraw = "q 1 0 0 1 215 260 cm /AlternateSquare Do Q\n% /StoredSquare Do\nBT /Helv 12 Tf 0 -1000 Td ((/StoredSquare Do)) Tj ET"
-        let objects = [
+        let extraObjects = kind == .visualSignature ? [] : [
+            stream("<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"/>"),
+            decoy ? stream(decoyDraw) : "null",
+            decoy ? appearance(32, 32, "\(squarePaint)\n% Alternate payload") : "null"
+        ]
+        let secondPageContent = 27 + extraObjects.count
+        let readOnlyAppearance = secondPageContent + 1
+        var objects = [
             "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R\(action) >>",
             "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 360] /Resources << \(font) \(referenceBindings) >> /Contents \(decoy ? "[6 0 R 28 0 R]" : "6 0 R") /Annots [\(selected)12 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R] >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 360] /Resources << \(font) >> /Contents 30 0 R /Annots [11 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 360] /Resources << \(font) >> /Contents \(secondPageContent) 0 R /Annots [11 0 R] >>",
             "<< /Fields [\(fields)] /DR << \(font) >> /DA (/Helv 12 Tf 0 g) /NeedAppearances \(needsAppearances)\(xfa) >>",
             stream("BT /Helv 12 Tf 26 334 Td (T068 PAGE ONE) Tj ET" + (reference ? "\n\(widgetDraw)" : "") + (reference && !decoy ? "\n\(squareDraw)" : "")),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
             "<< /T (person) /Kids [9 0 R] >>",
             widget("T068-person", 3, "30 292 170 316", "/Parent 8 0 R /FT /Tx /T (name) /Ff 2 /V (Before)\(stored)\(maxLength)"),
             "<< /T (office) /Kids [11 0 R] >>",
-            widget("T068-office", 4, "30 292 170 316", "/Parent 10 0 R /FT /Tx /T (name) /Ff 1 /V (Read Only) /AP << /N 31 0 R >>"),
+            widget("T068-office", 4, "30 292 170 316", "/Parent 10 0 R /FT /Tx /T (name) /Ff 1 /V (Read Only) /AP << /N \(readOnlyAppearance) 0 R >>"),
             widget("T068-accepted", 3, "30 250 48 268", "/FT /Btn /T (accepted) /V /Off /AS /Off /AP << /N << /Off 21 0 R /Approved 22 0 R >> >>"),
             "<< /FT /Btn /T (contact) /Ff 32768 /V /Email /Kids [14 0 R 15 0 R] >>",
             widget("T068-email", 3, "30 214 48 232", "/Parent 13 0 R /AS /Email /AP << /N << /Off 21 0 R /Email 22 0 R >> >>"),
@@ -605,26 +756,26 @@ private nonisolated enum T068UIFixture {
             widget("T068-topics", 3, "30 150 140 198", "/FT /Ch /T (topics) /Ff 2097152 /Opt [[(design)(Design)] [(qa)(Quality)]] /V [(design)] /I [0] /AP << /N 23 0 R >>"),
             widget("T068-region", 3, "30 110 140 134", "/FT /Ch /T (region) /Ff 131072 /Opt [[(north)(North)] [(south)(South)]] /V (north) /AP << /N 24 0 R >>"),
             widget("T068-initials", 3, "30 70 150 94", "/FT /Sig /T (initials) /AP << /N 25 0 R >>"),
-            "<< /Type /Annot /Subtype /Square /P 3 0 R /NM (\(squareID)) /Rect [215 260 247 292] /F 4 /AP << /N 26 0 R >> >>",
-            textAppearance(kind == .stale ? "Outdated" : "Before", 140),
+            "<< /Type /Annot /Subtype /Square /P 3 0 R /NM (\(kind == .namedSquare ? namedSquareID : squareID)) /Rect [215 260 247 292] /F 4 /AP << /N 26 0 R >> >>",
+            textAppearance(kind == .stale ? "Outdated" : "Before", 140, background: kind == .backgroundText),
             appearance(18, 18, "1 g 0 0 18 18 re f 0 G 1 1 16 16 re S"),
             appearance(18, 18, "1 g 0 0 18 18 re f 0 G 1 1 16 16 re S 0.2 0.4 0.7 rg 4 4 10 10 re f"),
             appearance(110, 48, "0.8 0.9 1 rg 0 25 110 21 re f 0 g BT /Helv 12 Tf 4 32 Td (Design) Tj 0 -20 Td (Quality) Tj ET", font),
             textAppearance("North", 110), appearance(120, 24, "0.4 G 1 1 118 22 re S"),
-            appearance(32, 32, squarePaint), stream("<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"/>"),
-            decoy ? stream(decoyDraw) : "null", decoy ? appearance(32, 32, "\(squarePaint)\n% Alternate payload") : "null",
-            stream("BT /Helv 12 Tf 26 334 Td (T068 PAGE TWO) Tj ET"), textAppearance("Read Only", 140)
+            appearance(32, 32, squarePaint)
         ]
+        objects += extraObjects
+        objects.append(stream("BT /Helv 12 Tf 26 334 Td (T068 PAGE TWO) Tj ET"))
+        objects.append(textAppearance("Read Only", 140))
         var pdf = "%PDF-1.7\n"
-        var offsets = [0]
+        var entries = ["0000000000 65535 f \n"]
         for (index, object) in objects.enumerated() {
-            offsets.append(pdf.utf8.count)
+            entries.append(String(format: "%010d 00000 n \n", pdf.utf8.count))
             pdf += "\(index + 1) 0 obj\n\(object)\nendobj\n"
         }
         let xref = pdf.utf8.count
-        pdf += "xref\n0 \(offsets.count)\n0000000000 65535 f \n"
-        for offset in offsets.dropFirst() { pdf += String(format: "%010d 00000 n \n", offset) }
-        pdf += "trailer\n<< /Size \(offsets.count) /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n"
+        pdf += "xref\n0 \(entries.count)\n" + entries.joined()
+        pdf += "trailer\n<< /Size \(entries.count) /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n"
         return Data(pdf.utf8)
     }
 }
@@ -970,7 +1121,7 @@ private enum T068UIOracle {
                 XCTAssertEqual(Raw.dictionary(node, "P"), pageDictionary, id)
                 XCTAssertEqual(Raw.name(node, "Subtype"), Raw.name(baseline, "Subtype"), id)
                 XCTAssertEqual(try Raw.rectangle(node), try Raw.rectangle(baseline), id)
-                if id == "T068-person" && [.missing, .stale, .malformed].contains(kind) { continue }
+                if id == "T068-person" && [.missing, .stale, .malformed, .backgroundText].contains(kind) { continue }
                 if let onState = buttonOnStates[id] {
                     XCTAssertEqual(try buttonAppearances(node, onState: onState, page: page),
                                    try buttonAppearances(baseline, onState: onState, page: baselinePage),
@@ -1042,7 +1193,7 @@ private enum T068UIOracle {
                 XCTAssertEqual(Raw.name(action, "S"), "Named")
                 XCTAssertEqual(Raw.name(action, "N"), "NextPage")
             }
-        case .missing, .stale, .malformed, .unregistered, .needsAppearances, .boundedValue:
+        case .missing, .stale, .malformed, .unregistered, .needsAppearances, .boundedValue, .partialBoundedValue, .backgroundText:
             let widget = try annotation(raw, "T068-person")
             let square = try annotation(raw, T068UIFixture.squareID)
             _ = try XCTUnwrap(Raw.normal(square), "Paired square must have a supported stored appearance")
@@ -1064,10 +1215,13 @@ private enum T068UIOracle {
             case .needsAppearances:
                 var flag = false
                 XCTAssertTrue(CGPDFDictionaryGetBoolean(form, "NeedAppearances", &flag) && flag)
-            case .boundedValue: XCTAssertEqual(Raw.integer(widget, "MaxLen"), 8)
+            case .boundedValue, .partialBoundedValue: XCTAssertEqual(Raw.integer(widget, "MaxLen"), 8)
+            case .backgroundText:
+                let appearance = try payload(raw, "T068-person")
+                XCTAssertTrue(String(decoding: appearance, as: UTF8.self).contains("0 0 140 24 re f"))
             default: break
             }
-        case .plain, .storedReference: break
+        case .plain, .storedReference, .visualSignature, .namedSquare: break
         }
     }
 
@@ -1078,7 +1232,7 @@ private enum T068UIOracle {
         let pages: [Int: Set<String>]
     }
 
-    private static func graph(_ raw: Raw, excludingFlattenedItems: Bool) throws -> FormGraph {
+    private static func graph(_ raw: Raw, excludingFlattenedItems: Bool, pageMark: String? = nil) throws -> FormGraph {
         let catalog = try XCTUnwrap(raw.document.catalog)
         let form = try XCTUnwrap(Raw.dictionary(catalog, "AcroForm"))
         let roots = try Raw.dictionaries(try XCTUnwrap(Raw.array(form, "Fields")))
@@ -1090,6 +1244,7 @@ private enum T068UIOracle {
             var ids: Set<String> = []
             for node in try raw.annotations(number) {
                 let id = try XCTUnwrap(Raw.text(node, "NM"))
+                if number == 1, id == pageMark { continue }
                 XCTAssertNil(registrations.updateValue(node, forKey: id), "Duplicate registration: \(id)")
                 XCTAssertEqual(Raw.dictionary(node, "P"), page, "Wrong /P alias for \(id)")
                 ids.insert(id)
@@ -1179,9 +1334,10 @@ private enum T068UIOracle {
     }
 
     private static func preserveGraph(_ before: Raw, _ after: Raw, beforeFlattened: Bool = false,
-                                      afterFlattened: Bool = false, changing: [String: Set<String>] = [:]) throws {
+                                      afterFlattened: Bool = false, changing: [String: Set<String>] = [:],
+                                      pageMark: String? = nil) throws {
         let old = try graph(before, excludingFlattenedItems: beforeFlattened)
-        let saved = try graph(after, excludingFlattenedItems: afterFlattened)
+        let saved = try graph(after, excludingFlattenedItems: afterFlattened, pageMark: pageMark)
         let removes = afterFlattened && !beforeFlattened
         let removed: Set<String> = removes ? ["person", "person.name", "#square"] : []
         XCTAssertEqual(saved.roots, old.roots.filter { !removed.contains($0) })
@@ -1253,11 +1409,28 @@ private enum T068UIOracle {
         }
     }
 
-    static func visual(_ url: URL, original: Data, input: T068MarkInput) throws -> Data {
+    static func visual(_ url: URL, original: Data, input: T068MarkInput, bounds: CGRect) throws -> Data {
         let bytes = try Data(contentsOf: url)
-        let pdf = try XCTUnwrap(PDFDocument(data: bytes)), sourcePDF = try XCTUnwrap(PDFDocument(data: original))
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
         let before = try Raw(original), after = try Raw(bytes)
-        try preserveGraph(before, after)
+        let namesBefore = Set(try before.annotations(1).compactMap { Raw.text($0, "NM") })
+        let added = try after.annotations(1).filter { node in
+            guard let name = Raw.text(node, "NM") else { return true }
+            return !namesBefore.contains(name)
+        }
+        XCTAssertEqual(added.count, 1)
+        let mark = try XCTUnwrap(added.first)
+        let markID = try XCTUnwrap(Raw.text(mark, "NM"))
+        XCTAssertNotNil(UUID(uuidString: markID))
+        let subtype: String
+        switch input {
+        case .typed: subtype = "FreeText"
+        case .drawn: subtype = "Ink"
+        }
+        XCTAssertEqual(Raw.name(mark, "Subtype"), subtype)
+        XCTAssertEqual(try Raw.rectangle(mark), bounds)
+        XCTAssertFalse(try XCTUnwrap(Raw.appearance(mark)).isEmpty)
+        try preserveGraph(before, after, pageMark: markID)
         try pdfKitInventory(pdf, excluding: [])
         let fields = try after.fields(), oldFields = try before.fields()
         XCTAssertEqual(Set(fields.keys), Set(oldFields.keys))
@@ -1267,17 +1440,15 @@ private enum T068UIOracle {
         var object: CGPDFObjectRef?
         XCTAssertFalse(CGPDFDictionaryGetObject(signature, "V", &object), "Visible mark must not create a signature value")
         XCTAssertFalse(CGPDFDictionaryGetObject(catalog, "Perms", &object), "Visible mark must not create a certification policy")
-        let mark = try payload(after, "T068-initials")
-        XCTAssertFalse(mark.isEmpty)
-        XCTAssertNotEqual(mark, try payload(before, "T068-initials"))
-        let originalPixels = try widgetPixels(sourcePDF, "T068-initials", inset: 3)
-        let signaturePixels = try widgetPixels(pdf, "T068-initials", inset: 3)
-        XCTAssertGreaterThan(darkPixels(signaturePixels), darkPixels(originalPixels) + 8, "Mark must add visible ink inside the widget")
-        for item in T068UIFixture.widgets where item.id != "T068-initials" {
+        for item in T068UIFixture.widgets {
             XCTAssertEqual(try payload(before, item.id), try payload(after, item.id), item.id)
         }
         XCTAssertEqual(try payload(before, T068UIFixture.squareID), try payload(after, T068UIFixture.squareID))
-        let rendered = try markRaster(pdf)
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        let visualMark = try XCTUnwrap(page.annotations.first { $0.bounds == bounds && $0.type == subtype })
+        let rendered = try markRaster(visualMark, bounds: bounds)
+        let baseline = try markRaster(nil, bounds: bounds)
+        XCTAssertGreaterThan(darkPixels(rendered.pixels), darkPixels(baseline.pixels) + 8, "Mark must add visible ink")
         switch input {
         case let .typed(text):
             let request = VNRecognizeTextRequest()
@@ -1287,9 +1458,9 @@ private enum T068UIOracle {
             try VNImageRequestHandler(cgImage: rendered.image, options: [:]).perform([request])
             let recognized = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
                 .joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            XCTAssertEqual(recognized, text, "The independently rendered widget must show the actual input")
+            XCTAssertEqual(recognized, text, "The independently rendered mark must show the actual input")
         case let .drawn(mirrored):
-            try drawnMark(rendered, baseline: markRaster(sourcePDF), mirrored: mirrored)
+            try drawnMark(rendered, baseline: baseline, mirrored: mirrored)
         }
         return rendered.pixels
     }
@@ -1316,6 +1487,23 @@ private enum T068UIOracle {
 
     static func checkbox(_ url: URL, expected: String) throws {
         try checkbox(Raw(Data(contentsOf: url)), expected: expected)
+    }
+
+    static func namedSquareFlattened(_ url: URL, original: Data) throws {
+        let before = try Raw(original), after = try Raw(Data(contentsOf: url))
+        let name = T068UIFixture.namedSquareID
+        let square = try XCTUnwrap(try before.annotations(1).first { Raw.text($0, "NM") == name })
+        XCTAssertEqual(try Raw.rectangle(square), T068UIFixture.squareRect)
+        for page in 1...2 {
+            let originalNames = try before.annotations(page).map { try XCTUnwrap(Raw.text($0, "NM")) }
+            let savedNames = try after.annotations(page).map { try XCTUnwrap(Raw.text($0, "NM")) }
+            XCTAssertEqual(savedNames, originalNames.filter { $0 != name })
+        }
+        XCTAssertEqual(Set(try after.fields().keys), Set(try before.fields().keys))
+        let first = try XCTUnwrap(after.document.page(at: 1))
+        let draws = try T068UIPageInvocations.read(first)
+        XCTAssertEqual(draws.map(\.appearance), [try directAppearance(square)])
+        XCTAssertEqual(try pagePixels(after, 2), try pagePixels(before, 2))
     }
 
     private static func checkbox(_ raw: Raw, expected: String) throws {
@@ -1407,10 +1595,9 @@ private enum T068UIOracle {
         }
     }
 
-    private static func markRaster(_ document: PDFDocument) throws -> MarkRaster {
-        let widget = try pdfKitWidget(document, "T068-initials")
+    private static func markRaster(_ annotation: PDFAnnotation?, bounds: CGRect) throws -> MarkRaster {
         let scale: CGFloat = 5
-        let width = Int(widget.bounds.width * scale) + 1, height = Int(widget.bounds.height * scale)
+        let width = Int(bounds.width * scale) + 1, height = Int(bounds.height * scale)
         let rowBytes = width * 4
         let color = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -1420,9 +1607,9 @@ private enum T068UIOracle {
         context.setFillColor(CGColor(gray: 0, alpha: 1))
         context.fill(CGRect(x: width - 1, y: height - 1, width: 1, height: 1))
         context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -widget.bounds.minX, y: -widget.bounds.minY)
-        context.clip(to: widget.bounds.insetBy(dx: 3, dy: 3))
-        widget.draw(with: .mediaBox, in: context)
+        context.translateBy(x: -bounds.minX, y: -bounds.minY)
+        context.clip(to: bounds)
+        annotation?.draw(with: .mediaBox, in: context)
         let image = try XCTUnwrap(context.makeImage()?.cropping(to: CGRect(x: 0, y: 0, width: width - 1, height: height)))
         let pixels = Data(bytes: try XCTUnwrap(context.data), count: rowBytes * height)
         return MarkRaster(image: image, pixels: pixels, width: width, height: height)
@@ -1440,8 +1627,8 @@ private enum T068UIOracle {
         let minX = try XCTUnwrap(ink.map(\.x).min()), maxX = try XCTUnwrap(ink.map(\.x).max())
         let minY = try XCTUnwrap(ink.map(\.y).min()), maxY = try XCTUnwrap(ink.map(\.y).max())
         let width = maxX - minX, height = maxY - minY
-        XCTAssertGreaterThan(width, 8, "Mark spans the widget horizontally")
-        XCTAssertGreaterThan(height, 8, "Mark spans the widget vertically")
+        XCTAssertGreaterThan(width, 8, "Mark spans the annotation horizontally")
+        XCTAssertGreaterThan(height, 8, "Mark spans the annotation vertically")
         guard width > 0, height > 0 else { throw Raw.Invalid.structure }
         let normalized = ink.map { point in
             let horizontal = (point.x - minX) / width

@@ -90,7 +90,8 @@ nonisolated enum ReviewStageAdmission {
         case .addMarkup(let p, let id, _, _, _, _), .addComment(let p, let id, _, _, _, _, _),
              .addInk(let p, let id, _, _, _, _), .addShape(let p, let id, _, _, _, _),
              .measure(let p, let id, _, _, _), .placeAsset(let p, let id, _, _, _),
-             .placeVisualSignature(let p, let id, _, _), .addAttachment(let p, let id, _, _, _): return (p,id)
+             .placeVisualSignature(let p, let id, _, _), .placeFormsVisualSignature(let p, let id, _, _),
+             .addAttachment(let p, let id, _, _, _): return (p,id)
         case .eraseInk(let p,let ids,_,_):return(p,ids[0])
         default: throw OperationError(code: .unsupportedContent)
         }
