@@ -18,15 +18,27 @@ import SwiftUI
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
     private var application: ReaderApplicationState { window.application }
     var body: some View {
+        HStack(spacing: 0) {
         VStack(spacing: 0) {
             if !window.documents.isEmpty { tabs; Divider() }
             if window.opening {
                 ProgressView("Opening selected PDF…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if window.selectionFailed {
                 failure(window.errorMessage ?? "The selected PDF could not be read.")
+            } else if window.pages.comparing {
+                ComparisonView(window: window, model: window.comparison)
             } else if let document = window.active {
                 if document.loadState == .failed || document.model.presentation.isLocked {
                     failure(window.errorMessage ?? document.errorMessage ?? document.status)
+                    if !window.pages.outcomes.isEmpty {
+                        ScrollView {
+                            Text(window.pages.outcomes.joined(separator: "\n"))
+                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 150).padding()
+                        .accessibilityLabel("Completed page operation results")
+                        .accessibilityIdentifier("pages.terminalOutcomes")
+                    }
                 } else {
                     NavigationSplitView(columnVisibility: $sidebarVisibility) {
                         ReaderSidebar(state: document)
@@ -36,6 +48,16 @@ import SwiftUI
                         // open/mutation/close paths explicitly own its lifecycle.
                         HStack(spacing: 0) {
                             ReaderView(state: document, managesDisplayLifetime: false, commandError: window.errorMessage)
+                            if window.pages.visible {
+                                Divider()
+                                PagesView(window: window, model: window.pages, reader: document)
+                            }
+                            if document.review.visible {
+                                Divider()
+                                ReviewView(reader: document,
+                                    selectAttachment: { await window.chooseReviewAttachment() },
+                                    selectExport: { await window.chooseReviewExport($0) })
+                            }
                             if document.editor.visible {
                                 Divider()
                                 EditorView(reader: document,
@@ -60,9 +82,21 @@ import SwiftUI
                     .padding(8).help("Recover explicitly without replaying the failed action")
             }
         }
+            if window.creation.visible {
+                Divider()
+                ConvertView(window: window, model: window.creation)
+            } else if window.conversion.operation.visible {
+                Divider()
+                ExportView(window: window, model: window.conversion)
+            } else if window.ocr.operation.visible {
+                Divider()
+                OCRView(window: window, model: window.ocr)
+            }
+        }
         // Reader (740), sidebar (230) and inspector (380) must fit together;
         // otherwise the native form and its buttons extend outside the window.
-        .frame(minWidth: window.active?.editor.visible == true ? 1360 : 1020, minHeight: 520)
+        .frame(minWidth: ((window.active?.editor.visible == true || window.active?.review.visible == true || window.pages.visible) ? 1360 : 1020)
+                          + (window.creation.visible || window.conversion.operation.visible || window.ocr.operation.visible ? 380 : 0), minHeight: 520)
         .navigationTitle(window.active?.title ?? "LDUPdf")
         .background(ReaderWindowBridge(state: window).frame(width: 0, height: 0))
         .focusedSceneValue(\.readerWindow, window)
@@ -73,6 +107,28 @@ import SwiftUI
             ToolbarItem {
                 Button("Edit Text", systemImage: "pencil") { window.showEditor() }
                     .disabled(application.isBusy || window.active?.canRead != true)
+            }
+            ToolbarItem {
+                Button("Review", systemImage: "text.bubble") { window.showReview() }
+                    .disabled(application.isBusy || window.active?.canRead != true)
+            }
+            ToolbarItem {
+                Button("Organize", systemImage: "square.grid.2x2") { window.showOrganizer() }
+                    .disabled(application.isBusy || window.active?.canRead != true)
+            }
+            ToolbarItem {
+                Button("Compare", systemImage: "doc.on.doc") { window.showComparison() }
+                    .disabled(application.isBusy || window.active?.canRead != true)
+            }
+            ToolbarItem {
+                Button("Create PDF…", systemImage: "doc.badge.plus") { window.showCreation() }
+                    .disabled(!window.canCreate)
+            }
+            ToolbarItem {
+                Button("Export…", systemImage: "square.and.arrow.up") { window.showExport() }.disabled(!window.canConvert)
+            }
+            ToolbarItem {
+                Button("OCR…", systemImage: "text.viewfinder") { window.showOCR() }.disabled(!window.canConvert)
             }
             ToolbarItem {
                 Button("Save New Copy…", systemImage: "square.and.arrow.down") { window.save() }.disabled(!window.canSave)

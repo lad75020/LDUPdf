@@ -9,6 +9,8 @@ BOOL LDUPdfVerifyReviewFont(NSData *subset, NSArray<NSData *> *tables, NSArray<N
     BOOL (^checkpoint)(void), NSInteger& code);
 BOOL LDUPdfVerifyPracticalReview(NSData *bytes, NSInteger page, NSInteger index, NSString *identity,
     LDUPdfSDKReviewMetadata *metadata, BOOL (^checkpoint)(void), NSInteger& code);
+BOOL LDUPdfVerifyOrdinaryReview(NSData *bytes, NSInteger page, NSInteger index, NSString *identity,
+    LDUPdfSDKReviewMetadata *metadata, BOOL (^checkpoint)(void), NSInteger& code);
 LDUPdfSDKInkObservation * _Nullable LDUPdfObserveSDKInkErase(NSData *source, NSData *candidate,
     NSInteger page, NSArray<NSNumber *> *indices, NSArray<NSArray<NSNumber *> *> *path, double radius,
     BOOL (^checkpoint)(void), NSInteger& code);

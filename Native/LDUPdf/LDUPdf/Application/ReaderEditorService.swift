@@ -4,6 +4,28 @@ import Foundation
 import ImageIO
 
 extension ReaderDocumentService {
+    #if DEBUG
+    private static var editorCommitObserversForQualification: [UUID: @Sendable () async -> Void] = [:]
+
+    static func observeEditorCommitForQualification(operationID: UUID, observer: (@Sendable () async -> Void)?) {
+        editorCommitObserversForQualification[operationID] = observer
+    }
+    #endif
+
+    /// Host-only identity evidence from the exact committed source. It grants no
+    /// mutation authority; the ordinary worker must still verify and commit Remove.
+    func attachmentRemovalIdentity(_ command: EditorCommand) async throws -> EditorAttachmentRemoval? {
+        guard case .content = command.options, case .some(.removeElement) = command.command else { return nil }
+        let snapshot = try await presentationSnapshot(session: command.binding.sessionID, revision: command.binding.revisionID)
+        try Task.checkCancellation()
+        let readback = Task.detached { try EditorHostReadback.attachmentRemoval(command, source: snapshot) }
+        let identity = try await withTaskCancellationHandler {
+            try await readback.value
+        } onCancel: { readback.cancel() }
+        try Task.checkCancellation()
+        return identity
+    }
+
     /// Uses the existing scheduler, including its cancellation/drain gate. The
     /// describe envelope releases transient resources/previews after each call;
     /// no reservation or SDK object is retained while the user reviews a sheet.
@@ -104,9 +126,7 @@ extension ReaderDocumentService {
             // no return, return the real receipt after cleanup even if a late
             // cancellation arrives. Queries/previews remain cancellation-fenced.
             switch result {
-            case .committed(let committed, _):
-                guard try await snapshot(session: session.sessionID) == committed else { throw OperationError(code: .revisionConflict) }
-            case .extracted: break
+            case .committed, .extracted: break
             default:
                 try Task.checkCancellation()
                 _ = try await selectedSource(session, operationID: envelope.operationID)
@@ -135,7 +155,7 @@ extension ReaderDocumentService {
         }
     }
 
-    private func editorReply(_ wire: FoundationStageRequest, source: CommittedWorkerSnapshot,
+    func editorReply(_ wire: FoundationStageRequest, source: CommittedWorkerSnapshot,
                              stage: ReaderRevisionIO.Stage?, reporter: SchedulerReporter) async throws -> FoundationStageReply {
         try wire.validate()
         _ = await reporter.report(.phaseStarted(.worker))
@@ -222,6 +242,11 @@ extension ReaderDocumentService {
             preservationReport: command.preservation, warnings: [])
         let committed = try await store.commit(sessionID: session.sessionID, expectedBase: envelope.expectedRevisionID,
             revision: revision, delta: delta, snapshotFile: made.path)
+        #if DEBUG
+        if let observer = Self.editorCommitObserversForQualification.removeValue(forKey: command.request.operationID) {
+            await observer()
+        }
+        #endif
         descriptions[session.sessionID, default: [:]][newID] = after
         try await Task.detached { try made.file.validate() }.value
         return .committed(committed, delta)
@@ -309,6 +334,64 @@ extension ReaderDocumentService {
 /// Independent host readback complements the existing signed family validators;
 /// no comparator waivers or successful-producer counters enter this gate.
 private nonisolated enum EditorHostReadback {
+    static func attachmentRemoval(_ command: EditorCommand, source: ReaderPresentationSnapshot) throws -> EditorAttachmentRemoval? {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            guard case .some(.removeElement(let token)) = command.command else { return nil }
+            try source.validate()
+            guard command.binding == OperationSourceBinding(sessionID: source.sessionID, revisionID: source.revisionID),
+                  FoundationStageHostIO.hash(source.readOnlyData) == source.contentHash else {
+                throw OperationError(code: .revisionConflict)
+            }
+            try token.validate(in: LinkAttachmentWireAdmission.context(sourceHash: source.contentHash,
+                operation: command.request, manifest: source.pageManifest))
+            let parts = token.engineObjectLocator.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 4, parts[0] == "t035", parts[1] == "annotation",
+                  let pageIndex = Int(parts[2]), parts[2] == String(pageIndex),
+                  source.pageManifest.pageIDs.indices.contains(pageIndex), source.pageManifest.pageIDs[pageIndex] == token.pageID,
+                  let index = Int(parts[3]), (0..<1000).contains(index), parts[3] == String(index),
+                  let provider = CGDataProvider(data: source.readOnlyData as CFData), let document = CGPDFDocument(provider),
+                  !document.isEncrypted, document.numberOfPages <= 1000,
+                  document.numberOfPages == source.pageManifest.pageIDs.count,
+                  let page = document.page(at: pageIndex + 1), let dictionary = page.dictionary else {
+                throw OperationError(code: .revisionConflict)
+            }
+            var annotations: CGPDFArrayRef?, selected: CGPDFDictionaryRef?, subtype: UnsafePointer<CChar>?
+            guard CGPDFDictionaryGetArray(dictionary, "Annots", &annotations), let annotations,
+                  index < CGPDFArrayGetCount(annotations), CGPDFArrayGetDictionary(annotations, index, &selected), let selected,
+                  CGPDFDictionaryGetName(selected, "Subtype", &subtype), let subtype else {
+                throw OperationError(code: .verificationFailed)
+            }
+            guard String(cString: subtype) == "FileAttachment" else { return nil }
+            var name: CGPDFStringRef?
+            let id = CGPDFDictionaryGetString(selected, "NM", &name)
+                ? name.flatMap { CGPDFStringCopyTextString($0) }.flatMap { UUID(uuidString: $0 as String) } : nil
+            // A local creation's UUID must identify exactly one occurrence.
+            // Untagged imported attachments cannot match a local creation row.
+            if let id {
+                var occurrences = 0, total = 0
+                for ordinal in 1...document.numberOfPages {
+                    try Task.checkCancellation()
+                    guard let dictionary = document.page(at: ordinal)?.dictionary else { throw OperationError(code: .verificationFailed) }
+                    var values: CGPDFArrayRef?
+                    guard CGPDFDictionaryGetArray(dictionary, "Annots", &values), let values else { continue }
+                    total += CGPDFArrayGetCount(values)
+                    guard total <= 4096 else { throw OperationError(code: .resourceLimit) }
+                    for offset in 0..<CGPDFArrayGetCount(values) {
+                        var value: CGPDFDictionaryRef?, raw: CGPDFStringRef?
+                        guard CGPDFArrayGetDictionary(values, offset, &value), let value,
+                              CGPDFDictionaryGetString(value, "NM", &raw), let raw,
+                              let text = CGPDFStringCopyTextString(raw) else { continue }
+                        if UUID(uuidString: text as String) == id { occurrences += 1 }
+                    }
+                }
+                guard occurrences == 1 else { return nil }
+            }
+            return EditorAttachmentRemoval(source: command.binding, operationID: command.request.operationID,
+                pageID: token.pageID, annotationID: id)
+        }
+    }
+
     static func metadata(_ bytes: Data) throws -> MetadataFieldsValue {
         try autoreleasepool {
             guard let provider = CGDataProvider(data: bytes as CFData), let document = CGPDFDocument(provider), document.isUnlocked else {

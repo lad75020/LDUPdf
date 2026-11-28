@@ -137,6 +137,50 @@ final class DocumentSessionViewModel {
         return output
     }
 
+    /// Review uses the same operation ticket, cancellation and canonical snapshot
+    /// adoption as the editor. The reader supplies its existing shared service.
+    func review(_ command: ReviewCommand,
+                execute: @MainActor (SessionID, RevisionID, UUID) async throws -> ReviewCommitResult) async throws -> ReviewCommitResult {
+        var output: ReviewCommitResult?
+        try await perform { ticket in
+            try self.requireReadable()
+            try command.validate()
+            let result = try await execute(ticket.session, self.revision(ticket), ticket.id)
+            output = result
+            return .editorCommitted(result.session)
+        }
+        guard let output else { throw OperationError(code: .verificationFailed) }
+        return output
+    }
+
+    func reviewComments(execute: @MainActor (SessionID, RevisionID, UUID) async throws -> ReviewCommentListResult) async throws -> ReviewCommentListResult {
+        var output: ReviewCommentListResult?
+        try await perform { ticket in
+            try self.requireReadable()
+            let result = try await execute(ticket.session, self.revision(ticket), ticket.id)
+            guard result.sessionID == ticket.session, result.revisionID == ticket.revision else {
+                throw OperationError(code: .revisionConflict)
+            }
+            output = result
+            return .unchanged
+        }
+        guard let output else { throw OperationError(code: .verificationFailed) }
+        return output
+    }
+
+    func reviewExport(execute: @MainActor (SessionID, RevisionID, UUID) async throws -> OutputPublicationReceipt) async throws -> OutputPublicationReceipt {
+        var output: OutputPublicationReceipt?
+        try await perform { ticket in
+            try self.requireReadable()
+            output = try await execute(ticket.session, self.revision(ticket), ticket.id)
+            // An actual publication receipt survives late cancellation, just as
+            // an editor extraction does; export never marks the PDF saved.
+            return .editorPublished
+        }
+        guard let output else { throw OperationError(code: .verificationFailed) }
+        return output
+    }
+
     /// Explicit reconciliation may supersede a pending callback, but cannot
     /// release that action's busy reservation or clear a worker-failure gate.
     /// One in-flight refresh only; the production host still owns serialization.

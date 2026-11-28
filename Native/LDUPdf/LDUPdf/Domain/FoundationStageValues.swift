@@ -1,11 +1,234 @@
 import CryptoKit
 import Foundation
 
+nonisolated struct T101OCRProgress: Codable, Sendable {
+    enum Phase: String, Codable, Sendable {
+        case inventory, inspecting, rasterizing, recognizing, composing, verifying, hostVerifying, committing
+    }
+
+    let phase: Phase
+    var processed: Int? = nil
+    var total: Int? = nil
+
+    var message: String {
+        let label = switch phase {
+        case .inventory: "Checking OCR language availability…"
+        case .inspecting: "Inspecting selected pages…"
+        case .rasterizing: "Rendering page for OCR…"
+        case .recognizing: "Recognizing text…"
+        case .composing: "Composing OCR output…"
+        case .verifying: "Verifying OCR output…"
+        case .hostVerifying: "Checking the OCR output in the reader…"
+        case .committing: "Committing the verified OCR revision…"
+        }
+        guard phase == .inspecting || phase == .rasterizing || phase == .recognizing,
+              let processed, let total, (1...32).contains(total), (0...total).contains(processed) else { return label }
+        return "\(label) \(processed) of \(total) pages processed."
+    }
+}
+
+nonisolated struct T101OCRSignatureApproval: Codable, Sendable, Equatable {
+    let config: OCRConfig
+    let consent: FoundationSignatureConsent
+}
+
+nonisolated struct T101StageInput: Codable, Sendable, Equatable {
+    var export: ConvertCommand? = nil
+    var ocr: OCRConfig? = nil
+    var confirmation: String? = nil
+    var ocrSignatureApproval: T101OCRSignatureApproval? = nil
+
+    func validate(_ request: FoundationStageRequest) throws {
+        let descriptor = request.transport.sources[0]
+        let source = OperationSourceBinding(sessionID: descriptor.sessionID, revisionID: descriptor.revision.revisionID)
+        let selection: ConversionSelection
+        switch request.phase {
+        case .ocrCapabilities:
+            guard export == nil, ocr == nil, confirmation == nil, ocrSignatureApproval == nil else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            return
+        case .conversionExport:
+            guard let export, ocr == nil, ocrSignatureApproval == nil, export.lossReport == nil, export.fidelityConsent == nil,
+                  confirmation == nil || export.targetFormat == .csv else { throw OperationError(code: .unsupportedContent) }
+            try export.validate()
+            selection = export.selection
+        case .ocrApply:
+            guard let ocr, export == nil, ocr.languages.count == 1, ocr.selection.range.pageIDs.count <= 32,
+                  ocr.sourceScan.format == .pdf, ocr.sourceScan.contentHash == descriptor.revision.contentHash,
+                  ocr.sourceScan.byteCount == descriptor.byteCount, confirmation == nil || ocr.mode == .editable else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            try ocr.validate()
+            guard Set(ocr.selection.range.pageIDs).count == ocr.selection.range.pageIDs.count else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            if let approval = ocrSignatureApproval {
+                guard approval.config == ocr, approval.consent.request == request.transport.operation,
+                      approval.consent.input == descriptor.revision, approval.consent.action == .edit else {
+                    throw OperationError(code: .fidelityRequiresReview)
+                }
+            }
+            selection = ocr.selection
+        default: throw OperationError(code: .unsupportedContent)
+        }
+        if let confirmation { try FoundationValueAdmission.hash(confirmation) }
+        guard selection.source == source else { throw OperationError(code: .revisionConflict) }
+        guard selection.range.pageIDs.count <= 100 else { throw OperationError(code: .resourceLimit) }
+        _ = try selection.range.validated(in: request.manifest)
+    }
+}
+
+nonisolated struct T101Artifact: Codable, Sendable, Equatable {
+    let byteCount: Int
+    let sha256: String
+}
+
+nonisolated struct T101OCRLanguages: Codable, Sendable, Equatable {
+    let revision: Int
+    let runtime: [String]
+    let searchable: [String]
+    let editable: [String]
+}
+
+nonisolated struct T101StageResult: Codable, Sendable, Equatable {
+    enum Kind: String, Codable, Sendable { case artifacts, table, capabilities, needsReview, editableLoss, pdf, unchanged }
+    let requestSHA256: String
+    let kind: Kind
+    var artifacts: [T101Artifact]? = nil
+    var fidelity: [PDFCreationFidelity]? = nil
+    var revisions: [T101OCRLanguages]? = nil
+    var reviewLines: [String]? = nil
+    var confirmation: String? = nil
+
+    func validate(for request: FoundationStageRequest, stage: WorkerStageReceipt?) throws {
+        let failure = OperationError(code: .verificationFailed)
+        guard requestSHA256 == (try PDFCreationStageInputs.requestHash(request)),
+              (artifacts != nil) == (kind == .artifacts || kind == .pdf),
+              (fidelity != nil) == (kind == .artifacts), (revisions != nil) == (kind == .capabilities),
+              (reviewLines != nil) == (kind == .table || kind == .needsReview || kind == .editableLoss),
+              (confirmation != nil) == (kind == .table || kind == .editableLoss),
+              (stage != nil) == (artifacts != nil) else { throw failure }
+        if let confirmation { try FoundationValueAdmission.hash(confirmation) }
+        if let reviewLines {
+            guard (1...2_000).contains(reviewLines.count), reviewLines.allSatisfy({ (1...4096).contains($0.utf8.count) }),
+                  reviewLines.reduce(0, { $0 + $1.utf8.count }) <= 128 * 1024 else { throw failure }
+        }
+        if let fidelity {
+            guard (1...1_600).contains(fidelity.count), fidelity.allSatisfy({ (1...32).contains($0.property.utf8.count)
+                && (1...512).contains($0.reason.utf8.count) }) else { throw failure }
+        }
+        if let artifacts, let stage {
+            guard (1...101).contains(artifacts.count), stage.byteCount > 0, stage.byteCount <= request.transport.stage.byteLimit else { throw failure }
+            var remaining = stage.byteCount
+            for artifact in artifacts {
+                guard artifact.byteCount > 0, Int64(artifact.byteCount) <= remaining else { throw failure }
+                try FoundationValueAdmission.hash(artifact.sha256)
+                remaining -= Int64(artifact.byteCount)
+            }
+            guard remaining == 0, artifacts.count != 1 || artifacts[0].sha256 == stage.contentHash else { throw failure }
+        }
+        switch (request.phase, kind) {
+        case (.conversionExport, .artifacts):
+            guard let export = request.conversion?.export, let artifacts else { throw failure }
+            let pages = export.selection.range.pageIDs.count
+            let expected: Int
+            switch export.options {
+            case .html: expected = pages + 1
+            case .png, .jpeg, .gif, .csv: expected = pages
+            case .tiff(let options): expected = options.frames == "multipage" ? 1 : pages
+            default: expected = 1
+            }
+            guard artifacts.count == expected else { throw failure }
+        case (.conversionExport, .table):
+            guard request.conversion?.export?.targetFormat == .csv, request.conversion?.confirmation == nil else { throw failure }
+        case (.ocrCapabilities, .capabilities):
+            guard let revisions, (1...32).contains(revisions.count),
+                  revisions.map(\.revision) == Array(Set(revisions.map(\.revision))).sorted(),
+                  revisions.allSatisfy({ entry in
+                      (1...1_000).contains(entry.revision) && entry.runtime.count <= 256
+                          && [entry.runtime, entry.searchable, entry.editable].allSatisfy { values in
+                              values == Array(Set(values)).sorted() && values.allSatisfy { (1...64).contains($0.utf8.count) }
+                          } && Set(entry.searchable).isSubset(of: Set(entry.runtime)) && Set(entry.editable).isSubset(of: Set(entry.runtime))
+                  }) else { throw failure }
+        case (.ocrApply, .editableLoss):
+            guard request.conversion?.ocr?.mode == .editable, request.conversion?.confirmation == nil else { throw failure }
+        case (.ocrApply, .pdf):
+            guard artifacts?.count == 1, request.conversion?.ocr?.mode != .editable || request.conversion?.confirmation != nil else { throw failure }
+        case (.ocrApply, .needsReview), (.ocrApply, .unchanged): break
+        default: throw failure
+        }
+    }
+}
+
+private nonisolated func t101Container(_ decoder: any Decoder, _ keys: Set<String>) throws -> KeyedDecodingContainer<FoundationValueKey> {
+    let container = try FoundationValueAdmission.container(decoder, keys: keys)
+    try WorkerTransportCodec.refuseNulls(container)
+    return container
+}
+
+nonisolated extension T101StageInput {
+    init(from decoder: any Decoder) throws {
+        let container = try t101Container(decoder, ["export", "ocr", "confirmation", "ocrSignatureApproval"])
+        self.init(export: try container.optional(ConvertCommand.self, "export"),
+                  ocr: try container.optional(OCRConfig.self, "ocr"),
+                  confirmation: try container.optional(String.self, "confirmation"),
+                  ocrSignatureApproval: try container.optional(T101OCRSignatureApproval.self, "ocrSignatureApproval"))
+    }
+}
+
+nonisolated extension T101OCRSignatureApproval {
+    init(from decoder: any Decoder) throws {
+        let container = try t101Container(decoder, ["config", "consent"])
+        self.init(config: try container.value(OCRConfig.self, "config"),
+                  consent: try container.value(FoundationSignatureConsent.self, "consent"))
+    }
+}
+
+nonisolated extension T101Artifact {
+    init(from decoder: any Decoder) throws {
+        let container = try t101Container(decoder, ["byteCount", "sha256"])
+        self.init(byteCount: try container.value(Int.self, "byteCount"), sha256: try container.value(String.self, "sha256"))
+    }
+}
+
+nonisolated extension T101OCRLanguages {
+    init(from decoder: any Decoder) throws {
+        let container = try t101Container(decoder, ["revision", "runtime", "searchable", "editable"])
+        self.init(revision: try container.value(Int.self, "revision"), runtime: try container.value([String].self, "runtime"),
+                  searchable: try container.value([String].self, "searchable"), editable: try container.value([String].self, "editable"))
+    }
+}
+
+nonisolated extension T101StageResult {
+    init(from decoder: any Decoder) throws {
+        let container = try t101Container(decoder, ["requestSHA256", "kind", "artifacts", "fidelity", "revisions", "reviewLines", "confirmation"])
+        let fidelity: [PDFCreationFidelity]?
+        if container.contains(FoundationValueKey("fidelity")) {
+            var entries = try container.nestedUnkeyedContainer(forKey: FoundationValueKey("fidelity"))
+            var reports: [PDFCreationFidelity] = []
+            while !entries.isAtEnd {
+                let report = try t101Container(entries.superDecoder(), ["property", "state", "reason"])
+                reports.append(.init(property: try report.value(String.self, "property"),
+                                     state: try report.value(PDFCreationFidelity.State.self, "state"),
+                                     reason: try report.value(String.self, "reason")))
+            }
+            fidelity = reports
+        } else { fidelity = nil }
+        self.init(requestSHA256: try container.value(String.self, "requestSHA256"), kind: try container.value(Kind.self, "kind"),
+                  artifacts: try container.optional([T101Artifact].self, "artifacts"), fidelity: fidelity,
+                  revisions: try container.optional([T101OCRLanguages].self, "revisions"),
+                  reviewLines: try container.optional([String].self, "reviewLines"), confirmation: try container.optional(String.self, "confirmation"))
+    }
+}
+
 /// A separate transport version; the legacy v1 request/reply grammar stays closed.
 nonisolated enum FoundationStagePhase: String, Codable, Sendable {
     case inspect, roundTrip, readerInspect, readerQuery, readerBookmark, readerRender, compare
     case textInspect, textPreview, textEdit, imageInspect, imageEdit, imageExtract
     case contentInspect, contentEdit, presentationInspect, presentationEdit, pageTransform
+    case reviewList, reviewExport, pdfCreation, conversionExport, ocrCapabilities, ocrApply
+    case formInventory, formSetValue, selectiveFlatten
     #if DEBUG
     case redactionPrepare, redactionApply
     #endif
@@ -13,9 +236,11 @@ nonisolated enum FoundationStagePhase: String, Codable, Sendable {
         #if DEBUG
         if self == .redactionPrepare { return false }
         #endif
-        return self != .compare && self != .inspect && self != .readerInspect && self != .readerQuery
+        return self != .formInventory && self != .ocrCapabilities && self != .reviewList && self != .compare && self != .inspect && self != .readerInspect && self != .readerQuery
             && self != .textInspect && self != .textPreview && self != .imageInspect && self != .contentInspect && self != .presentationInspect
     }
+    var isConversionStage: Bool { self == .conversionExport || self == .ocrCapabilities || self == .ocrApply }
+    var isFormStage: Bool { self == .formInventory || self == .formSetValue || self == .selectiveFlatten }
 }
 
 /// Fixed by operation kind, never by a wire value or elapsed-time progress.
@@ -25,6 +250,7 @@ nonisolated enum FoundationOperationKind: String, Codable, Sendable {
     case standard, accurateOCR
     var workerSeconds: UInt64 { self == .accurateOCR ? 90 : 12 }
     static let cancellationSeconds: UInt64 = 12
+    static let cancellationHostWait: Duration = .seconds(Int64(cancellationSeconds) + 8)
     func hostWait(standard: Duration) -> Duration {
         self == .accurateOCR ? .seconds(98) : standard // 90s worker + existing 8s transport margin.
     }
@@ -97,21 +323,78 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     var linkAttachmentResources: [SelectedAttachmentResource]? = nil
     var presentation: PresentationEditingOptions? = nil
     var pageTransform: PageTransformCatalog? = nil
+    let pdfCreation: PDFCreationStageInputs?
+    var conversion: T101StageInput? = nil
+    var t101OCRReaderPass: Bool? = nil
     #if DEBUG
     var redaction: FoundationRedactionPayload? = nil
     #endif
 
     init(transport: WorkerTransportRequest, manifest: PageManifest, phase: FoundationStagePhase,
-         consent: FoundationSignatureConsent? = nil, readerBookmarks: [ReaderBookmark]? = nil) {
+         consent: FoundationSignatureConsent? = nil, readerBookmarks: [ReaderBookmark]? = nil,
+         pdfCreation: PDFCreationStageInputs? = nil) {
         schemaVersion = 2; self.transport = transport; self.manifest = manifest
         self.phase = phase; self.consent = consent; self.readerBookmarks = readerBookmarks
+        self.pdfCreation = pdfCreation
     }
+    /// Source-backed replies retain their physical input revision. Creation
+    /// without descriptors uses the existing reply field solely for correlation.
+    var replyCorrelation: RevisionBinding {
+        if let source = transport.sources.first { return source.revision }
+        let id = transport.operation.operationID
+        return .init(revisionID: transport.operation.expectedRevisionID,
+            contentHash: PDFCreationStageInputs.digest(Data(("pdf-creation:" + id.uuidString).utf8)))
+    }
+
+    var productionOperationKind: FoundationOperationKind {
+        phase == .ocrApply && (try? validate()) != nil ? .accurateOCR : .standard
+    }
+
+    var usesT101Cancellation: Bool {
+        phase.isConversionStage || (t101OCRReaderPass == true && (phase == .readerInspect || phase == .readerRender))
+    }
+
     func validate() throws {
         guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
-        try WorkerTransportCodec.validate(transport)
+        try WorkerTransportCodec.validate(transport, allowsPDFCreation: phase == .pdfCreation,
+            allowsSelectiveFlatten: phase == .selectiveFlatten)
         _ = try manifest.validated()
         try validateEditingSidebands()
+        if phase.isFormStage { try validateFormStage(); return }
+        if case .forms = transport.operation.command { throw OperationError(code: .unsupportedContent) }
+        if t101OCRReaderPass != nil {
+            guard t101OCRReaderPass == true, (phase == .readerInspect || phase == .readerRender),
+                  case .reader(.describe) = transport.operation.command else {
+                throw OperationError(code: .unsupportedContent)
+            }
+        }
+        if phase.isConversionStage {
+            guard let conversion, pdfCreation == nil, consent == nil, readerBookmarks == nil,
+                  readerRender == nil, comparisonManifests == nil, !manifest.pageIDs.isEmpty,
+                  manifest.pageIDs.count <= 1_000, transport.sources.count == 1,
+                  (transport.operation.additionalSources ?? []).isEmpty, transport.operation.consentReceipt == nil,
+                  transport.operation.outputIntent == nil, case .reader(.describe) = transport.operation.command else {
+                throw OperationError(code: .unsupportedContent)
+            }
+            #if DEBUG
+            guard redaction == nil else { throw OperationError(code: .unsupportedContent) }
+            #endif
+            try conversion.validate(self)
+            return
+        }
+        guard conversion == nil else { throw OperationError(code: .unsupportedContent) }
+        if phase == .pdfCreation {
+            guard let pdfCreation, manifest.pageIDs.isEmpty, consent == nil, readerBookmarks == nil,
+                  readerRender == nil, comparisonManifests == nil else { throw OperationError(code: .unsupportedContent) }
+            #if DEBUG
+            guard redaction == nil else { throw OperationError(code: .unsupportedContent) }
+            #endif
+            try pdfCreation.validate(transport)
+            return
+        }
+        guard pdfCreation == nil else { throw OperationError(code: .unsupportedContent) }
         if phase == .compare { try validateComparison(); return }
+        if phase == .reviewList || phase == .reviewExport { try ReviewReadAdmission.validate(self); return }
         guard comparisonManifests == nil else { throw OperationError(code: .unsupportedContent) }
         if phase == .pageTransform { _ = try PageTransformAdmission.layout(self); return }
         if phase.isEditingStage { try validateEditing(); return }
@@ -150,26 +433,58 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
             }
         }
     }
+    private func validateFormStage() throws {
+        let operation = transport.operation
+        guard transport.sources.count == 1, (operation.additionalSources ?? []).isEmpty,
+              !manifest.pageIDs.isEmpty, manifest.pageIDs.count <= 1_000,
+              readerBookmarks == nil, readerRender == nil, comparisonManifests == nil,
+              pdfCreation == nil, conversion == nil, t101OCRReaderPass == nil, operation.consentReceipt == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        #if DEBUG
+        guard redaction == nil else { throw OperationError(code: .unsupportedContent) }
+        #endif
+        let revision = transport.sources[0].revision
+        switch (phase, operation.command) {
+        case (.formInventory, .forms(.inventory)):
+            guard consent == nil, operation.outputIntent == nil else { throw OperationError(code: .unsupportedContent) }
+        case (.formSetValue, .forms(.setValue)), (.selectiveFlatten, .flatten):
+            if let output = operation.outputIntent {
+                guard output.intent == .newCopy, output.input == revision else { throw OperationError(code: .permissionDenied) }
+            }
+            if let consent {
+                let action: PermissionAction = phase == .selectiveFlatten ? .edit : .fill
+                guard consent.action == action, consent.input == revision, consent.request == operation else {
+                    throw OperationError(code: .permissionDenied)
+                }
+            }
+        default: throw OperationError(code: .unsupportedContent)
+        }
+    }
     var regenerationIndices: [Int] {
         guard case .foundationRoundTrip(let range) = transport.operation.command else { return [] }
         return range.pageIDs.compactMap { manifest.pageIDs.firstIndex(of: $0) }
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform", "comparisonManifests"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "redaction", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform", "comparisonManifests", "pdfCreation"]
         #else
-        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform", "comparisonManifests"]
+        let keys: Set<String> = ["schemaVersion", "transport", "manifest", "phase", "consent", "readerBookmarks", "readerRender", "textEditing", "imageResources", "imageExtractionDestinationID", "linkAttachmentResources", "presentation", "pageTransform", "comparisonManifests", "pdfCreation"]
         #endif
-        let c = try FoundationValueAdmission.container(decoder, keys: keys)
+        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "t101OCRReaderPass"]))
         try WorkerTransportCodec.refuseNulls(c)
         schemaVersion = try c.value(Int.self, "schemaVersion")
-        transport = try c.value(WorkerTransportRequest.self, "transport")
+        phase = try c.value(FoundationStagePhase.self, "phase")
+        transport = try WorkerTransportRequest(from: c.superDecoder(forKey: FoundationValueKey("transport")),
+            allowsPDFCreation: phase == .pdfCreation, allowsSelectiveFlatten: phase == .selectiveFlatten)
         // Decode PageManifest strictly here without changing persisted v1 behavior.
         let m = try c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("manifest"))
         try FoundationValueAdmission.refuseUnknownKeys(m, allowed: ["pageIDs"])
         manifest = PageManifest(pageIDs: try m.value([FoundationUUIDPayload].self, "pageIDs").map { PageID(rawValue: $0.rawValue) })
         comparisonManifests = try c.optional(ComparisonManifestList.self, "comparisonManifests")?.values
-        phase = try c.value(FoundationStagePhase.self, "phase")
+        pdfCreation = try c.optional(PDFCreationStageInputs.self, "pdfCreation")
+        conversion = try c.optional(T101StageInput.self, "conversion")
+        t101OCRReaderPass = try c.optional(Bool.self, "t101OCRReaderPass")
         consent = try c.optional(FoundationSignatureConsent.self, "consent")
         readerBookmarks = try c.optional([ReaderBookmark].self, "readerBookmarks")
         readerRender = try c.optional(ReaderRenderRequest.self, "readerRender")
@@ -266,6 +581,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     let error: OperationError?
     /// Absent on unclean teardown; a returned RPC is never a drain receipt.
     let cleanup: FoundationStageCleanup?
+    var reviewComments: ReviewCommentListResult? = nil
+    var formInventory: FormInventory? = nil
     var comparison: CompareResult? = nil
     var readerQuery: ReaderQueryResult? = nil
     var readerBookmarks: [ReaderBookmark]? = nil
@@ -277,6 +594,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     var contentElements: [ContentElement]? = nil
     var importedPresentations: [ImportedPresentationSelector]? = nil
     var pageTransform: PageTransformResult? = nil
+    var pdfCreation: PDFCreationStageResult? = nil
+    var conversion: T101StageResult? = nil
     #if DEBUG
     var redactionReview: FoundationRedactionReview? = nil
     var redactionVerification: FoundationRedactionVerification? = nil
@@ -285,9 +604,16 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     func validate(for request: FoundationStageRequest) throws {
         try request.validate()
         guard schemaVersion == 2, operationID == request.transport.operation.operationID,
-              sessionID == request.transport.operation.sessionID, revision == request.transport.sources[0].revision,
+              sessionID == request.transport.operation.sessionID, revision == request.replyCorrelation,
               stageID == request.transport.stage.stageID, let cleanup else { throw OperationError(code: .verificationFailed) }
         try cleanup.validate(for: request)
+        guard request.phase == .formInventory || formInventory == nil else { throw OperationError(code: .verificationFailed) }
+        guard request.phase.isConversionStage || conversion == nil else { throw OperationError(code: .verificationFailed) }
+        guard request.phase == .pdfCreation || pdfCreation == nil else { throw OperationError(code: .verificationFailed) }
+        if request.phase == .reviewList || request.phase == .reviewExport {
+            try ReviewReadAdmission.validate(self, for: request); return
+        }
+        guard reviewComments == nil else { throw OperationError(code: .verificationFailed) }
         guard request.phase == .pageTransform || pageTransform == nil else { throw OperationError(code: .verificationFailed) }
         if request.phase == .compare { try validateComparisonPayload(for: request); return }
         guard comparison == nil else { throw OperationError(code: .verificationFailed) }
@@ -306,6 +632,29 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         }
         guard readerQuery == nil, readerBookmarks == nil, readerDescription == nil, readerRender == nil else {
             throw OperationError(code: .verificationFailed)
+        }
+        if request.phase.isConversionStage {
+            guard inspection == nil else { throw OperationError(code: .verificationFailed) }
+            #if DEBUG
+            guard redactionReview == nil, redactionVerification == nil else { throw OperationError(code: .verificationFailed) }
+            #endif
+            if error != nil {
+                guard stage == nil, conversion == nil else { throw OperationError(code: .verificationFailed) }
+            } else {
+                guard let conversion else { throw OperationError(code: .verificationFailed) }
+                try conversion.validate(for: request, stage: stage)
+            }
+            return
+        }
+        if request.phase == .pdfCreation {
+            guard inspection == nil else { throw OperationError(code: .verificationFailed) }
+            if error != nil {
+                guard stage == nil, pdfCreation == nil else { throw OperationError(code: .verificationFailed) }
+            } else {
+                guard let stage, let pdfCreation else { throw OperationError(code: .verificationFailed) }
+                try pdfCreation.validate(for: request, stage: stage)
+            }
+            return
         }
         if request.phase == .pageTransform {
             if error != nil {
@@ -326,7 +675,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             return
         }
         if error != nil {
-            guard stage == nil, inspection == nil else { throw OperationError(code: .verificationFailed) }
+            guard stage == nil, inspection == nil, formInventory == nil else { throw OperationError(code: .verificationFailed) }
         } else {
             guard let inspection else { throw OperationError(code: .verificationFailed) }
             try inspection.validate(for: request)
@@ -346,7 +695,16 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
                 return
             }
             #endif
-            if request.phase == .inspect {
+            if request.phase == .formInventory {
+                let pages = Set(request.manifest.pageIDs)
+                guard stage == nil, let formInventory,
+                      formInventory.fields.allSatisfy({ $0.widgets.allSatisfy { pages.contains($0.pageID) } }) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                guard try JSONEncoder().encode(self).count <= WorkerTransportCodec.maximumWireBytes else {
+                    throw OperationError(code: .resourceLimit)
+                }
+            } else if request.phase == .inspect {
                 guard stage == nil else { throw OperationError(code: .verificationFailed) }
             } else {
                 guard let stage, stage.byteCount > 0, stage.byteCount <= request.transport.stage.byteLimit else {
@@ -368,11 +726,11 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     }
     init(from decoder: any Decoder) throws {
         #if DEBUG
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "redactionReview", "redactionVerification", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison", "reviewComments", "pdfCreation"]
         #else
-        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison"]
+        let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison", "reviewComments", "pdfCreation"]
         #endif
-        let c = try FoundationValueAdmission.container(decoder, keys: keys)
+        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "formInventory"]))
         try WorkerTransportCodec.refuseNulls(c)
         schemaVersion = try c.value(Int.self, "schemaVersion"); operationID = try c.value(UUID.self, "operationID")
         sessionID = SessionID(rawValue: try c.value(FoundationUUIDPayload.self, "sessionID").rawValue)
@@ -383,6 +741,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             try FoundationValueAdmission.refuseUnknownKeys(e, allowed: ["code"])
             error = OperationError(code: try e.value(OperationErrorCode.self, "code"))
         } else { error = nil }
+        reviewComments = try c.optional(ReviewCommentListResult.self, "reviewComments")
+        formInventory = try c.optional(FormInventory.self, "formInventory")
         comparison = try c.optional(CompareResult.self, "comparison")
         cleanup = try c.optional(FoundationStageCleanup.self, "cleanup")
         readerQuery = try c.optional(ReaderQueryResult.self, "readerQuery")
@@ -395,6 +755,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         contentElements = try c.optional([ContentElement].self, "contentElements")
         importedPresentations = try c.optional([ImportedPresentationSelector].self, "importedPresentations")
         pageTransform = try c.optional(PageTransformResult.self, "pageTransform")
+        pdfCreation = try c.optional(PDFCreationStageResult.self, "pdfCreation")
+        conversion = try c.optional(T101StageResult.self, "conversion")
         #if DEBUG
         redactionReview = try c.optional(FoundationRedactionReview.self, "redactionReview")
         redactionVerification = try c.optional(FoundationRedactionVerification.self, "redactionVerification")

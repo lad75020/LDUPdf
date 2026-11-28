@@ -43,14 +43,17 @@
 @property(nonatomic, readonly) NSInteger page;
 @property(nonatomic, strong, readonly, nullable) LDUPdfSDKReviewMetadata *metadata;
 - (instancetype)initWithSource:(NSData *)source candidate:(NSData *)candidate page:(NSInteger)page
-    annotationID:(NSString *)annotationID subtype:(NSString *)subtype bounds:(NSArray<NSNumber *> *)bounds metadata:(LDUPdfSDKReviewMetadata *)metadata;
+    annotationID:(NSString *)annotationID subtype:(NSString *)subtype bounds:(NSArray<NSNumber *> *)bounds
+    metadata:(LDUPdfSDKReviewMetadata *)metadata ordinaryAppearance:(BOOL)ordinaryAppearance;
 @end
 @implementation LDUPdfSDKReviewObservation
 - (instancetype)initWithSource:(NSData *)source candidate:(NSData *)candidate page:(NSInteger)page
-    annotationID:(NSString *)annotationID subtype:(NSString *)subtype bounds:(NSArray<NSNumber *> *)bounds metadata:(LDUPdfSDKReviewMetadata *)metadata {
+    annotationID:(NSString *)annotationID subtype:(NSString *)subtype bounds:(NSArray<NSNumber *> *)bounds
+    metadata:(LDUPdfSDKReviewMetadata *)metadata ordinaryAppearance:(BOOL)ordinaryAppearance {
     if((self=[super init])) {_source=[source copy];_candidate=[candidate copy];_page=page;
-        _annotationID=[annotationID copy];_subtype=[subtype copy];_bounds=[bounds copy];
-        if(metadata.kind==LDUPdfSDKReviewMetadataKindBoxGeometry || metadata.kind==LDUPdfSDKReviewMetadataKindLineGeometry)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithBoxKind:metadata.shapeKind points:metadata.shapePoints color:metadata.shapeColor width:metadata.shapeWidth producerAuthor:metadata.producerAuthor];
+        _annotationID=[annotationID copy];_subtype=[subtype copy];_bounds=[bounds copy];_ordinaryAppearance=ordinaryAppearance;
+        if(metadata.kind==LDUPdfSDKReviewMetadataKindOrdinaryText)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithOrdinaryText:metadata.text kind:metadata.ordinaryKind bounds:metadata.textBounds author:metadata.producerAuthor callout:metadata.callout trustedTables:metadata.trustedTables glyphPairs:metadata.glyphLayout];
+        else if(metadata.kind==LDUPdfSDKReviewMetadataKindBoxGeometry || metadata.kind==LDUPdfSDKReviewMetadataKindLineGeometry)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithBoxKind:metadata.shapeKind points:metadata.shapePoints color:metadata.shapeColor width:metadata.shapeWidth producerAuthor:metadata.producerAuthor];
         else if(metadata.kind==LDUPdfSDKReviewMetadataKindTextBox)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithTextBoxText:metadata.text bounds:metadata.textBounds producerAuthor:metadata.producerAuthor trustedTables:metadata.trustedTables glyphLayout:metadata.glyphLayout];
         else if(metadata.kind==LDUPdfSDKReviewMetadataKindPracticalText)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithPracticalText:metadata.text fontSize:metadata.fontSize bounds:metadata.textBounds producerAuthor:metadata.producerAuthor trustedTables:metadata.trustedTables glyphLayout:metadata.glyphLayout];
         else if(metadata.kind==LDUPdfSDKReviewMetadataKindInkOpacity)_metadata=[[LDUPdfSDKReviewMetadata alloc] initWithInkOpacity:metadata.opacity];
@@ -3166,9 +3169,32 @@ H ReviewSelected(QPDF& generated,std::vector<QPDFPageObjectHelper>& nextPages,in
 }
 // New-selected fields only. These facts never come from the candidate and
 // cannot be changed between observe and apply. Nil retains legacy exact import.
+bool ReviewOrdinaryIntent(LDUPdfSDKReviewMetadata *m) {
+    return m && m.kind==LDUPdfSDKReviewMetadataKindOrdinaryText;
+}
+bool ReviewCalloutIntent(LDUPdfSDKReviewMetadata *metadata) {
+    return ReviewOrdinaryIntent(metadata) && ReviewStringEqual(metadata.ordinaryKind,@"callout");
+}
 void ReviewMetadata(LDUPdfSDKReviewMetadata *m,NSString *subtype) {
     if(!m)return;
     Need([m isMemberOfClass:LDUPdfSDKReviewMetadata.class],9);
+    if(ReviewOrdinaryIntent(m)) {
+        const bool callout=ReviewStringEqual(m.ordinaryKind,@"callout");
+        Need([subtype isEqual:@"FreeText"] && (callout || ReviewStringEqual(m.ordinaryKind,@"freeText") || ReviewStringEqual(m.ordinaryKind,@"textBox")) &&
+             ReviewStringEqual(m.fontName,@"Helvetica") && m.fontSize==12 && m.text.length>0 && m.text.length<=1024 &&
+             m.producerAuthor.length>0 && [m.producerAuthor lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<=256 && m.trustedTables.count==13 &&
+             m.glyphLayout.count==2*m.text.length && (callout?(m.callout.count==4 || m.callout.count==6):m.callout.count==0),9);
+        (void)ReviewBounds(m.textBounds);
+        bool visible=false;
+        for(NSUInteger index=0;index<m.text.length;++index){
+            auto code=[m.text characterAtIndex:index];double glyph=m.glyphLayout[2*index+1].doubleValue;
+            Need(code>=32 && code<=126 && m.glyphLayout[2*index].doubleValue==code && glyph>=1 && glyph<=65535 && glyph==std::floor(glyph),9);
+            visible|=code!=32;
+        }
+        Need(visible,9);
+        for(NSNumber *coordinate in m.callout)Need(std::isfinite(coordinate.doubleValue) && std::abs(coordinate.doubleValue)<=1e9,9);
+        return;
+    }
     if(ReviewPracticalIntent(m)) {
         Need(m.kind!=LDUPdfSDKReviewMetadataKindTextBox || m.fontSize==12,9);
         Need([subtype isEqual:@"FreeText"] && !m.shapeKind && !m.shapePoints && !m.shapeColor && m.shapeWidth==0 && m.opacity==0 &&
@@ -3226,6 +3252,10 @@ void ReviewMetadata(LDUPdfSDKReviewMetadata *m,NSString *subtype) {
 bool ReviewSameMetadata(LDUPdfSDKReviewMetadata *a,LDUPdfSDKReviewMetadata *b) {
     if(!a || !b)return !a && !b;
     if(![a isMemberOfClass:LDUPdfSDKReviewMetadata.class] || ![b isMemberOfClass:LDUPdfSDKReviewMetadata.class])return false;
+    if(ReviewOrdinaryIntent(a) || ReviewOrdinaryIntent(b))return ReviewOrdinaryIntent(a) && ReviewOrdinaryIntent(b) &&
+        ReviewStringEqual(a.ordinaryKind,b.ordinaryKind) && ReviewStringEqual(a.text,b.text) &&
+        ReviewStringEqual(a.producerAuthor,b.producerAuthor) && [a.textBounds isEqualToArray:b.textBounds] &&
+        [a.callout isEqualToArray:b.callout] && [a.glyphLayout isEqualToArray:b.glyphLayout] && [a.trustedTables isEqualToArray:b.trustedTables];
     auto scalars=[](NSArray<NSNumber *> *x,NSArray<NSNumber *> *y) {
         if(!x || !y)return !x && !y;if(x.count!=y.count)return false;
         for(NSUInteger i=0;i<x.count;++i)if(ReviewBoxTokenPlan::realToken(x[i].doubleValue)!=ReviewBoxTokenPlan::realToken(y[i].doubleValue))return false;
@@ -3298,6 +3328,29 @@ std::string ReviewSeven(double value) {
     Need(std::isfinite(value),9);std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(7)<<std::defaultfloat<<value;
     std::string s=out.str();Need(s.find_first_of("eE")==std::string::npos,9);return s;
 }
+void ReviewUsedHelvetica(H font,H desc,H file,NSArray<NSData *> *trustedTables,NSArray<NSNumber *> *pairs,
+                         SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
+    Need(ReviewRawKeys(font)==std::set<std::string>{"/Type","/Subtype","/BaseFont","/Encoding","/FirstChar","/LastChar","/Widths","/FontDescriptor"} &&
+        font.getKey("/Type").isNameAndEquals("/Font") && font.getKey("/Subtype").isNameAndEquals("/TrueType") && font.getKey("/BaseFont").isNameAndEquals("/AAAAAA+Helvetica") && font.getKey("/Encoding").isNameAndEquals("/MacRomanEncoding"),9);
+    Need(ReviewRawKeys(desc)==std::set<std::string>{"/Type","/FontName","/FontFile2","/AvgWidth","/Descent","/StemH","/CapHeight","/XHeight","/StemV","/Ascent","/MaxWidth","/ItalicAngle","/Flags","/FontBBox"} &&
+        desc.getKey("/Type").isNameAndEquals("/FontDescriptor") && desc.getKey("/FontName").isNameAndEquals("/AAAAAA+Helvetica"),9);
+    for(auto const& e:font.getDictAsMap())if(e.first!="/FontDescriptor")Need(!e.second.isIndirect(),9);
+    for(auto const& e:desc.getDictAsMap())if(e.first!="/FontFile2")Need(!e.second.isIndirect(),9);
+    for(auto const& e:std::map<std::string,int>{{"/AvgWidth",441},{"/Descent",-230},{"/StemH",85},{"/CapHeight",717},{"/XHeight",523},{"/StemV",0},{"/Ascent",770},{"/MaxWidth",1500},{"/ItalicAngle",0},{"/Flags",32}}) {
+        H n=desc.getKey(e.first);Need(n.isInteger() && n.getIntValue()==e.second,9);
+    }
+    H fb=desc.getKey("/FontBBox");Need(!fb.isIndirect() && fb.isArray() && fb.getArrayNItems()==4,9);int fs[4]={-951,-481,2396,1603};for(int i=0;i<4;++i)Need(!fb.getArrayItem(i).isIndirect() && fb.getArrayItem(i).isInteger() && fb.getArrayItem(i).getIntValue()==fs[i],9);
+    auto found=fonts.bytes.find(file.getObjGen());std::string payload=found==fonts.bytes.end()?Stream(file):found->second;
+    if(found==fonts.bytes.end()) {
+        H d=file.getDict();Need(ReviewRawKeys(d)==std::set<std::string>{"/Length","/Length1"},9);
+        for(auto const& key:{"/Length","/Length1"}){H n=d.getKey(key);Need(!n.isIndirect() && n.isInteger() && n.getIntValue()==payload.size(),9);}
+    }
+    auto evidence=ReviewProveTrustedSubset(payload,trustedTables,pairs,checkpoint);
+    unsigned first=evidence.codeWidth.begin()->first,last=evidence.codeWidth.rbegin()->first;
+    Need(font.getKey("/FirstChar").isInteger() && font.getKey("/FirstChar").getIntValue()==first && font.getKey("/LastChar").isInteger() && font.getKey("/LastChar").getIntValue()==last,9);
+    H widths=font.getKey("/Widths");Need(!widths.isIndirect() && widths.isArray() && widths.getArrayNItems()==last-first+1,9);
+    for(unsigned code=first;code<=last;++code){H n=widths.getArrayItem(int(code-first));auto metric=evidence.codeWidth.find(code);Need(!n.isIndirect() && n.isInteger() && n.getIntValue()==(metric==evidence.codeWidth.end()?0:metric->second),9);}
+}
 void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
     Need(ReviewPracticalIntent(m),9);Safe(checkpoint);
     double x=m.textBounds[0].doubleValue,y=m.textBounds[1].doubleValue,w=m.textBounds[2].doubleValue,h=m.textBounds[3].doubleValue;
@@ -3323,27 +3376,8 @@ void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontProgram
     for(auto const& e:profile.getDictAsMap())Need(!e.second.isIndirect(),9);
     ReviewDigest(Stream(icc),"80e79ecf6f2fbcc7641c08a003c5a2331c0e703281d8d934be5643eaa558bbdb");
     ReviewDigest(Stream(icc,true),"2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e");
-    Need(ReviewRawKeys(font)==std::set<std::string>{"/Type","/Subtype","/BaseFont","/Encoding","/FirstChar","/LastChar","/Widths","/FontDescriptor"} &&
-        font.getKey("/Type").isNameAndEquals("/Font") && font.getKey("/Subtype").isNameAndEquals("/TrueType") && font.getKey("/BaseFont").isNameAndEquals("/AAAAAA+Helvetica") && font.getKey("/Encoding").isNameAndEquals("/MacRomanEncoding"),9);
-    Need(ReviewRawKeys(desc)==std::set<std::string>{"/Type","/FontName","/FontFile2","/AvgWidth","/Descent","/StemH","/CapHeight","/XHeight","/StemV","/Ascent","/MaxWidth","/ItalicAngle","/Flags","/FontBBox"} &&
-        desc.getKey("/Type").isNameAndEquals("/FontDescriptor") && desc.getKey("/FontName").isNameAndEquals("/AAAAAA+Helvetica"),9);
-    for(auto const& e:font.getDictAsMap())if(e.first!="/FontDescriptor")Need(!e.second.isIndirect(),9);
-    for(auto const& e:desc.getDictAsMap())if(e.first!="/FontFile2")Need(!e.second.isIndirect(),9);
-    for(auto const& e:std::map<std::string,int>{{"/AvgWidth",441},{"/Descent",-230},{"/StemH",85},{"/CapHeight",717},{"/XHeight",523},{"/StemV",0},{"/Ascent",770},{"/MaxWidth",1500},{"/ItalicAngle",0},{"/Flags",32}}) {
-        H n=desc.getKey(e.first);Need(n.isInteger() && n.getIntValue()==e.second,9);
-    }
-    H fb=desc.getKey("/FontBBox");Need(!fb.isIndirect() && fb.isArray() && fb.getArrayNItems()==4,9);int fs[4]={-951,-481,2396,1603};for(int i=0;i<4;++i)Need(!fb.getArrayItem(i).isIndirect() && fb.getArrayItem(i).isInteger() && fb.getArrayItem(i).getIntValue()==fs[i],9);
-    auto found=fonts.bytes.find(file.getObjGen());std::string payload=found==fonts.bytes.end()?Stream(file):found->second;
-    if(found==fonts.bytes.end()) {
-        H d=file.getDict();Need(ReviewRawKeys(d)==std::set<std::string>{"/Length","/Length1"},9);
-        for(auto const& key:{"/Length","/Length1"}){H n=d.getKey(key);Need(!n.isIndirect() && n.isInteger() && n.getIntValue()==payload.size(),9);}
-    }
     NSMutableArray<NSNumber *> *pairs=[NSMutableArray array];for(NSUInteger i=0;i<m.glyphLayout.count;i+=8){[pairs addObject:m.glyphLayout[i+1]];[pairs addObject:m.glyphLayout[i]];}
-    auto evidence=ReviewProveTrustedSubset(payload,m.trustedTables,pairs,checkpoint);
-    unsigned first=evidence.codeWidth.begin()->first,last=evidence.codeWidth.rbegin()->first;
-    Need(font.getKey("/FirstChar").isInteger() && font.getKey("/FirstChar").getIntValue()==first && font.getKey("/LastChar").isInteger() && font.getKey("/LastChar").getIntValue()==last,9);
-    H widths=font.getKey("/Widths");Need(!widths.isIndirect() && widths.isArray() && widths.getArrayNItems()==last-first+1,9);
-    for(unsigned code=first;code<=last;++code){H n=widths.getArrayItem(int(code-first));auto metric=evidence.codeWidth.find(code);Need(!n.isIndirect() && n.isInteger() && n.getIntValue()==(metric==evidence.codeWidth.end()?0:metric->second),9);}
+    ReviewUsedHelvetica(font,desc,file,m.trustedTables,pairs,fonts,checkpoint);
 #if DEBUG
     NSLog(@"T042-practical-subset-passed");
 #endif
@@ -3369,6 +3403,304 @@ void ReviewPracticalAP(H selected,LDUPdfSDKReviewMetadata *m,SelectedFontProgram
 #if DEBUG
     NSLog(@"T042-practical-program-passed");
 #endif
+}
+
+constexpr size_t ReviewOrdinaryStreamLimit=32768;
+bool ReviewOrdinaryFlate(H stream) {
+    if(!stream.isIndirect() || !stream.isStream())return false;
+    H dictionary=stream.getDict(),filter=dictionary.getKey("/Filter"),length=dictionary.getKey("/Length");
+    return !filter.isIndirect() && filter.isNameAndEquals("/FlateDecode") && !length.isIndirect() &&
+        length.isInteger() && length.getIntValue()>0 && length.getIntValue()<=ReviewOrdinaryStreamLimit &&
+        !dictionary.hasKey("/F") && !dictionary.hasKey("/FFilter") && !dictionary.hasKey("/FDecodeParms") && !dictionary.hasKey("/DecodeParms");
+}
+std::string ReviewOrdinaryBytes(H stream) {
+    if(!ReviewOrdinaryFlate(stream))return {};
+    Bytes sink(ReviewOrdinaryStreamLimit);bool attempted=false;
+    try {
+        if(!stream.pipeStreamData(&sink,&attempted,0,qpdf_dl_generalized,true,false))return {};
+    }catch(Refusal const& refusal){if(refusal.code!=2)throw;return {};}
+    return std::move(sink.bytes);
+}
+struct ReviewOrdinaryTokens {
+    using Token=QPDFTokenizer::Token;
+    BufferInputSource input;
+    QPDFTokenizer lexer;
+    BOOL (^checkpoint)(void);
+    Token token;
+    size_t reads=1;
+    ReviewOrdinaryTokens(std::string const& program,BOOL (^safePoint)(void)):
+        input("selected-ordinary-appearance",program),checkpoint(safePoint),token([&]{
+            lexer.allowEOF();Safe(safePoint);return lexer.readToken(input,"selected-ordinary-appearance",true,4096);
+        }()) {}
+    void next() {
+        Safe(checkpoint);Need(++reads<=8192,2);token=lexer.readToken(input,"selected-ordinary-appearance",true,4096);
+    }
+    bool word(char const *expected) const {return token.getType()==QPDFTokenizer::tt_word && token.getValue()==expected;}
+    void op(char const *expected) {Need(word(expected),9);next();}
+    bool numeric() const {return token.getType()==QPDFTokenizer::tt_integer || token.getType()==QPDFTokenizer::tt_real;}
+    double number(double limit, unsigned caller=__builtin_LINE()) {
+        Need(numeric() && token.getRawValue().size()<=32,9);H value=H::parse(token.getRawValue());double result=value.getNumericValue();
+        Need(std::isfinite(result) && std::abs(result)<=limit,9,caller);next();return result;
+    }
+    void exact(double expected) {Need(numeric() && token.getRawValue().size()<=32,9);ReviewExactNumber(H::parse(token.getRawValue()),expected);next();}
+    std::string name() {Need(token.getType()==QPDFTokenizer::tt_name,9);auto name=H::parse(token.getRawValue()).getName();next();return name;}
+};
+bool ReviewOrdinaryFamily(H selected,BOOL (^checkpoint)(void)) {
+    H ap=selected.getKey("/AP");if(!ap.isDictionary())return false;
+    auto program=ReviewOrdinaryBytes(ap.getKey("/N"));if(program.empty())return false;
+    ReviewOrdinaryTokens scan(program,checkpoint);
+    auto word=[&](char const *op){if(!scan.word(op))return false;scan.next();return true;};
+    auto numbers=[&](unsigned count){while(count--){if(!scan.numeric())return false;scan.next();}return true;};
+    auto paintPrefix=[&](){
+        if(!word("q") || !numbers(4) || !word("re") || !word("W") || !word("n") || scan.token.getType()!=QPDFTokenizer::tt_name)return false;
+        scan.next();return word("cs") && numbers(1) && word("sc");
+    };
+    if(!word("q") || !word("Q") || !paintPrefix())return false;
+    if(scan.numeric() && (!numbers(4) || !word("re") || !word("f") || !word("Q") || !paintPrefix()))return false;
+    return word("q") && numbers(6) && word("cm") && scan.word("BT");
+}
+void ReviewOrdinaryAP(H selected,LDUPdfSDKReviewMetadata *metadata,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
+    const bool box=ReviewStringEqual(metadata.ordinaryKind,@"textBox"),callout=ReviewStringEqual(metadata.ordinaryKind,@"callout");
+    auto keys=ReviewRawKeys(selected);for(auto optional:{"/Type","/P","/M","/CreationDate"})keys.erase(optional);
+    std::set<std::string> wanted={"/AP","/BS","/Contents","/DA","/F","/NM","/Rect","/Subtype","/T"};
+    if(box)wanted.insert("/C");if(callout){wanted.insert("/IT");wanted.insert("/CL");}
+    Need(keys==wanted,9);
+    auto text=[&](char const *key,NSString *expected){H value=selected.getKey(key);Need(!value.isIndirect() && value.isString(),9);
+        auto bytes=value.getUTF8Value();Need(ReviewStringEqual([[NSString alloc] initWithBytes:bytes.data() length:bytes.size() encoding:NSUTF8StringEncoding],expected),9);};
+    auto numbers=[](H array,std::vector<double> const& values){Need(!array.isIndirect() && array.isArray() && array.getArrayNItems()==values.size(),9);
+        for(size_t index=0;index<values.size();++index)ReviewExactNumber(array.getArrayItem(int(index)),values[index]);};
+    text("/Contents",metadata.text);text("/T",metadata.producerAuthor);
+    std::vector<double> coordinates;for(NSNumber *coordinate in metadata.textBounds)coordinates.push_back(coordinate.doubleValue);
+    numbers(selected.getKey("/Rect"),coordinates);
+    if(callout){text("/IT",@"FreeTextCallout");coordinates.clear();for(NSNumber *coordinate in metadata.callout)coordinates.push_back(coordinate.doubleValue);numbers(selected.getKey("/CL"),coordinates);}
+    H border=selected.getKey("/BS");Need(!border.isIndirect(),9);
+    if(box){Need(ReviewRawKeys(border).empty(),9);numbers(selected.getKey("/C"),{1});}
+    else {Need(ReviewRawKeys(border)==std::set<std::string>{"/W"},9);ReviewExactNumber(border.getKey("/W"),0);}
+    double width=metadata.textBounds[2].doubleValue-metadata.textBounds[0].doubleValue;
+    double height=metadata.textBounds[3].doubleValue-metadata.textBounds[1].doubleValue;
+    Need(width>4 && height>4,9);
+    H ap=selected.getKey("/AP");Need(!ap.isIndirect() && ReviewRawKeys(ap)==std::set<std::string>{"/N"},9);
+    H normal=ap.getKey("/N");auto program=ReviewOrdinaryBytes(normal);Need(!program.empty(),9);
+    H form=normal.getDict();Need(ReviewRawKeys(form)==std::set<std::string>{"/BBox","/Filter","/Length","/Resources","/Subtype","/Type"},9);
+    for(auto const& entry:form.getDictAsMap())Need(!entry.second.isIndirect(),9);
+    Need(form.getKey("/Type").isNameAndEquals("/XObject") && form.getKey("/Subtype").isNameAndEquals("/Form"),9);
+    Need(form.getKey("/Length").getIntValue()==Stream(normal).size(),9);
+    numbers(form.getKey("/BBox"),{0,0,width,height});
+    ReviewOrdinaryTokens scan(program,checkpoint);
+    auto rect=[&](double x,double y,double w,double h){scan.exact(x);scan.exact(y);scan.exact(w);scan.exact(h);scan.op("re");};
+    auto clip=[&](double x,double y,double w,double h){rect(x,y,w,h);scan.op("W");scan.op("n");};
+    scan.op("q");scan.op("Q");
+    std::string boxPaint;
+    if(box){scan.op("q");clip(0,0,width,height);boxPaint=scan.name();scan.op("cs");scan.exact(1);scan.op("sc");rect(0,0,width,height);scan.op("f");scan.op("Q");}
+    scan.op("q");clip(2,2,width-4,height-4);auto textPaint=scan.name();scan.op("cs");scan.exact(0);scan.op("sc");
+    std::string fontName,shown;
+    auto show=[&](){Need(scan.token.getType()==QPDFTokenizer::tt_string,9);auto bytes=scan.token.getValue();
+        Need(!bytes.empty() && bytes.size()<=metadata.text.length-shown.size(),9);shown+=bytes;scan.next();};
+    while(scan.word("q")) {
+        scan.op("q");
+        auto axis=[&](){for(double allowed:{-1,0,1})if(scan.numeric() && scan.token.getRawValue()==std::to_string(int(allowed))){scan.next();return allowed;}Need(false,9);return 0.0;};
+        double first=axis(),second=axis(),third=axis(),fourth=axis();
+        Need(first*first+second*second==1 && third==-second && fourth==first,9);
+        double offsetLimit=std::max(width,height)+12;
+        scan.number(offsetLimit);scan.number(offsetLimit);scan.op("cm");scan.op("BT");
+        // Both optional Tc and the mandatory Tm start with a number.
+        // Disambiguate by the following token, not by the operand type.
+        Need(scan.numeric() && scan.token.getRawValue().size()<=32,9);
+        H firstOperand=H::parse(scan.token.getRawValue());scan.next();
+        if(scan.word("Tc")) {
+            double spacing=firstOperand.getNumericValue();
+            Need(std::isfinite(spacing) && std::abs(spacing)<=1,9);
+            scan.next();scan.exact(12);
+        } else ReviewExactNumber(firstOperand,12);
+        scan.exact(0);scan.exact(0);scan.exact(12);scan.number(offsetLimit);scan.number(offsetLimit);scan.op("Tm");
+        auto usedFont=scan.name();if(fontName.empty())fontName=usedFont;Need(fontName==usedFont,9);
+        scan.exact(1);scan.op("Tf");
+        if(scan.token.getRawValue()=="["){
+            scan.next();show();while(scan.token.getRawValue()!="]") {if(scan.numeric())scan.number(1000);show();}scan.next();scan.op("TJ");
+        }else {show();scan.op("Tj");}
+        scan.op("ET");scan.op("Q");
+    }
+    scan.op("Q");
+    if(box){scan.op("q");clip(0,0,width,height);Need(scan.name()==boxPaint && boxPaint!=textPaint,9);scan.op("CS");scan.exact(0);scan.op("SC");rect(0.5,0.5,width-1,height-1);scan.op("S");scan.op("Q");}
+    Need(scan.token.getType()==QPDFTokenizer::tt_eof && !fontName.empty() && shown.size()==metadata.text.length,9);
+    for(size_t index=0;index<shown.size();++index)Need(static_cast<unsigned char>(shown[index])==[metadata.text characterAtIndex:index],9);
+    H resources=form.getKey("/Resources");Need(ReviewRawKeys(resources)==std::set<std::string>{"/ColorSpace","/Font"},9);
+    H spaces=resources.getKey("/ColorSpace"),table=resources.getKey("/Font");Need(!spaces.isIndirect() && !table.isIndirect(),9);
+    std::set<std::string> paintNames={textPaint};if(box)paintNames.insert(boxPaint);
+    Need(ReviewRawKeys(spaces)==paintNames && ReviewRawKeys(table)==std::set<std::string>{fontName},9);
+    std::set<QPDFObjGen> distinct={normal.getObjGen()};
+    auto paint=[&](std::string const& alias,char const *digest){
+        H space=spaces.getKey(alias);Need(!space.isIndirect() && space.isArray() && space.getArrayNItems()==2,9);
+        H kind=space.getArrayItem(0),icc=space.getArrayItem(1);Need(!kind.isIndirect() && kind.isNameAndEquals("/ICCBased"),9);
+        auto decoded=ReviewOrdinaryBytes(icc);Need(!decoded.empty() && distinct.insert(icc.getObjGen()).second,9);
+        H profile=icc.getDict();Need(ReviewRawKeys(profile)==std::set<std::string>{"/Alternate","/Filter","/Length","/N"},9);
+        for(auto const& entry:profile.getDictAsMap())Need(!entry.second.isIndirect(),9);
+        ReviewExactNumber(profile.getKey("/N"),1);Need(profile.getKey("/Alternate").isNameAndEquals("/DeviceGray") && profile.getKey("/Length").getIntValue()==Stream(icc).size(),9);
+        ReviewDigest(decoded,digest);
+    };
+    paint(textPaint,"0ef4da994a2b833d54af2d4ecbb2c6654b7198ad9e6bd80ed86d684e54fd37d3");
+    if(box)paint(boxPaint,"73d504558e7d03ef4ff2676ba62c7553ee5bd856b45da2d330e33e012ad61fb3");
+    H font=table.getKey(fontName);Need(font.isIndirect() && font.isDictionary() && distinct.insert(font.getObjGen()).second,9);
+    H descriptor=font.getKey("/FontDescriptor");Need(descriptor.isIndirect() && descriptor.isDictionary() && distinct.insert(descriptor.getObjGen()).second,9);
+    auto edges=descriptor.getDictAsMap();auto edge=edges.find("/FontFile2");Need(edge!=edges.end() && edge->second.isIndirect(),9);
+    H file=edge->second;Need(distinct.insert(file.getObjGen()).second && (fonts.bytes.count(file.getObjGen()) || file.isStream()),9);
+    ReviewUsedHelvetica(font,descriptor,file,metadata.trustedTables,metadata.glyphLayout,fonts,checkpoint);
+}
+
+// Called ONLY after ReviewOrdinaryAP has proved this entire inner program,
+// the actual used widths/encoding and the source-derived embedded outlines.
+// Evaluate text-space displacements, then Tm, then cm in that order. The
+// callout wrapper separately proves the translation into the requested Rect.
+// A baseline/translation bound or an intersecting glyph bbox is insufficient:
+// every actual advance and the WHOLE trusted glyph bbox must fit the clip.
+// This deliberately refuses clipped glyphs/advances, including partial ones.
+void ReviewCalloutTextPlacement(H selected,LDUPdfSDKReviewMetadata *metadata,BOOL (^checkpoint)(void)) {
+    Need(ReviewCalloutIntent(metadata),9);
+    const double width=metadata.textBounds[2].doubleValue-metadata.textBounds[0].doubleValue;
+    const double height=metadata.textBounds[3].doubleValue-metadata.textBounds[1].doubleValue;
+    H normal=selected.getKey("/AP").getKey("/N"),table=normal.getDict().getKey("/Resources").getKey("/Font");
+    ReviewFontBytes head(metadata.trustedTables[0]),glyf(metadata.trustedTables[4]),loca(metadata.trustedTables[6]);
+    const double units=head.u16(18);Need(units==2048,9); // same proved source font profile
+    auto program=ReviewOrdinaryBytes(normal);Need(!program.empty(),9);
+    ReviewOrdinaryTokens scan(program,checkpoint);
+    scan.op("q");scan.op("Q");scan.op("q");
+    scan.exact(2);scan.exact(2);scan.exact(width-4);scan.exact(height-4);scan.op("re");scan.op("W");scan.op("n");
+    (void)scan.name();scan.op("cs");scan.exact(0);scan.op("sc");
+    size_t index=0;bool ink=false;
+    while(scan.word("q")) {
+        scan.op("q");
+        double a=scan.number(1),b=scan.number(1),c=scan.number(1),d=scan.number(1);
+        double e=scan.number(1e9),f=scan.number(1e9);scan.op("cm");scan.op("BT");
+        double first=scan.number(12),spacing=0;
+        if(scan.word("Tc")){spacing=first;scan.next();scan.exact(12);}else Need(first==12,9);
+        scan.exact(0);scan.exact(0);scan.exact(12);
+        double tx=scan.number(1e9),ty=scan.number(1e9);scan.op("Tm");
+        H font=table.getKey(scan.name()),widths=font.getKey("/Widths");
+        const int firstCode=int(font.getKey("/FirstChar").getIntValue());
+        scan.exact(1);scan.op("Tf");
+        double cursor=0;
+        auto inside=[&](double x,double y) {
+            // Inner form has no Matrix; Tm scales by 12 and Tf is exactly 1.
+            const double localX=a*x+c*y+e,localY=b*x+d*y+f;
+            Need(std::isfinite(localX) && std::isfinite(localY) &&
+                 localX>=2 && localX<=width-2 && localY>=2 && localY<=height-2,9);
+        };
+        auto show=[&]() {
+            Need(scan.token.getType()==QPDFTokenizer::tt_string,9);
+            auto bytes=scan.token.getValue();Need(!bytes.empty(),9);
+            for(unsigned char code:bytes) {
+                Safe(checkpoint);Need(index<metadata.text.length && code==[metadata.text characterAtIndex:index],9);
+                const unsigned glyph=metadata.glyphLayout[2*index+1].unsignedIntValue;
+                Need(int(code)>=firstCode && int(code)-firstCode<widths.getArrayNItems(),9);
+                const double advance=widths.getArrayItem(int(code)-firstCode).getNumericValue()/1000.0+spacing;
+                inside(tx+12*cursor,ty);inside(tx+12*(cursor+advance),ty);
+                const size_t from=loca.u32(4*glyph),to=loca.u32(4*(glyph+1));
+                Need(to>=from && to<=glyf.b.size(),9);
+                if(to>from) {
+                    Need(to-from>=10,9);
+                    const int contours=glyf.s16(from);
+                    const double left=glyf.s16(from+2),bottom=glyf.s16(from+4),right=glyf.s16(from+6),top=glyf.s16(from+8);
+                    if(contours!=0) {
+                        Need(contours>=-1 && left<right && bottom<top,9);
+                        for(double x:{left,right})for(double y:{bottom,top})
+                            inside(tx+12*(cursor+x/units),ty+12*y/units);
+                        ink=true;
+                    } else Need(code==32,9);
+                } else Need(code==32,9);
+                cursor+=advance;Need(std::isfinite(cursor),9);++index;
+            }
+            scan.next();
+        };
+        if(scan.token.getRawValue()=="[") {
+            scan.next();show();
+            while(scan.token.getRawValue()!="]") {
+                // TJ numbers move the text cursor by -n/1000 at Tf=1,
+                // BEFORE the 12x Tm and the outer cm are applied.
+                if(scan.numeric())cursor-=scan.number(1000)/1000.0;
+                show();
+            }
+            scan.next();scan.op("TJ");
+        } else {show();scan.op("Tj");}
+        scan.op("ET");scan.op("Q");
+    }
+    scan.op("Q");Need(scan.token.getType()==QPDFTokenizer::tt_eof && index==metadata.text.length && ink,9);
+}
+
+struct ReviewCalloutGeometry {
+    std::vector<double> text,rect,box,insets;
+    std::string program;
+
+    explicit ReviewCalloutGeometry(LDUPdfSDKReviewMetadata *metadata) {
+        for(NSNumber *coordinate in metadata.textBounds)text.push_back(coordinate.doubleValue);
+        rect=text;
+        std::vector<double> points;
+        for(NSNumber *coordinate in metadata.callout)points.push_back(coordinate.doubleValue);
+        for(size_t index=0;index<points.size();index+=2) {
+            double horizontal=points[index],vertical=points[index+1];
+            Need(index==0 || horizontal!=points[index-2] || vertical!=points[index-1],9);
+            rect[0]=std::min(rect[0],horizontal-1);rect[1]=std::min(rect[1],vertical-1);
+            rect[2]=std::max(rect[2],horizontal+1);rect[3]=std::max(rect[3],vertical+1);
+        }
+        box={0,0,rect[2]-rect[0],rect[3]-rect[1]};
+        insets={text[0]-rect[0],rect[3]-text[3],rect[2]-text[2],text[1]-rect[1]};
+        auto number=[](double value){return H::newReal(value,17).unparseResolved();};
+        program="q 0 G 1 w 1 J 1 j [] 0 d";
+        for(size_t index=0;index<points.size();index+=2)
+            program+=" "+number(points[index]-rect[0])+" "+number(points[index+1]-rect[1])+(index==0?" m":" l");
+        program+=" S Q\nq 1 0 0 1 "+number(insets[0])+" "+number(insets[3])+" cm /TextAppearance Do Q\n";
+    }
+
+    static H array(std::vector<double> const& values) {
+        std::vector<H> entries;
+        for(double value:values)entries.push_back(H::newReal(value,17));
+        return H::newArray(entries);
+    }
+
+    static void prove(H array,std::vector<double> const& values) {
+        Need(!array.isIndirect() && array.isArray() && array.getArrayNItems()==values.size(),9);
+        for(size_t index=0;index<values.size();++index)ReviewExactNumber(array.getArrayItem(int(index)),values[index]);
+    }
+};
+
+void ReviewAdaptCalloutAppearance(QPDF& base,H selected,LDUPdfSDKReviewMetadata *metadata) {
+    auto geometry=ReviewCalloutGeometry(metadata);
+    H normal=base.newStream(geometry.program),form=normal.getDict();
+    form.replaceKey("/Type",H::newName("/XObject"));form.replaceKey("/Subtype",H::newName("/Form"));
+    form.replaceKey("/BBox",ReviewCalloutGeometry::array(geometry.box));
+    H resources=H::newDictionary(),objects=H::newDictionary(),ap=H::newDictionary();
+    objects.replaceKey("/TextAppearance",selected.getKey("/AP").getKey("/N"));
+    resources.replaceKey("/XObject",objects);form.replaceKey("/Resources",resources);ap.replaceKey("/N",normal);
+    selected.replaceKey("/AP",ap);selected.replaceKey("/IT",H::newName("/FreeTextCallout"));
+    selected.replaceKey("/Rect",ReviewCalloutGeometry::array(geometry.rect));
+    selected.replaceKey("/RD",ReviewCalloutGeometry::array(geometry.insets));
+}
+
+void ReviewCalloutAP(H selected,LDUPdfSDKReviewMetadata *metadata,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
+    auto geometry=ReviewCalloutGeometry(metadata);
+    H intent=selected.getKey("/IT"),da=selected.getKey("/DA");
+    Need(!intent.isIndirect() && intent.isNameAndEquals("/FreeTextCallout") &&
+         !da.isIndirect() && da.isString() && da.getStringValue()=="/Helvetica 12 Tf 0 g",9);
+    ReviewCalloutGeometry::prove(selected.getKey("/Rect"),geometry.rect);
+    ReviewCalloutGeometry::prove(selected.getKey("/RD"),geometry.insets);
+    H ap=selected.getKey("/AP");Need(!ap.isIndirect() && ReviewRawKeys(ap)==std::set<std::string>{"/N"},9);
+    H normal=ap.getKey("/N");Need(normal.isIndirect() && normal.isStream(),9);
+    H form=normal.getDict();
+    Need(ReviewRawKeys(form)==std::set<std::string>{"/BBox","/Length","/Resources","/Subtype","/Type"},9);
+    for(auto const& entry:form.getDictAsMap())Need(!entry.second.isIndirect(),9);
+    H length=form.getKey("/Length");
+    Need(form.getKey("/Type").isNameAndEquals("/XObject") && form.getKey("/Subtype").isNameAndEquals("/Form") &&
+         length.isInteger() && length.getIntValue()==geometry.program.size() && Stream(normal)==geometry.program,9);
+    ReviewCalloutGeometry::prove(form.getKey("/BBox"),geometry.box);
+    H resources=form.getKey("/Resources");
+    Need(!resources.isIndirect() && ReviewRawKeys(resources)==std::set<std::string>{"/XObject"},9);
+    H objects=resources.getKey("/XObject");
+    Need(!objects.isIndirect() && ReviewRawKeys(objects)==std::set<std::string>{"/TextAppearance"},9);
+    H textView=selected.shallowCopy(),textAP=H::newDictionary();
+    textAP.replaceKey("/N",objects.getKey("/TextAppearance"));
+    textView.replaceKey("/AP",textAP);textView.replaceKey("/IT",H::newString("FreeTextCallout"));
+    textView.replaceKey("/Rect",ReviewCalloutGeometry::array(geometry.text));textView.removeKey("/RD");
+    ReviewOrdinaryAP(textView,metadata,fonts,checkpoint);
+    ReviewCalloutTextPlacement(textView,metadata,checkpoint);
 }
 
 void ReviewTypedAP(H selected,LDUPdfSDKReviewMetadata *metadata,SelectedFontPrograms& fonts,BOOL (^checkpoint)(void)) {
@@ -3472,6 +3804,7 @@ H ReviewAdaptMetadata(QPDF& generated,H selected,LDUPdfSDKReviewMetadata *metada
         std::set<std::string>{"/Type","/Subtype","/Rect","/NM","/P","/F","/AP","/Contents","/T","/BS","/M","/CreationDate","/DA"};
     if(ReviewSingleLineIntent(metadata) || metadata.kind==LDUPdfSDKReviewMetadataKindPracticalText)allowed.insert("/Q");
     if(metadata.kind==LDUPdfSDKReviewMetadataKindTextBox)allowed.insert("/C");
+    if(ReviewOrdinaryIntent(metadata))allowed.insert({"/C","/IT","/CL"});
     for(auto const& entry:selected.getDictAsMap())Need(allowed.count(entry.first) && !entry.second.isNull(),9);
     std::string key;H after;
     if(metadata.kind==LDUPdfSDKReviewMetadataKindInkOpacity) {
@@ -3480,6 +3813,12 @@ H ReviewAdaptMetadata(QPDF& generated,H selected,LDUPdfSDKReviewMetadata *metada
         if(ca!=entries.end()){ReviewExactNumber(ca->second,metadata.opacity);return selected;}
         if(metadata.opacity==1)return selected; // PDF's legitimate opaque default.
         key="/CA";after=H::newReal(metadata.opacity,17);
+    } else if(ReviewOrdinaryIntent(metadata)) {
+        ReviewOrdinaryAP(selected,metadata,fonts,checkpoint);
+        key="/DA";H before=selected.getKey(key);Need(!before.isIndirect(),9);
+        const std::string correct="/Helvetica 12 Tf 0 g";
+        if(before.isString()){Need(before.getStringValue()==correct,9);return selected;}
+        Need(before.isNameAndEquals("/Helvetica#2012#20Tf#200#20g"),9);after=H::newString(correct);
     } else {
         H contents=selected.getKey("/Contents");Need(contents.isString() && !contents.isIndirect(),9);
         auto utf8=contents.getUTF8Value();NSString *text=[[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
@@ -3674,6 +4013,36 @@ std::vector<InkDelta> InkDeltas(QPDF& original,QPDF& generated,int pageIndex,NSA
     }
     return plans;
 }
+// The shared writer omits unreferenced objects. sdkReview adds may use it
+// only when EVERY effective live source identity is trailer-reachable before
+// importing anything. Do not "preserve" a disconnected object by grafting a
+// new trailer edge, resolving it to a direct value, or matching its payload.
+// Full ObjGen identities keep nonzero generations and distinct aliases apart;
+// an unreachable owner of even a reachable dependency still causes refusal.
+void ReviewAddRequiresReachableOriginal(QPDF& pdf,BOOL (^checkpoint)(void)) {
+    std::set<QPDFObjGen> reachable;size_t nodes=0;
+    std::function<void(H,unsigned)> visit=[&](H value,unsigned depth) {
+        Safe(checkpoint);Need(++nodes<=200000 && depth<=96,2);
+        if(value.isIndirect()) {
+            Need(value.getOwningQPDF()==&pdf,9);
+            if(!reachable.insert(value.getObjGen()).second)return;
+        }
+        if(value.isStream())visit(value.getDict(),depth+1);
+        else if(value.isDictionary())for(auto const& entry:value.getDictAsMap())visit(entry.second,depth+1);
+        else if(value.isArray())for(H item:value.getArrayAsVector())visit(item,depth+1);
+    };
+    visit(pdf.getTrailer(),0);
+    // Read has already checked all physical entries without recovery. Free
+    // slots are not live bodies. No exemption based on a claimed /Type is
+    // allowed, including /XRef; this bounded add route may refuse such input.
+    for(auto const& entry:pdf.getXRefTable()) {
+        Safe(checkpoint);
+        if(entry.second.getType()==0)continue;
+        Need(entry.second.getType()==1 && reachable.count(entry.first),9);
+    }
+    Need(!pdf.anyWarnings(),9);Safe(checkpoint);
+}
+
 NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
     Need(source.length<=InputLimit,2); Safe(checkpoint); QPDF base;Read(base,source,checkpoint);
     auto pages=QPDFPageDocumentHelper(base).getAllPages(); Need(!pages.empty() && pages.size()<=1000,2);
@@ -3736,6 +4105,81 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
             output.push_back(base.makeIndirectObject(replacement));
         }
         annotations=std::move(output);
+    } else if([kind isEqual:@"removeAttachment"]) {
+        Keys(intent,@[@"kind",@"page",@"index",@"object",@"generation",@"bounds"]);
+        int index=Integer(intent[@"index"],0,int(annotations.size())-1);
+        H selected=annotations[index],bounds=Rect(intent[@"bounds"]);
+        Need(selected.isIndirect() && selected.isDictionary());
+        Need(selected.getObjectID()==Integer(intent[@"object"],1,20000) &&
+             selected.getGeneration()==Integer(intent[@"generation"],0,65535));
+        Need(selected.getKey("/Subtype").isNameAndEquals("/FileAttachment") && selected.getKey("/FS").isDictionary());
+        for(auto key:{"/IRT","/Popup","/Parent"})Need(!selected.hasKey(key));
+        if(selected.hasKey("/P"))Need(selected.getKey("/P").isSameObjectAs(page));
+        if(selected.hasKey("/F")) {
+            H flag=selected.getKey("/F");Need(flag.isInteger());auto n=flag.getIntValue();
+            Need(n>=0 && n<=1023 && (n&(64|128|512))==0);
+        }
+        H rect=selected.getKey("/Rect");Need(rect.isArray() && rect.getArrayNItems()==4);PageBounds(pages[pageIndex],bounds);
+        for(int i=0;i<4;++i){H n=rect.getArrayItem(i);Need(n.isNumber() && n.getNumericValue()==bounds.getArrayItem(i).getNumericValue());}
+        size_t occurrences=0,total=0;
+        for(auto& p:pages) {
+            Safe(checkpoint);auto values=Annotations(p.getObjectHandle()).getArrayAsVector();total+=values.size();Need(total<=4096,2);
+            for(H value:values)if(value.isSameObjectAs(selected))++occurrences;
+        }
+        Need(occurrences==1);
+        // Inventory the ORIGINAL graph before detaching anything. Read already
+        // admitted every physical entry through the bounded, no-recovery parser.
+        // The shared writer drops unreferenced objects: this route must refuse
+        // an unrelated live body (including one pointing into the selection).
+        std::set<QPDFObjGen> visited;size_t nodes=0;
+        bool detached=false;
+        std::function<void(H,unsigned)> retained=[&](H value,unsigned depth) {
+            Safe(checkpoint);Need(++nodes<=200000 && depth<=96,2);
+            if(value.isIndirect()) {
+                if(detached)Need(!value.isSameObjectAs(selected));
+                if(!visited.insert(value.getObjGen()).second)return;
+            }
+            if(value.isStream())retained(value.getDict(),depth+1);
+            else if(value.isDictionary())for(auto const& entry:value.getDictAsMap())retained(entry.second,depth+1);
+            else if(value.isArray())for(H item:value.getArrayAsVector())retained(item,depth+1);
+        };
+        retained(base.getTrailer(),0);
+        auto xref=base.getXRefTable();
+        std::map<qpdf_offset_t,QPDFObjGen> liveOffsets;
+        std::set<QPDFObjGen> infrastructure;
+        std::vector<H> trailers{base.getTrailer()};
+        for(auto const& entry:xref)if(entry.second.getType()==1) {
+            Safe(checkpoint);liveOffsets.emplace(entry.second.getOffset(),entry.first);
+            H object=base.getObject(entry.first);
+            // Only the parser's actual xref trailer dictionary, not an arbitrary
+            // user stream claiming /Type /XRef, identifies the current stream.
+            if(object.isStream() && object.getDict().isSameObjectAs(trailers.front()) &&
+               object.getDict().getKey("/Type").isNameAndEquals("/XRef"))infrastructure.insert(entry.first);
+        }
+        for(size_t i=0;i<trailers.size();++i)for(auto key:{"/Prev","/XRefStm"}) {
+            Safe(checkpoint);H offset=trailers[i].getKey(key);
+            if(!offset.isInteger())continue;
+            auto found=liveOffsets.find(offset.getIntValue());if(found==liveOffsets.end())continue;
+            H object=base.getObject(found->second);
+            if(object.isStream() && object.getDict().getKey("/Type").isNameAndEquals("/XRef") &&
+               infrastructure.insert(found->second).second)trailers.push_back(object.getDict());
+        }
+        for(auto const& entry:xref) {
+            Safe(checkpoint);
+            // The parser's effective table excludes superseded bodies; free
+            // entries have no live user object and must never be resolved here.
+            if(entry.second.getType()==0)continue;
+            Need(visited.count(entry.first) || infrastructure.count(entry.first));
+        }
+        annotations.erase(annotations.begin()+index);
+        // Detach only this page association. Shared FS/EF/AP dependencies stay
+        // untouched; the existing writer retains every reachable original alias.
+        if(annotations.empty())page.removeKey("/Annots");else page.replaceKey("/Annots",H::newArray(annotations));
+        // A retained reply, private graph, trailer or shared old Annots array
+        // must not keep the removed annotation reachable. Refuse, never repair.
+        visited.clear();nodes=0;detached=true;
+        retained(base.getTrailer(),0);
+        Safe(checkpoint);return Write(base,checkpoint);
     } else if([kind isEqual:@"uri"] || [kind isEqual:@"removeWebLink"]) {
         const bool remove=[kind isEqual:@"removeWebLink"];
         Keys(intent,remove?@[@"kind",@"page",@"index",@"bounds"]:@[@"kind",@"page",@"index",@"uri",@"bounds"]);
@@ -3821,6 +4265,7 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
         annotations.push_back(base.makeIndirectObject(annot));
     } else if([kind isEqual:@"sdkReview"]) {
         Keys(intent,@[@"kind",@"page",@"candidate",@"observation",@"annotationID",@"subtype",@"bounds",@"metadata"]);
+        ReviewAddRequiresReachableOriginal(base,checkpoint);
         LDUPdfSDKReviewObservation *o=intent[@"observation"];
         NSData *candidate=intent[@"candidate"];NSString *identity=intent[@"annotationID"],*subtype=intent[@"subtype"];
         LDUPdfSDKReviewMetadata *metadata=intent[@"metadata"]==NSNull.null?nil:intent[@"metadata"];ReviewMetadata(metadata,subtype);
@@ -3834,8 +4279,11 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
         ReviewFontBoundary(generated,"read-checked",&fonts);
         auto nextPages=QPDFPageDocumentHelper(generated).getAllPages();ReviewFontBoundary(generated,"page-discovery",&fonts);Need(nextPages.size()==pages.size(),9);
         Need(Annotations(nextPages[pageIndex].getObjectHandle()).getArrayNItems()==annotations.size()+1,9);
-        H selected=ReviewSelected(generated,nextPages,pageIndex,identity,subtype,bounds,checkpoint,&fonts,metadata);
-        selected=ReviewAdaptMetadata(generated,selected,metadata,fonts,checkpoint);
+        const bool ordinary=ReviewOrdinaryIntent(metadata);
+        Need((!o.ordinaryAppearance || ordinary) && (!ReviewCalloutIntent(metadata) || o.ordinaryAppearance),9);
+        H selected=ReviewSelected(generated,nextPages,pageIndex,identity,subtype,bounds,checkpoint,&fonts,ordinary?nil:metadata);
+        if(ordinary)Need(o.ordinaryAppearance==ReviewOrdinaryFamily(selected,checkpoint),9);
+        selected=ReviewAdaptMetadata(generated,selected,ordinary && !o.ordinaryAppearance?nil:metadata,fonts,checkpoint);
         ReviewFontBoundary(generated,"selected-return",&fonts);
         std::map<QPDFObjGen,H> aliases;size_t copied=0;
         H imported=fonts.bytes.empty()?base.copyForeignObject(selected):CopyReview(base,selected,fonts,aliases,copied,checkpoint);
@@ -3878,6 +4326,7 @@ NSData *Author(NSData *source,NSDictionary *intent,BOOL (^checkpoint)(void)) {
         Head21JoinAfterCopyProof();
 #endif
         ReviewFontBoundary(generated,"exact-compare",&fonts);Need(!generated.anyWarnings(),9);
+        if(ReviewCalloutIntent(metadata))ReviewAdaptCalloutAppearance(base,imported,metadata);
         imported.replaceKey("/P",page);annotations.push_back(imported);
     } else if([kind isEqual:@"sdkLink"]) {
         NSArray *keys=@[@"kind",@"page",@"index",@"change",@"candidate",@"observedIDs"];
@@ -3947,7 +4396,15 @@ LDUPdfSDKReviewObservation *LDUPdfObserveSDKReview(NSData *source,NSData *candid
         ReviewIdentity(identity);Need(ReviewSubtype(subtype));(void)ReviewBounds(bounds);ReviewMetadata(metadata,subtype);
         ReviewCGSelection(source,page,identity,subtype,bounds,false,checkpoint);
         ReviewCGSelection(candidate,page,identity,subtype,bounds,true,checkpoint);
-        return [[LDUPdfSDKReviewObservation alloc] initWithSource:source candidate:candidate page:page annotationID:identity subtype:subtype bounds:bounds metadata:metadata];
+        bool ordinaryAppearance=false;
+        if(ReviewOrdinaryIntent(metadata)) {
+            QPDF pdf;SelectedFontPrograms fonts;ReadChecked(pdf,candidate,checkpoint,&fonts);
+            auto pages=QPDFPageDocumentHelper(pdf).getAllPages();Need(page>=0 && size_t(page)<pages.size(),9);
+            H items=Annotations(pages[page].getObjectHandle());auto count=items.getArrayNItems();Need(count>0,9);
+            ordinaryAppearance=ReviewOrdinaryFamily(items.getArrayItem(count-1),checkpoint);
+        }
+        Need(!ReviewCalloutIntent(metadata) || ordinaryAppearance,9);
+        return [[LDUPdfSDKReviewObservation alloc] initWithSource:source candidate:candidate page:page annotationID:identity subtype:subtype bounds:bounds metadata:metadata ordinaryAppearance:ordinaryAppearance];
     }catch(Refusal const& e){code=e.code;}catch(...){code=4;}}
     @catch(NSException *){code=4;}return nil;
 }
@@ -3986,5 +4443,20 @@ BOOL LDUPdfVerifyPracticalReview(NSData *bytes,NSInteger page,NSInteger index,NS
         H a=items[index];Need(a.isDictionary() && a.getKey("/Subtype").isNameAndEquals("/FreeText") && a.getKey("/NM").isString() && a.getKey("/NM").getUTF8Value()==identity.UTF8String,9);
         Need(fonts.bytes.empty(),9); // final bytes have ordinary exact Lengths
         ReviewPracticalAP(a,metadata,fonts,checkpoint);Safe(checkpoint);return YES;
+    }catch(Refusal const& e){code=e.code;}catch(...){code=4;}}@catch(NSException *){code=4;}return NO;
+}
+
+BOOL LDUPdfVerifyOrdinaryReview(NSData *bytes,NSInteger page,NSInteger index,NSString *identity,LDUPdfSDKReviewMetadata *metadata,BOOL (^checkpoint)(void),NSInteger& code) {
+    @try {try {code=0;Need(ReviewOrdinaryIntent(metadata),9);ReviewMetadata(metadata,@"FreeText");ReviewIdentity(identity);
+        QPDF pdf;Read(pdf,bytes,checkpoint);SelectedFontPrograms fonts;
+        auto pages=QPDFPageDocumentHelper(pdf).getAllPages();Need(page>=0 && size_t(page)<pages.size() && index>=0,9);
+        H items=Annotations(pages[page].getObjectHandle());Need(index<items.getArrayNItems(),9);
+        H annotation=items.getArrayItem(int(index)),name=annotation.getKey("/NM");
+        Need(annotation.isDictionary() && annotation.getKey("/Subtype").isNameAndEquals("/FreeText") && name.isString() && name.getUTF8Value()==identity.UTF8String,9);
+        if(ReviewCalloutIntent(metadata)) {
+            Need(annotation.getKey("/P").isSameObjectAs(pages[page].getObjectHandle()),9);
+            ReviewCalloutAP(annotation,metadata,fonts,checkpoint);
+        } else ReviewOrdinaryAP(annotation,metadata,fonts,checkpoint);
+        Safe(checkpoint);return YES;
     }catch(Refusal const& e){code=e.code;}catch(...){code=4;}}@catch(NSException *){code=4;}return NO;
 }

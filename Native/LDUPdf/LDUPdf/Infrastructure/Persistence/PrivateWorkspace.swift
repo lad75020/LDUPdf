@@ -219,6 +219,39 @@ actor PrivateWorkspace {
         }
     }
 
+    /// The worker client borrows this descriptor; the workspace remains its sole host owner.
+    func creationStage() async throws -> (handle: FileHandle, identity: Data) {
+        _ = try await write(Data(), as: .candidate)
+        try preflight()
+        guard let entry = entries[.candidate], entry.byteCount == 0 else {
+            throw OperationError(code: .verificationFailed)
+        }
+        let value = try Self.status(entry.descriptor)
+        return (FileHandle(fileDescriptor: entry.descriptor, closeOnDealloc: false), FoundationStageHostIO.identity(value))
+    }
+
+    /// Call only after the worker has drained. Reconcile the owned slot with the
+    /// verified receipt before it can be offered to the existing publisher.
+    func verifiedCreationStage(_ receipt: WorkerStageReceipt) throws -> URL {
+        try requireActive()
+        try validateDirectories()
+        guard let entry = entries[.candidate], entry.byteCount == 0,
+              receipt.byteCount > 0, receipt.byteCount <= Int64(maximumArtifactBytes), let childURL else {
+            throw OperationError(code: .verificationFailed)
+        }
+        let held = try Self.status(entry.descriptor)
+        guard held.st_size == receipt.byteCount else { throw OperationError(code: .verificationFailed) }
+        entries[.candidate]?.byteCount = Int(receipt.byteCount)
+        try preflight()
+        let borrowed = FileHandle(fileDescriptor: entry.descriptor, closeOnDealloc: false)
+        let data = try FoundationStageHostIO.read(borrowed, limit: receipt.byteCount)
+        guard data.count == Int(receipt.byteCount), FoundationStageHostIO.hash(data) == receipt.contentHash else {
+            throw OperationError(code: .verificationFailed)
+        }
+        try preflight()
+        return childURL.appendingPathComponent(PrivateWorkspaceArtifact.candidate.rawValue)
+    }
+
     /// Cancellation never aborts required cleanup. Failed caller dispositions are
     /// preserved; a cancelled completed caller cannot receive a completed receipt.
     func finish(after terminal: PrivateWorkspaceTerminal) async throws -> PrivateWorkspaceCleanupReceipt {

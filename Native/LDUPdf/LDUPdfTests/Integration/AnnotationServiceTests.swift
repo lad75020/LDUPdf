@@ -6,8 +6,158 @@ import PDFKit
 import XCTest
 @testable import LDUPdf
 
+enum T045CalloutLeaderRaster {
+    nonisolated static func pixels(_ bytes: Data, id: UUID, sample: CGRect) throws -> Data {
+        let document = try XCTUnwrap(PDFDocument(data: bytes)), selected = try XCTUnwrap(document.page(at: 1))
+        let annotation = try XCTUnwrap(selected.annotations.first { ($0.value(forAnnotationKey: .name) as? String) == id.uuidString })
+        let facts = try LDUPdfNativeStage.inspect(bytes, password: nil)
+        let carrier = try LDUPdfNativeStage.reviewAppearance(bytes, expectedFacts: facts, page: 1,
+            annotationID: id.uuidString, safePoint: { true })
+        let provider = try XCTUnwrap(CGDataProvider(data: carrier as CFData))
+        let pdf = try XCTUnwrap(CGPDFDocument(provider))
+        defer { withExtendedLifetime(pdf) {} }
+        let appearance = try XCTUnwrap(pdf.page(at: 1)), box = appearance.getBoxRect(.mediaBox)
+        let width = Int(sample.width * 4), height = Int(sample.height * 4)
+        var pixels = Data(count: width * height * 4)
+        try pixels.withUnsafeMutableBytes { storage in
+            let context = try XCTUnwrap(CGContext(data: storage.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            context.scaleBy(x: 4, y: 4)
+            context.translateBy(x: annotation.bounds.minX - sample.minX, y: annotation.bounds.minY - sample.minY)
+            context.scaleBy(x: annotation.bounds.width / box.width, y: annotation.bounds.height / box.height)
+            context.translateBy(x: -box.minX, y: -box.minY)
+            context.drawPDFPage(appearance)
+        }
+        return pixels
+    }
+
+    nonisolated static func hasInk(_ pixels: Data) -> Bool { pixels.contains { $0 < 192 } }
+
+    nonisolated static func hasInk(_ bytes: Data, id: UUID, near point: PDFPoint) throws -> Bool {
+        try hasInk(pixels(bytes, id: id, sample: CGRect(x: point.x - 2, y: point.y - 2, width: 4, height: 4)))
+    }
+}
+
 /// Approved route, distinct from the untouched raw-SDK feasibility probe.
 @MainActor final class AnnotationServiceTests: XCTestCase {
+    nonisolated func testT043FinalCommentConservationRefusesUnprovedUnreachableNumericTokens() throws {
+        try NativeExecutionLane.queue.sync {
+            let flags = Data("F".utf8), counter = Data("PrivateCounter".utf8)
+            let selected = T035PDFReference(object: 14, generation: 0)
+            let unreferenced = T035PDFReference(object: 23, generation: 0)
+            func original(_ token: String) throws -> Data {
+                try ReviewFixture.mutate(ReviewFixture.pdf()) { _, objects, _ in
+                    objects[unreferenced] = .dictionary([counter: .number(token)])
+                }
+            }
+            func candidate(_ source: Data) throws -> Data {
+                try ReviewFixture.mutate(source) { syntax, objects, _ in
+                    var annotation = try syntax.dictionary(.reference(selected))
+                    annotation[flags] = .number("6")
+                    objects[selected] = .dictionary(annotation)
+                }
+            }
+            let canonical = try original("7"), positive = try candidate(canonical)
+            let noncanonical = try original("+0007")
+            XCTAssertEqual(try T035PDFSyntax(noncanonical).object(unreferenced), .dictionary([counter: .number("+0007")]))
+            XCTAssertEqual(try T035PDFSyntax(positive).object(unreferenced), .dictionary([counter: .number("7")]))
+            func verify(_ source: Data, _ candidate: Data) throws {
+                try ReviewStageVerifier.verifyCommentMutation(source: source, candidate: candidate,
+                    selected: [selected: 4], visible: false, safePoint: {})
+            }
+            try verify(canonical, positive)
+            XCTAssertThrowsError(try verify(noncanonical, positive)) {
+                XCTAssertEqual(($0 as? OperationError)?.code, .fidelityRequiresReview)
+            }
+            XCTAssertThrowsError(try verify(canonical, candidate(noncanonical))) {
+                XCTAssertEqual(($0 as? OperationError)?.code, .fidelityRequiresReview)
+            }
+        }
+    }
+
+    nonisolated func testT043FinalCommentConservationRejectsRetainedNumericTokenNormalization() throws {
+        // Approved scope sanity check: final retained tokens stay exact outside
+        // the selected F delta. Test only; no file-handling/authority/editor change.
+        // SOURCE ONLY / UNRUN. This real production verifier is already compiled
+        // into LDUPdfTests and is called by CommentService before stage success.
+        try NativeExecutionLane.queue.sync {
+            func key(_ name: String) -> Data { Data(name.utf8) }
+            let root = T035PDFReference(object: 14, generation: 0)
+            let source = try ReviewFixture.mutate(ReviewFixture.pdf()) { syntax, objects, trailer in
+                guard case .reference(let info)? = trailer[key("Info")] else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                var metadata = try syntax.dictionary(.reference(info))
+                metadata[key("PrivateCounter")] = .number("+0007")
+                var retainedPrivate = try syntax.dictionary(try XCTUnwrap(metadata[key("T041Private")]))
+                retainedPrivate[key("PrivateCounter")] = .number("+0007")
+                metadata[key("T041Private")] = .dictionary(retainedPrivate)
+                objects[info] = .dictionary(metadata)
+            }
+            let original = source
+            let before = try T035PDFSyntax(source), pages = try before.pageReferences()
+            XCTAssertEqual(try before.annotations(page: pages[1])[4], .reference(root))
+            let oldRoot = try before.dictionary(.reference(root))
+            XCTAssertEqual(oldRoot[key("NM")], .string(key("thread-root")))
+            XCTAssertEqual(oldRoot[key("F")], .number("4"))
+            let positive = try ReviewFixture.mutate(source) { syntax, objects, _ in
+                var annotation = try syntax.dictionary(.reference(root))
+                annotation[key("F")] = .number("6")
+                objects[root] = .dictionary(annotation)
+            }
+            func verify(_ candidate: Data) throws {
+                try ReviewStageVerifier.verifyCommentMutation(source: source, candidate: candidate,
+                    selected: [root: 4], visible: false, safePoint: {})
+            }
+            func counters(_ bytes: Data) throws -> [T035PDFValue] {
+                let syntax = try T035PDFSyntax(bytes)
+                let info = try syntax.dictionary(try XCTUnwrap(syntax.trailer[key("Info")]))
+                let retainedPrivate = try syntax.dictionary(try XCTUnwrap(info[key("T041Private")]))
+                return [try XCTUnwrap(info[key("PrivateCounter")]),
+                        try XCTUnwrap(retainedPrivate[key("PrivateCounter")])]
+            }
+            XCTAssertNotEqual(positive, source, "Positive must contain the selected visibility delta")
+            XCTAssertEqual(try counters(source), [.number("+0007"), .number("+0007")])
+            XCTAssertEqual(try counters(positive), try counters(source))
+            // Mandatory exact-retained production positive BEFORE any negative.
+            // A bootstrap refusal throws here; it cannot count as a loss refusal.
+            try verify(positive)
+            for location in ["Info", "Info/T041Private"] {
+                try XCTContext.runActivity(named: "T043-final-numeric-token/" + location) { _ in
+                    let changed = try ReviewFixture.mutate(positive) { syntax, objects, trailer in
+                        guard case .reference(let info)? = trailer[key("Info")] else {
+                            throw OperationError(code: .verificationFailed)
+                        }
+                        var metadata = try syntax.dictionary(.reference(info))
+                        if location == "Info" {
+                            metadata[key("PrivateCounter")] = .number("7")
+                        } else {
+                            var retainedPrivate = try syntax.dictionary(try XCTUnwrap(metadata[key("T041Private")]))
+                            retainedPrivate[key("PrivateCounter")] = .number("7")
+                            metadata[key("T041Private")] = .dictionary(retainedPrivate)
+                        }
+                        objects[info] = .dictionary(metadata)
+                    }
+                    XCTAssertEqual(try counters(changed), location == "Info"
+                        ? [.number("7"), .number("+0007")]
+                        : [.number("+0007"), .number("7")])
+                    let syntax = try T035PDFSyntax(changed)
+                    XCTAssertEqual(try syntax.dictionary(.reference(root))[key("F")], .number("6"))
+                    // Expected first RED: current sameNumber accepts +0007 -> 7,
+                    // so this exact final-production rejection assertion fails.
+                    XCTAssertThrowsError(try verify(changed), "Reject retained token normalization at " + location) {
+                        XCTAssertEqual(($0 as? OperationError)?.code, .fidelityRequiresReview)
+                    }
+                    try verify(positive) // paired exact-retained control remains required
+                }
+            }
+            XCTAssertEqual(source, original, "Owned original bytes remain unchanged")
+        }
+    }
+
     // BEGIN FamilyEllipse12 closed-profile qualification (SOURCE ONLY / UNRUN)
     nonisolated private static func ellipse12Hash(_ bytes:Data)->String {
         SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined()
@@ -3865,6 +4015,157 @@ import XCTest
             }
         }
     }
+    nonisolated func testT045CalloutAppearanceLeaderFollowsRequest() throws {
+        try NativeExecutionLane.queue.sync {
+            let source = T039ReviewFixture.pdf(importFlags: 1)
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let straight = [PDFPoint(x: 182, y: 26), .init(x: 140, y: 40)]
+            let bent = [PDFPoint(x: 18, y: 104), .init(x: 28, y: 64), .init(x: 40, y: 64)]
+            func produce(_ points: [PDFPoint]?) throws -> Data {
+                try Self.run(source, pages: pages, command: .addComment(pageID: pages[1], annotationID: id,
+                    subtype: points == nil ? .freeText : .callout, bounds: .init(x: 40, y: 40, width: 100, height: 40),
+                    contents: "Leader T045", author: "Editor", calloutPoints: points)).bytes
+            }
+            let missing = try produce(nil), straightOutput = try produce(straight), bentOutput = try produce(bent)
+            let rightProbes = [straight[0], .init(x: 161, y: 33)]
+            let leftProbes = [bent[0], .init(x: 23, y: 84), .init(x: 34, y: 64)]
+            for (matching, misplaced, probes) in [(straightOutput, bentOutput, rightProbes), (bentOutput, straightOutput, leftProbes)] {
+                for point in probes {
+                    XCTAssertFalse(try T045CalloutLeaderRaster.hasInk(missing, id: id, near: point), "Missing control at \(point)")
+                    XCTAssertFalse(try T045CalloutLeaderRaster.hasInk(misplaced, id: id, near: point), "Misplaced control at \(point)")
+                    XCTAssertTrue(try T045CalloutLeaderRaster.hasInk(matching, id: id, near: point), "No leader ink at \(point)")
+                }
+            }
+            let interior = CGRect(x: 42, y: 42, width: 96, height: 36)
+            let textPixels = try T045CalloutLeaderRaster.pixels(missing, id: id, sample: interior)
+            XCTAssertTrue(T045CalloutLeaderRaster.hasInk(textPixels))
+            for output in [straightOutput, bentOutput] {
+                XCTAssertEqual(try T045CalloutLeaderRaster.pixels(output, id: id, sample: interior), textPixels)
+            }
+        }
+    }
+
+    nonisolated func testT045CalloutProofRejectsMissingOrMisplacedPaintWithUnchangedCL() throws {
+        try NativeExecutionLane.queue.sync {
+            let source = T039ReviewFixture.pdf(importFlags: 1)
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let text = "Leader T045", author = "Editor"
+            let points = [PDFPoint(x: 18, y: 104), .init(x: 28, y: 64), .init(x: 40, y: 64)]
+            let metadata = try XCTUnwrap(try ReviewStageVerifier.ordinaryMetadata(kind: "callout", text: text,
+                author: author, bounds: CGRect(x: 40, y: 40, width: 100, height: 40),
+                callout: points.flatMap { [$0.x, $0.y] }, safePoint: {}))
+            let final = try Self.run(source, pages: pages, command: .addComment(pageID: pages[1], annotationID: id,
+                subtype: .callout, bounds: .init(x: 40, y: 40, width: 100, height: 40),
+                contents: text, author: author, calloutPoints: points)).bytes
+            func verify(_ bytes: Data) throws {
+                try LDUPdfNativeStage.verifyOrdinaryReview(bytes, page: 1, annotationIndex: 5,
+                    annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+            }
+            func selected(_ bytes: Data) throws -> [Data: T035PDFValue] {
+                let syntax = try T035PDFSyntax(bytes), pages = try syntax.pageReferences()
+                let annotations = try syntax.annotations(page: pages[1])
+                return try syntax.dictionary(XCTUnwrap(annotations.last))
+            }
+            func changed(_ original: String, to replacement: String) throws -> Data {
+                let token = Data(original.utf8), replacementBytes = Data(replacement.utf8)
+                XCTAssertEqual(token.count, replacementBytes.count)
+                let range = try XCTUnwrap(final.range(of: token))
+                XCTAssertNil(final.range(of: token, in: range.upperBound..<final.endIndex))
+                var bytes = final
+                bytes.replaceSubrange(range, with: replacementBytes)
+                return bytes
+            }
+            try verify(final)
+            let original = try selected(final), tip = points[0]
+            let missing = try changed(" l S Q\nq 1 0 0 1 ", to: " l n Q\nq 1 0 0 1 ")
+            let move = try XCTUnwrap(final.range(of: Data(" m ".utf8),
+                in: try XCTUnwrap(final.range(of: Data("q 0 G 1 w 1 J 1 j [] 0 d ".utf8))).upperBound..<final.endIndex))
+            let horizontalEnd = try XCTUnwrap(final[..<move.lowerBound].lastIndex(of: 32))
+            let verticalStart = horizontalEnd + 1
+            XCTAssertEqual(final[verticalStart], UInt8(ascii: "6"))
+            var misplaced = final
+            misplaced[verticalStart] = UInt8(ascii: "5")
+            for mutant in [missing, misplaced] {
+                let annotation = try selected(mutant)
+                for key in ["CL", "Rect", "RD", "IT", "DA"] {
+                    XCTAssertNotNil(original[Data(key.utf8)])
+                    XCTAssertEqual(annotation[Data(key.utf8)], original[Data(key.utf8)])
+                }
+                XCTAssertFalse(try T045CalloutLeaderRaster.hasInk(mutant, id: id, near: tip))
+                XCTAssertThrowsError(try verify(mutant))
+            }
+            XCTAssertTrue(try T045CalloutLeaderRaster.hasInk(misplaced, id: id, near: .init(x: 18, y: 94)))
+        }
+    }
+
+    nonisolated func testT045OrdinaryDARequestAndFinalMismatchControls() throws {
+        try NativeExecutionLane.queue.sync {
+            let source = T039ReviewFixture.pdf(importFlags: 1)
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let bounds = CGRect(x: 40, y: 40, width: 100, height: 40), coordinates: [NSNumber] = [40, 40, 140, 80]
+            let text = "visible T041", author = "Editor"
+            let facts = try LDUPdfNativeStage.inspect(source, password: nil)
+            let command = ReviewCommand.addComment(pageID: pages[1], annotationID: id, subtype: .freeText,
+                bounds: .init(x: 40, y: 40, width: 100, height: 40), contents: text, author: author, calloutPoints: nil)
+            func intent(_ kind: String) throws -> LDUPdfSDKReviewMetadata {
+                try XCTUnwrap(try ReviewStageVerifier.ordinaryMetadata(kind: kind, text: text, author: author,
+                    bounds: bounds, callout: [], safePoint: {}))
+            }
+            func approve(_ bytes: Data, _ metadata: LDUPdfSDKReviewMetadata) throws -> Data {
+                let observation = try LDUPdfNativeStage.observeSDKReview(source, candidate: bytes, page: 1,
+                    annotationID: id.uuidString, subtype: "FreeText", bounds: coordinates, metadata: metadata, safePoint: { true })
+                XCTAssertTrue(observation.ordinaryAppearance)
+                return try LDUPdfNativeStage.applySDKReview(source, expectedFacts: facts, candidate: bytes, observation: observation,
+                    page: 1, annotationID: id.uuidString, subtype: "FreeText", bounds: coordinates, metadata: metadata, safePoint: { true })
+            }
+            func replaced(_ bytes: Data, _ old: String, _ new: String, occurrences: Int) throws -> Data {
+                let oldBytes = Data(old.utf8), newBytes = Data(new.utf8)
+                XCTAssertEqual(oldBytes.count, newBytes.count)
+                var result = bytes, offset = bytes.startIndex
+                for _ in 0..<occurrences {
+                    let range = try XCTUnwrap(result.range(of: oldBytes, in: offset..<result.endIndex))
+                    result.replaceSubrange(range, with: newBytes)
+                    offset = range.upperBound
+                }
+                XCTAssertNil(result.range(of: oldBytes, in: offset..<result.endIndex))
+                return result
+            }
+            let metadata = try intent("freeText")
+            var captured: Data?
+            let final = try Self.run(source, pages: pages, command: command, capture: { captured = $0 }).bytes
+            let raw = try XCTUnwrap(captured)
+            let wrongKind = try intent("textBox")
+            XCTAssertThrowsError(try approve(raw, wrongKind))
+            let wrongCandidateDA = try replaced(raw, "/Helvetica#232012#2320Tf#23200#2320g",
+                "/Helvetica#232013#2320Tf#23200#2320g", occurrences: 2)
+            XCTAssertThrowsError(try approve(wrongCandidateDA, metadata))
+            let wrongCandidatePaint = try replaced(raw, "/Alternate /DeviceGray", "/Alternate /DeviceRGB ", occurrences: 1)
+            XCTAssertThrowsError(try approve(wrongCandidatePaint, metadata))
+            let wrongCandidateFont = try replaced(raw, "/MacRomanEncoding", "/WinAnsiEncoding ", occurrences: 1)
+            XCTAssertThrowsError(try approve(wrongCandidateFont, metadata))
+
+            func finalDA(_ bytes: Data) throws -> T035PDFValue? {
+                let syntax = try T035PDFSyntax(bytes), pageRefs = try syntax.pageReferences()
+                let annotations = try syntax.annotations(page: pageRefs[1])
+                return try syntax.dictionary(XCTUnwrap(annotations.dropFirst(5).first))[Data("DA".utf8)]
+            }
+            func finalAppearance(_ bytes: Data) throws {
+                try LDUPdfNativeStage.verifyOrdinaryReview(bytes, page: 1, annotationIndex: 5,
+                    annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+            }
+            try ReviewStageVerifier.verifyOrdinaryDA(finalDA(final))
+            try finalAppearance(final)
+            let wrongFinalDA = try replaced(final, "(/Helvetica 12 Tf 0 g)", "(/Helvetica 13 Tf 0 g)", occurrences: 1)
+            XCTAssertThrowsError(try ReviewStageVerifier.verifyOrdinaryDA(finalDA(wrongFinalDA)))
+            try finalAppearance(wrongFinalDA)
+            let wrongFinalType = try replaced(final, "(/Helvetica 12 Tf 0 g)", "/Helvetica12Tf0g      ", occurrences: 1)
+            XCTAssertThrowsError(try ReviewStageVerifier.verifyOrdinaryDA(finalDA(wrongFinalType)))
+            try finalAppearance(wrongFinalType)
+            let wrongFinalPaint = try replaced(final, "/Alternate /DeviceGray", "/Alternate /DeviceRGB ", occurrences: 1)
+            try ReviewStageVerifier.verifyOrdinaryDA(finalDA(wrongFinalPaint))
+            XCTAssertThrowsError(try finalAppearance(wrongFinalPaint))
+        }
+    }
     nonisolated func testPrivateObservationRejectsSwappedCandidateAndSource() throws {
         try NativeExecutionLane.queue.sync {
             let source = T039ReviewFixture.pdf(), document = try XCTUnwrap(PDFDocument(data: source)), page = try XCTUnwrap(document.page(at: 1))
@@ -5667,6 +5968,335 @@ extension AnnotationServiceTests {
             }
             if let firstFailure {throw firstFailure}
         }}
+    }
+}
+#endif
+
+// T045 independent-review regressions. SOURCE ONLY / UNRUN in this lane.
+#if DEBUG && (T035_TEST_HOST || T042_TEST_HOST)
+extension AnnotationServiceTests {
+    nonisolated func testT045CalloutProofRejectsTextWhollyOutsideClipWithLeaderIntact() throws {
+        try NativeExecutionLane.queue.sync {
+            let source = T039ReviewFixture.pdf(importFlags: 1)
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let text = "Leader T045", author = "Editor"
+            let points = [PDFPoint(x: 18, y: 104), .init(x: 28, y: 64), .init(x: 40, y: 64)]
+            let metadata = try XCTUnwrap(try ReviewStageVerifier.ordinaryMetadata(kind: "callout", text: text,
+                author: author, bounds: CGRect(x: 40, y: 40, width: 100, height: 40),
+                callout: points.flatMap { [$0.x, $0.y] }, safePoint: {}))
+            let genuine = try Self.run(source, pages: pages, command: .addComment(pageID: pages[1], annotationID: id,
+                subtype: .callout, bounds: .init(x: 40, y: 40, width: 100, height: 40),
+                contents: text, author: author, calloutPoints: points)).bytes
+            func key(_ name: String) -> Data { Data(name.utf8) }
+            func selected(_ syntax: T035PDFSyntax) throws -> (T035PDFReference, [Data: T035PDFValue]) {
+                let refs = try syntax.pageReferences(), items = try syntax.annotations(page: refs[1])
+                XCTAssertEqual(items.count, 6)
+                guard case .reference(let ref) = items[5] else { throw OperationError(code: .verificationFailed) }
+                return (ref, try syntax.dictionary(items[5]))
+            }
+            func verify(_ bytes: Data) throws {
+                try LDUPdfNativeStage.verifyOrdinaryReview(bytes, page: 1, annotationIndex: 5,
+                    annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+            }
+            let before = try T035PDFSyntax(genuine), (annotationRef, annotation) = try selected(before)
+            let ap = try before.dictionary(XCTUnwrap(annotation[key("AP")]))
+            guard case .reference(let outerRef)? = ap[key("N")],
+                  case .stream(let outerForm, let leaderProgram) = try before.object(outerRef) else {
+                throw OperationError(code: .verificationFailed)
+            }
+            let outerResources = try before.dictionary(XCTUnwrap(outerForm[key("Resources")]))
+            let xobjects = try before.dictionary(XCTUnwrap(outerResources[key("XObject")]))
+            guard case .reference(let innerRef)? = xobjects[key("TextAppearance")],
+                  case .stream(let innerForm, let innerRaw) = try before.object(innerRef) else {
+                throw OperationError(code: .verificationFailed)
+            }
+            let innerProgram = try before.decodedStream(innerRaw, dictionary: innerForm)
+            XCTAssertEqual(annotation[key("NM")], .string(key(id.uuidString)))
+            XCTAssertEqual(annotation[key("Subtype")], .name(key("FreeText")))
+            XCTAssertEqual(annotation[key("IT")], .name(key("FreeTextCallout")))
+            XCTAssertEqual(annotation[key("Contents")], .string(key(text)))
+            // Strictly inside the requested text rectangle, clear of the leader.
+            let interior = CGRect(x: 42, y: 42, width: 96, height: 36)
+            try verify(genuine) // a bootstrap refusal is a setup failure
+            XCTAssertTrue(T045CalloutLeaderRaster.hasInk(try T045CalloutLeaderRaster.pixels(genuine, id: id, sample: interior)))
+
+            // Project the existing inner form into the existing fixture encoder's
+            // selected-AP slot, then restore the unchanged selected dictionary.
+            // Neither temporary projection is passed to the production verifier.
+            let projected = try ReviewFixture.mutate(genuine) { _, objects, _ in
+                var view = annotation
+                view[key("AP")] = .dictionary([key("N"): .reference(innerRef)])
+                objects[annotationRef] = .dictionary(view)
+            }
+            func rewrapped(_ edit: (String) throws -> String) throws -> Data {
+                let encoded = try finishWrapProgram(projected, index: 5, edit: edit)
+                return try ReviewFixture.mutate(encoded) { _, objects, _ in
+                    objects[annotationRef] = .dictionary(annotation)
+                }
+            }
+            let positive = try rewrapped { $0 }
+            try verify(positive) // same encoder/rewrap, unchanged layout
+            XCTAssertEqual(try T045CalloutLeaderRaster.pixels(positive, id: id, sample: interior),
+                           try T045CalloutLeaderRaster.pixels(genuine, id: id, sample: interior))
+            let mutant = try rewrapped { program in
+                // Preserve clip, text-show bytes, font/paint and all resources.
+                // Identity cm and a (-100,-100) baseline put every run below
+                // the 2 2 96 36 clip, within today's +/-112 numeric allowance.
+                let matrix = try NSRegularExpression(pattern: #"q\s+[-+0-9.]+\s+[-+0-9.]+\s+[-+0-9.]+\s+[-+0-9.]+\s+[-+0-9.]+\s+[-+0-9.]+\s+cm\s+BT"#)
+                let layout = try NSRegularExpression(pattern: #"12\s+0\s+0\s+12\s+[-+0-9.]+\s+[-+0-9.]+\s+Tm"#)
+                let runs = matrix.numberOfMatches(in: program, range: NSRange(program.startIndex..., in: program))
+                XCTAssertGreaterThan(runs, 0)
+                XCTAssertEqual(layout.numberOfMatches(in: program, range: NSRange(program.startIndex..., in: program)), runs)
+                let identity = matrix.stringByReplacingMatches(in: program, range: NSRange(program.startIndex..., in: program),
+                    withTemplate: "q 1 0 0 1 0 0 cm BT")
+                let outside = layout.stringByReplacingMatches(in: identity, range: NSRange(identity.startIndex..., in: identity),
+                    withTemplate: "12 0 0 12 -100 -100 Tm")
+                XCTAssertNotEqual(outside, program)
+                return outside
+            }
+            // Walk the actual inner resource closure, including encoded font/ICC
+            // streams. A matching resource name alone would not prove retention.
+            func resourceClosure(_ syntax: T035PDFSyntax) throws -> [T035PDFReference: T035PDFValue] {
+                var result = [T035PDFReference: T035PDFValue]()
+                func visit(_ value: T035PDFValue) throws {
+                    switch value {
+                    case .reference(let ref):
+                        if result[ref] != nil { return }
+                        let object = try syntax.object(ref); result[ref] = object; try visit(object)
+                    case .array(let values): for value in values { try visit(value) }
+                    case .dictionary(let values), .stream(let values, _): for value in values.values { try visit(value) }
+                    default: break
+                    }
+                }
+                try visit(XCTUnwrap(innerForm[key("Resources")]))
+                return result
+            }
+            let retainedResources = try resourceClosure(before)
+            XCTAssertFalse(retainedResources.isEmpty)
+            for bytes in [positive, mutant] {
+                let syntax = try T035PDFSyntax(bytes), (ref, saved) = try selected(syntax)
+                XCTAssertEqual(ref, annotationRef); XCTAssertEqual(saved, annotation)
+                XCTAssertEqual(try syntax.object(outerRef), .stream(outerForm, leaderProgram))
+                guard case .stream(let storedForm, let raw) = try syntax.object(innerRef) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                var form = storedForm, originalForm = innerForm
+                form.removeValue(forKey: key("Length")); originalForm.removeValue(forKey: key("Length"))
+                XCTAssertEqual(form, originalForm)
+                XCTAssertEqual(try resourceClosure(syntax), retainedResources)
+                let decoded = try syntax.decodedStream(raw, dictionary: storedForm)
+                if bytes == positive { XCTAssertEqual(decoded, innerProgram) }
+                else { XCTAssertNotEqual(decoded, innerProgram) }
+                for point in [points[0], .init(x: 23, y: 84), .init(x: 34, y: 64)] {
+                    XCTAssertTrue(try T045CalloutLeaderRaster.hasInk(bytes, id: id, near: point))
+                }
+            }
+            XCTAssertFalse(T045CalloutLeaderRaster.hasInk(try T045CalloutLeaderRaster.pixels(mutant, id: id, sample: interior)),
+                           "Synthetic downstream layout must paint no selected inner text inside its clip")
+            XCTAssertThrowsError(try verify(mutant), "Expected RED: bounded translations alone admit wholly clipped text")
+            try verify(genuine); try verify(positive)
+        }
+    }
+
+    nonisolated func testT045AddPreservesLiveUnreferencedMarkerOrRefusesBeforeProduct() throws {
+        try NativeExecutionLane.queue.sync {
+            func key(_ name: String) -> Data { Data(name.utf8) }
+            let base = T039ReviewFixture.pdf(importFlags: 1)
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let command = ReviewCommand.addComment(pageID: pages[1], annotationID: id, subtype: .callout,
+                bounds: .init(x: 40, y: 40, width: 100, height: 40), contents: "Leader T045", author: "Editor",
+                calloutPoints: [.init(x: 18, y: 104), .init(x: 28, y: 64), .init(x: 40, y: 64)])
+            let baseSyntax = try T035PDFSyntax(base)
+            let markerRef = T035PDFReference(object: try XCTUnwrap(baseSyntax.trailer[key("Size")].flatMap(baseSyntax.integer)), generation: 0)
+            let marker = T035PDFValue.dictionary([key("T045UnreferencedMarker"): .string(key("owned-live-marker-T045"))])
+            let source = try ReviewFixture.mutate(base) { _, objects, _ in
+                XCTAssertNil(objects[markerRef]); objects[markerRef] = marker
+            }
+            let original = source
+            // Reuse the strict reader's xref-backed object lookup. This owned
+            // fixture/writer profile is dense classic xref with generation zero;
+            // every slot must resolve, including slots outside trailer reachability.
+            func liveInventory(_ syntax: T035PDFSyntax) throws -> [T035PDFReference: T035PDFValue] {
+                let size = try XCTUnwrap(syntax.trailer[key("Size")].flatMap(syntax.integer))
+                XCTAssertGreaterThan(size, 1); XCTAssertLessThanOrEqual(size, T035PDFSyntax.maximumObjects)
+                var result = [T035PDFReference: T035PDFValue]()
+                for object in 1..<size {
+                    let ref = T035PDFReference(object: object, generation: 0)
+                    result[ref] = try syntax.object(ref)
+                }
+                return result
+            }
+            func reachable(_ syntax: T035PDFSyntax) throws -> Set<T035PDFReference> {
+                var seen = Set<T035PDFReference>()
+                func visit(_ value: T035PDFValue) throws {
+                    switch value {
+                    case .reference(let ref): if seen.insert(ref).inserted { try visit(syntax.object(ref)) }
+                    case .array(let values): for value in values { try visit(value) }
+                    case .dictionary(let values), .stream(let values, _): for value in values.values { try visit(value) }
+                    default: break
+                    }
+                }
+                try visit(.dictionary(syntax.trailer)); return seen
+            }
+            let before = try T035PDFSyntax(source), inventory = try liveInventory(before)
+            XCTAssertEqual(try before.object(markerRef), marker)
+            XCTAssertEqual(inventory[markerRef], marker)
+            XCTAssertEqual(inventory.values.filter { $0 == marker }.count, 1)
+            let reachableBefore = try reachable(before)
+            XCTAssertFalse(reachableBefore.contains(markerRef), "Live xref presence is distinct from reachability")
+            XCTAssertTrue(Set(inventory.keys).isStrictSuperset(of: reachableBefore))
+            // The same native add path must work on the paired marker-free source.
+            let positive = try Self.run(base, pages: pages, command: command)
+            XCTAssertFalse(positive.bytes.isEmpty); XCTAssertEqual(positive.annotationID, id)
+            var product: AnnotationService.Product?, refusal: (any Error)?
+            do { product = try Self.run(source, pages: pages, command: command) }
+            catch { refusal = error }
+            if let product {
+                XCTAssertNil(refusal)
+                let after = try T035PDFSyntax(product.bytes), liveAfter = try liveInventory(after)
+                // Search the full live inventory: preserving a source object may
+                // renumber it. No trailer edge is added to keep the marker alive.
+                let retained = liveAfter.filter { $0.value == marker }
+                XCTAssertEqual(retained.count, 1, "Expected RED: returned Product must not discard a live unreferenced object")
+                let reachableAfter = try reachable(after)
+                for ref in retained.keys { XCTAssertFalse(reachableAfter.contains(ref)) }
+                XCTAssertEqual(product.annotationID, id); XCTAssertEqual(product.affectedPageID, pages[1])
+            } else {
+                let error = try XCTUnwrap(refusal as? OperationError)
+                XCTAssertTrue(error.code == .unsupportedContent || error.code == .fidelityRequiresReview,
+                              "Only an explicit correctness refusal is admitted; setup/native failures are not positives")
+                // Self.run returns the stage Product only after all final gates.
+                // Its raw/imported diagnostic callbacks are not stage publication.
+                XCTAssertNil(product)
+            }
+            XCTAssertEqual(source, original)
+        }
+    }
+
+    // Additional SOURCE ONLY / UNRUN pairs. Reuse the existing fixture and AP
+    // encoders; neither original independent-review regression above is edited.
+    nonisolated func testT045CalloutTextPlacementComposesMatricesAndRejectsGlyphOverflow() throws {
+        try NativeExecutionLane.queue.sync {
+            // Start with producer profiles that reach the placement verifier.
+            for (text, box) in [("Leader T045", CGRect(x: 40, y: 40, width: 100, height: 40)),
+                                ("T041 visible", CGRect(x: 40, y: 40, width: 100, height: 40))] {
+                let source = T039ReviewFixture.pdf(importFlags: 1), id = UUID()
+                let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())]
+                let x = Double(box.minX), y = Double(box.minY), width = Double(box.width), height = Double(box.height)
+                let points = [PDFPoint(x: x-20, y: y+height+14), .init(x: x, y: y+height/2)]
+                let metadata = try XCTUnwrap(try ReviewStageVerifier.ordinaryMetadata(kind: "callout", text: text,
+                    author: "Editor", bounds: box, callout: points.flatMap { [$0.x, $0.y] }, safePoint: {}))
+                let genuine = try Self.run(source, pages: pages, command: .addComment(pageID: pages[1], annotationID: id,
+                    subtype: .callout, bounds: .init(x: x, y: y, width: width, height: height),
+                    contents: text, author: "Editor", calloutPoints: points)).bytes
+                try LDUPdfNativeStage.verifyOrdinaryReview(genuine, page: 1, annotationIndex: 5,
+                    annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+                let syntax = try T035PDFSyntax(genuine), refs = try syntax.pageReferences(), items = try syntax.annotations(page: refs[1])
+                guard case .reference(let annotationRef) = items[5] else { throw OperationError(code: .verificationFailed) }
+                let annotation = try syntax.dictionary(items[5]), ap = try syntax.dictionary(XCTUnwrap(annotation[Data("AP".utf8)]))
+                guard case .stream(let outer, _) = try syntax.resolve(XCTUnwrap(ap[Data("N".utf8)])) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                let resources = try syntax.dictionary(XCTUnwrap(outer[Data("Resources".utf8)]))
+                let objects = try syntax.dictionary(XCTUnwrap(resources[Data("XObject".utf8)]))
+                let inner = try XCTUnwrap(objects[Data("TextAppearance".utf8)])
+                let projected = try ReviewFixture.mutate(genuine) { _, objects, _ in
+                    var view = annotation; view[Data("AP".utf8)] = .dictionary([Data("N".utf8): inner])
+                    objects[annotationRef] = .dictionary(view)
+                }
+                let pattern = #"q\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+([-+0-9.]+)\s+cm\s+BT(.*?)12\s+0\s+0\s+12\s+([-+0-9.]+)\s+([-+0-9.]+)\s+Tm"#
+                let regex = try NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])
+                for overflow in [false, true] {
+                    let encoded = try finishWrapProgram(projected, index: 5) { program in
+                        let matches = regex.matches(in: program, range: NSRange(program.startIndex..., in: program))
+                        XCTAssertFalse(matches.isEmpty)
+                        var changed = program
+                        for match in matches.reversed() {
+                            let pieces = try (1...9).map { try XCTUnwrap(Range(match.range(at: $0), in: program)) }
+                            let a = try XCTUnwrap(Double(program[pieces[0]])), b = try XCTUnwrap(Double(program[pieces[1]]))
+                            let c = try XCTUnwrap(Double(program[pieces[2]])), d = try XCTUnwrap(Double(program[pieces[3]]))
+                            let e = try XCTUnwrap(Double(program[pieces[4]])), f = try XCTUnwrap(Double(program[pieces[5]]))
+                            let tx = try XCTUnwrap(Double(program[pieces[7]])), ty = try XCTUnwrap(Double(program[pieces[8]]))
+                            XCTAssertEqual(a*d-b*c, 1)
+                            let newE = overflow ? e : e+8
+                            // Positive: cancel an outer +8 translation in text space.
+                            // Negative: put each run's baseline INSIDE the clip,
+                            // one point below its top edge; actual glyphs spill.
+                            let localX = a*tx+c*ty+e, localY = height-3
+                            let newX = overflow ? a*(localX-e)+b*(localY-f) : tx-a*8
+                            let newY = overflow ? c*(localX-e)+d*(localY-f) : ty-c*8
+                            XCTAssertLessThanOrEqual(abs(newX), max(width, height)+12)
+                            XCTAssertLessThanOrEqual(abs(newY), max(width, height)+12)
+                            // Preserve the grammar's exact integer axis tokens.
+                            let axes = pieces.prefix(4).map { String(program[$0]) }.joined(separator: " ")
+                            let prefix = "q \(axes) \(newE) \(f) cm BT"
+                            let replacement = prefix + String(program[pieces[6]]) + "12 0 0 12 \(newX) \(newY) Tm"
+                            changed.replaceSubrange(try XCTUnwrap(Range(match.range, in: changed)), with: replacement)
+                        }
+                        XCTAssertNotEqual(changed, program); return changed
+                    }
+                    let final = try ReviewFixture.mutate(encoded) { _, objects, _ in objects[annotationRef] = .dictionary(annotation) }
+                    if overflow {
+                        XCTAssertThrowsError(try LDUPdfNativeStage.verifyOrdinaryReview(final, page: 1, annotationIndex: 5,
+                            annotationID: id.uuidString, metadata: metadata, safePoint: { true }))
+                    } else {
+                        try LDUPdfNativeStage.verifyOrdinaryReview(final, page: 1, annotationIndex: 5,
+                            annotationID: id.uuidString, metadata: metadata, safePoint: { true })
+                        let sample = box.insetBy(dx: 2, dy: 2)
+                        XCTAssertEqual(try T045CalloutLeaderRaster.pixels(final, id: id, sample: sample),
+                                       try T045CalloutLeaderRaster.pixels(genuine, id: id, sample: sample))
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated func testT045AddRefusesDisconnectedOwnersOfReachableDependenciesWithAliasControl() throws {
+        try NativeExecutionLane.queue.sync {
+            let base = T039ReviewFixture.pdf(importFlags: 1), before = try T035PDFSyntax(base)
+            let size = try XCTUnwrap(before.trailer[Data("Size".utf8)].flatMap(before.integer))
+            let root = try XCTUnwrap(before.trailer[Data("Root".utf8)])
+            guard case .reference(let rootRef) = root else { throw OperationError(code: .verificationFailed) }
+            let owner = T035PDFReference(object: size, generation: 0)
+            let leaf = T035PDFReference(object: size+1, generation: 0), twin = T035PDFReference(object: size+2, generation: 0)
+            let payload = T035PDFValue.dictionary([Data("OwnedValue".utf8): .string(Data("private value".utf8))])
+            let pages = [PageID(rawValue: UUID()), PageID(rawValue: UUID())], id = UUID()
+            let command = ReviewCommand.addComment(pageID: pages[1], annotationID: id, subtype: .callout,
+                bounds: .init(x: 40, y: 40, width: 100, height: 40), contents: "Leader T045", author: "Editor",
+                calloutPoints: [.init(x: 18, y: 104), .init(x: 40, y: 64)])
+            for connected in [true, false] {
+                let source = try ReviewFixture.mutate(base) { syntax, objects, _ in
+                    var catalog = try syntax.dictionary(root)
+                    // Both leaves remain reachable, equal-valued DISTINCT objects.
+                    catalog[Data("ReviewLeaves".utf8)] = .array([.reference(leaf), .reference(twin)])
+                    if connected { catalog[Data("ReviewOwner".utf8)] = .reference(owner) }
+                    objects[rootRef] = .dictionary(catalog)
+                    objects[leaf] = payload; objects[twin] = payload
+                    objects[owner] = .dictionary([Data("Left".utf8): .reference(leaf), Data("Right".utf8): .reference(leaf),
+                                                 Data("Back".utf8): root])
+                }
+                let original = source, syntax = try T035PDFSyntax(source)
+                XCTAssertEqual(try syntax.object(owner), .dictionary([Data("Left".utf8): .reference(leaf),
+                    Data("Right".utf8): .reference(leaf), Data("Back".utf8): root]))
+                XCTAssertEqual(try syntax.object(leaf), try syntax.object(twin)); XCTAssertNotEqual(leaf, twin)
+                if connected {
+                    let product = try Self.run(source, pages: pages, command: command)
+                    try T035Conservation.verify(source: source, candidate: product.bytes, pageIndex: 1, annotationIndex: 5, operation: .add)
+                    let saved = try T035PDFSyntax(product.bytes), catalog = try saved.dictionary(XCTUnwrap(saved.trailer[Data("Root".utf8)]))
+                    let kept = try saved.dictionary(XCTUnwrap(catalog[Data("ReviewOwner".utf8)]))
+                    XCTAssertEqual(kept[Data("Left".utf8)], kept[Data("Right".utf8)])
+                    guard case .array(let leaves)? = catalog[Data("ReviewLeaves".utf8)] else { throw OperationError(code: .verificationFailed) }
+                    XCTAssertEqual(leaves.count, 2); XCTAssertNotEqual(leaves[0], leaves[1])
+                    XCTAssertEqual(kept[Data("Left".utf8)], leaves[0])
+                    XCTAssertEqual(try saved.resolve(leaves[0]), try saved.resolve(leaves[1]))
+                } else {
+                    XCTAssertThrowsError(try Self.run(source, pages: pages, command: command)) {
+                        XCTAssertEqual(($0 as? OperationError)?.code, .fidelityRequiresReview)
+                    }
+                }
+                XCTAssertEqual(source, original)
+            }
+        }
     }
 }
 #endif

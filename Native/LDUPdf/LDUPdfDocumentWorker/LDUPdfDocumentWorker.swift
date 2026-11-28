@@ -78,6 +78,14 @@ nonisolated final class LDUPdfDocumentWorker: NSObject, LDUPdfDocumentWorkerProt
         documentService.executeFoundationStage(request, credential: credential, sources: sourceHandles, stages: stageHandles, reply: reply)
     }
 
+    func cancelT101Stage(_ operationID: String, withReply reply: @escaping @Sendable (Bool) -> Void) {
+        reply(documentService.cancelT101Stage(operationID))
+    }
+
+    func readT101OCRProgress(_ operationID: String, withReply reply: @escaping @Sendable (Data) -> Void) {
+        reply(documentService.readT101OCRProgress(operationID))
+    }
+
     #if DEBUG
     func qualifyDescriptors(_ request: Data, sourceHandles: [FileHandle], stageHandles: [FileHandle],
                             withReply reply: @escaping @Sendable (Data) -> Void) {

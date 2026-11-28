@@ -228,6 +228,59 @@ import XCTest
         // all-or-nothing canonical commit need the real T047/T050 binding.
     }
 
+    func testNativeDuplicateInsertionSaveAs() async throws {
+        let files = try await fixture(), app = try launch(); defer { app.terminate() }
+        try await enterOrganize(files, app)
+        try await choice("Page Operation", "Insert Copies", app)
+        try await field(app.textFields["Page Range"], "4,2,4")
+        try await field(app.textFields["Insert Before Page"], "2")
+        try await click(app.buttons["Preview Page Operation"])
+        try await value(app.staticTexts["pages.orderPreview"], "A1,A4,A2,A4,A2,A3,A4")
+        try await click(app.buttons["Apply Page Operation"])
+        try await value(app.staticTexts["reader.pageCount"], "7")
+        try await save(files.url("inserted.pdf"), app)
+        try await checkCopy(files.url("inserted.pdf"), [T046PageFixtures.a1, T046PageFixtures.a4,
+            T046PageFixtures.a2, T046PageFixtures.a4, T046PageFixtures.a2, T046PageFixtures.a3, T046PageFixtures.a4])
+        try await files.checkOriginals()
+    }
+
+    func testNativeNoncontiguousReplacementSaveAs() async throws {
+        let files = try await fixture(), app = try launch(); defer { app.terminate() }
+        try await enterOrganize(files, app)
+        try await choice("Page Operation", "Replace", app)
+        try await field(app.textFields["Page Range"], "2,4")
+        try await click(app.buttons["Choose Replacement PDF…"]); try await chooseInput(files.url("b.pdf"), app)
+        try await field(app.textFields["Replacement Pages"], "2,2")
+        try await click(app.buttons["Preview Page Operation"])
+        try await click(app.buttons["Apply Page Operation"])
+        try await value(app.staticTexts["pages.status"], "Page operation committed")
+        try await save(files.url("replaced.pdf"), app)
+        try await checkCopy(files.url("replaced.pdf"), [T046PageFixtures.a1, T046PageFixtures.b2,
+                          T046PageFixtures.a3, T046PageFixtures.b2])
+        try await files.checkOriginals()
+    }
+
+    func testNativeMoveCommitsBothWorkingDocuments() async throws {
+        let files = try await fixture(), app = try launch(); defer { app.terminate() }
+        try await enterOrganize(files, app)
+        try await choice("Page Operation", "Move to Document", app)
+        try await field(app.textFields["Page Range"], "2,4")
+        let second = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Select page 2,")).firstMatch
+        let third = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Select page 3,")).firstMatch
+        try await value(second, "Selected")
+        try await value(third, "Not selected")
+        try await click(app.buttons["Choose Destination PDF…"]); try await chooseInput(files.url("b.pdf"), app)
+        try await field(app.textFields["Insert Before Page"], "2")
+        try await click(app.buttons["Preview Page Operation"])
+        try await value(app.staticTexts["pages.movePreview"], "a.pdf: A1,A3; b.pdf: B1,A2,A4,B2")
+        try await click(app.buttons["Apply Page Operation"])
+        try await value(app.staticTexts["reader.pageCount"], "2")
+        try await click(app.buttons["b.pdf"])
+        try await value(app.staticTexts["reader.pageCount"], "4")
+        try await selectPage(2, label: "T046 A2 BRAVO", app)
+        try await files.checkOriginals()
+    }
+
     func testReadOnlyComparisonRepresentsInsertDeleteAndHeuristicLimits() async throws {
         let files = try await fixture(), app = try launch(); defer { app.terminate() }
         try await enterCompare(files, right: "alignment.pdf", app)
@@ -378,8 +431,13 @@ import XCTest
         element.typeKey(commit, modifierFlags: [])
     }
     private func choice(_ label: String, _ item: String, _ app: XCUIApplication) async throws {
-        try await click(app.popUpButtons[label]); try await click(app.menuItems[item].firstMatch)
-        try await value(app.popUpButtons[label], item)
+        let picker = app.popUpButtons[label]
+        try await click(picker)
+        let nested = picker.menuItems[item].firstMatch
+        // AppKit's Window menu also contains PDF titles; those are not options.
+        let options = app.menuItems.matching(NSPredicate(format: "label == %@ AND identifier != %@", item, "makeKeyAndOrderFront:"))
+        try await click(nested.exists ? nested : options.firstMatch, "Select \(item) from \(label)")
+        try await value(picker, item)
     }
     private func panel(_ app: XCUIApplication) throws -> XCUIElement {
         if app.sheets.firstMatch.waitForExistence(timeout: 3) { return app.sheets.firstMatch }
@@ -433,7 +491,24 @@ import XCTest
         try await field(sheet.textFields["saveAsNameTextField"], url.lastPathComponent)
         try await value(sheet.staticTexts["reader.error"], "A file already uses that name. Choose another name for the new copy.")
         XCTAssertFalse(app.buttons["Replace"].exists)
-        try await click(sheet.buttons["Cancel"])
+        try require(sheet.buttons["Cancel"], "Native Save As Cancel")
+        let name = app.textFields["saveAsNameTextField"]
+        let suggestions = app.windows["tag suggestions"]
+        if suggestions.exists {
+            name.typeKey(.escape, modifierFlags: [])
+            let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                !suggestions.exists && name.exists
+            }, object: nil)
+            let result = await XCTWaiter.fulfillment(of: [hidden], timeout: 5)
+            XCTAssertEqual(result, .completed, "Dismissed tag suggestions without closing Save As")
+            guard result == .completed else { throw Gate.wrongValue }
+            try await value(name, url.lastPathComponent)
+        }
+        name.typeKey(.escape, modifierFlags: [])
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !name.exists }, object: nil)
+        let result = await XCTWaiter.fulfillment(of: [closed], timeout: 5)
+        XCTAssertEqual(result, .completed, "Native Save As panel dismissed without replacement")
+        guard result == .completed else { throw Gate.wrongValue }
     }
     private func checkCopy(_ url: URL, _ pages: [T046PageFixtures.Page]) async throws {
         let bytes = try Data(contentsOf: url)

@@ -20,6 +20,29 @@ nonisolated struct OutputPublicationStage: Sendable {
     var payload: URL { directory.appendingPathComponent("copy") }
 }
 
+nonisolated struct OutputPublicationDirectory: Sendable {
+    fileprivate let url: URL
+    fileprivate let handle: FileHandle
+}
+
+nonisolated struct OutputHTMLFolder: Sendable {
+    fileprivate let selectionID: UUID
+    fileprivate let markup: URL
+    fileprivate let parent: OutputPublicationDirectory
+    fileprivate let assets: OutputPublicationDirectory
+}
+
+nonisolated struct OutputHTMLTarget: Sendable {
+    let folder: OutputHTMLFolder
+    let page: Int?
+}
+
+nonisolated struct OutputHTMLPreparationFailure: Error {
+    let name: String
+    let underlying: any Error
+    let possiblyRetainedFolderName: String?
+}
+
 /// All blocking Foundation/native work executes on the owned serial lane.
 /// Coordinator accessors are synchronous; no async observer blocks an accessor.
 actor OutputPublicationFiles {
@@ -33,11 +56,97 @@ actor OutputPublicationFiles {
         try OutputPublicationFS.coordinatedRead(source) { try OutputPublicationFS.requireFingerprint($0, expected) }
     }
 
-    func validateDestination(_ destination: URL, source: URL) throws {
-        try OutputPublicationFS.validateDestination(destination, source: source)
+    func validateDestination(_ destination: URL, source: URL?, directory: OutputPublicationDirectory?) throws {
+        try OutputPublicationFS.validateDestination(destination, source: source, directory: directory)
     }
 
-    func stage(_ input: OutputVerifiedFileArtifact, destination: URL) throws -> OutputPublicationStage {
+    func prepareHTMLFolder(_ markup: URL, selectionID: UUID) throws -> OutputHTMLFolder {
+        let parentURL = markup.deletingLastPathComponent()
+        let assetName = markup.deletingPathExtension().lastPathComponent + "_files"
+        let assetURL = parentURL.appendingPathComponent(assetName, isDirectory: true)
+        var installedAtDestination = false
+        do {
+            try OutputPublicationFS.validateURL(markup)
+            try OutputPublicationFS.validateURL(assetURL)
+            let parent: OutputPublicationDirectory
+            do { parent = try OutputPublicationFS.retainDirectory(parentURL) }
+            catch let error as POSIXError where error.code == .ELOOP || error.code == .ENOTDIR {
+                throw OperationError(code: .permissionDenied)
+            }
+            try OutputPublicationFS.validateDestination(assetURL, source: nil, directory: parent)
+            do { try OutputPublicationFS.validateDestination(markup, source: nil, directory: parent) }
+            catch {
+                throw OutputHTMLPreparationFailure(name: markup.lastPathComponent, underlying: error,
+                    possiblyRetainedFolderName: nil)
+            }
+            try Task.checkCancellation()
+            try OutputPublicationFS.privateDirectory(root, create: false)
+            let device = try OutputPublicationFS.metadata(parent.handle.fileDescriptor).st_dev
+            var staging = try OutputPublicationFS.retainDirectory(root)
+            if try OutputPublicationFS.metadata(staging.handle.fileDescriptor).st_dev != device {
+                let replacement = try FileManager.default.url(for: .itemReplacementDirectory,
+                    in: .userDomainMask, appropriateFor: markup, create: true).resolvingSymlinksInPath()
+                staging = try OutputPublicationFS.retainDirectory(replacement)
+            }
+            let stagingFD = staging.handle.fileDescriptor
+            let stagingInfo = try OutputPublicationFS.metadata(stagingFD)
+            guard stagingInfo.st_dev == device else { throw OperationError(code: .destinationUnavailable) }
+            guard stagingInfo.st_uid == getuid(), stagingInfo.st_mode & 0o077 == 0 else {
+                throw OperationError(code: .permissionDenied)
+            }
+            let temporaryName = UUID().uuidString
+            try Task.checkCancellation()
+            guard mkdirat(stagingFD, temporaryName, 0o700) == 0 else { throw OutputPublicationFS.posix() }
+            do {
+                let assets = try OutputPublicationFS.retainChildDirectory(temporaryName, in: stagingFD, as: assetURL)
+                let assetInfo = try OutputPublicationFS.metadata(assets.handle.fileDescriptor)
+                guard assetInfo.st_dev == device, assetInfo.st_uid == getuid(), assetInfo.st_mode & 0o077 == 0 else {
+                    throw OperationError(code: .permissionDenied)
+                }
+                try OutputPublicationFS.destinationParent(assetURL, directory: parent) { parentFD in
+                    try OutputPublicationFS.validateURL(assetURL)
+                    do { try OutputPublicationFS.validateDestination(markup, source: nil, directory: parent) }
+                    catch {
+                        throw OutputHTMLPreparationFailure(name: markup.lastPathComponent, underlying: error,
+                            possiblyRetainedFolderName: nil)
+                    }
+                    try Task.checkCancellation()
+                    try OutputPublicationFS.requireDirectoryEntry(temporaryName, in: stagingFD, matches: assets)
+                    let flags = UInt32(RENAME_NOFOLLOW_ANY) | UInt32(RENAME_EXCL)
+                    guard renameatx_np(stagingFD, temporaryName, parentFD, assetName, flags) == 0 else {
+                        throw OutputPublicationFS.posix()
+                    }
+                    installedAtDestination = true
+                    try OutputPublicationFS.requireDirectoryEntry(assetName, in: parentFD, matches: assets)
+                    guard fsync(parentFD) == 0, fsync(stagingFD) == 0 else {
+                        throw OperationError(code: .recoveryRequired)
+                    }
+                }
+                let folder = OutputHTMLFolder(selectionID: selectionID, markup: markup, parent: parent, assets: assets)
+                try OutputPublicationFS.validateHTMLFolder(folder)
+                return folder
+            } catch {
+                throw OperationError(code: .recoveryRequired)
+            }
+        } catch let failure as OutputHTMLPreparationFailure { throw failure }
+        catch {
+            throw OutputHTMLPreparationFailure(name: assetName, underlying: error,
+                possiblyRetainedFolderName: installedAtDestination ? assetName : nil)
+        }
+    }
+
+    func htmlDestination(_ target: OutputHTMLTarget, selected: URL, selectionID: UUID) throws -> (URL, OutputPublicationDirectory) {
+        let folder = target.folder
+        guard selected.path == folder.markup.path, selectionID == folder.selectionID else {
+            throw OperationError(code: .permissionDenied)
+        }
+        try OutputPublicationFS.validateHTMLFolder(folder)
+        guard let page = target.page else { return (selected, folder.parent) }
+        guard (1...100).contains(page) else { throw OperationError(code: .permissionDenied) }
+        return (folder.assets.url.appendingPathComponent("page-\(page).png"), folder.assets)
+    }
+
+    func stage(_ input: OutputVerifiedFileArtifact, destination: URL, directory: OutputPublicationDirectory?) throws -> OutputPublicationStage {
         try OutputPublicationFS.validateURL(input.url)
         guard input.url.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") else {
             throw OperationError(code: .permissionDenied)
@@ -45,7 +154,7 @@ actor OutputPublicationFiles {
         try FoundationValueAdmission.hash(input.sha256)
         guard input.byteCount > 0 else { throw OperationError(code: .verificationFailed) }
         try OutputPublicationFS.privateDirectory(root, create: true)
-        let directory = try makeStageDirectory(for: destination)
+        let directory = try makeStageDirectory(for: destination, target: directory)
         do {
             let payload = directory.appendingPathComponent("copy")
             // The caller owns input.url. Only our exclusive new payload is written.
@@ -63,13 +172,13 @@ actor OutputPublicationFiles {
         }
     }
 
-    private func makeStageDirectory(for destination: URL) throws -> URL {
+    private func makeStageDirectory(for destination: URL, target: OutputPublicationDirectory?) throws -> URL {
         // Directory handles only inspect metadata, rename exact names and sync.
         // O_EVTONLY avoids asking the sandbox to read a selected file's folder contents.
         let device = try OutputPublicationFS.descriptor(root, flags: O_EVTONLY | O_DIRECTORY) {
             try OutputPublicationFS.metadata($0).st_dev
         }
-        let targetDevice = try OutputPublicationFS.descriptor(destination.deletingLastPathComponent(), flags: O_EVTONLY | O_DIRECTORY) {
+        let targetDevice = try OutputPublicationFS.destinationParent(destination, directory: target) {
             try OutputPublicationFS.metadata($0).st_dev
         }
         let directory: URL
@@ -93,25 +202,37 @@ actor OutputPublicationFiles {
     }
 
     func commit(_ stage: OutputPublicationStage, source: URL,
-                expectedSource: FileAccessFingerprint, destination: URL) throws {
+                expectedSource: FileAccessFingerprint, destination: URL, directory: OutputPublicationDirectory?,
+                htmlFolder: OutputHTMLFolder? = nil) throws {
         try OutputPublicationFS.coordinatedPublication(source: source, destination: destination) { sourceURL, targetURL in
+            if htmlFolder != nil, targetURL.path != destination.path { throw OperationError(code: .recoveryRequired) }
             try OutputPublicationFS.requireFingerprint(sourceURL, expectedSource)
-            try OutputPublicationFS.validateDestination(targetURL, source: sourceURL)
-            let actual = try OutputPublicationFS.fingerprint(stage.payload, privateOnly: true)
-            guard actual == stage.fingerprint else { throw OperationError(code: .verificationFailed) }
+            try OutputPublicationFS.validateDestination(targetURL, source: sourceURL, directory: directory)
+            try OutputPublicationFS.requireStageFingerprint(stage)
             try OutputPublicationFS.requireFingerprint(sourceURL, expectedSource)
-            try OutputPublicationFS.validateDestination(targetURL, source: sourceURL)
+            try OutputPublicationFS.validateDestination(targetURL, source: sourceURL, directory: directory)
             try Task.checkCancellation()
-            try OutputPublicationFS.atomicNewCopy(stage.payload, to: targetURL)
+            if let htmlFolder { try OutputPublicationFS.validateHTMLFolder(htmlFolder) }
+            try OutputPublicationFS.atomicNewCopy(stage.payload, to: targetURL, directory: directory)
         }
     }
 
-    func verifyPublished(_ destination: URL, expected: FileAccessFingerprint) throws {
+    func commitCreated(_ stage: OutputPublicationStage, destination: URL) throws {
+        try OutputPublicationFS.requireStageFingerprint(stage)
+        try OutputPublicationFS.validateDestination(destination, source: nil)
+        try Task.checkCancellation()
+        try OutputPublicationFS.atomicNewCopy(stage.payload, to: destination)
+    }
+
+    func verifyPublished(_ destination: URL, expected: FileAccessFingerprint, directory: OutputPublicationDirectory?,
+                         htmlFolder: OutputHTMLFolder? = nil) throws {
         // A same-call check only. It cannot repair/promote a failed durability barrier.
         let actual = try OutputPublicationFS.coordinatedRead(destination) {
-            try OutputPublicationFS.fingerprint($0, checkCancellation: false)
+            if htmlFolder != nil, $0.path != destination.path { throw OperationError(code: .recoveryRequired) }
+            return try OutputPublicationFS.publishedFingerprint($0, directory: directory, expected: expected)
         }
         guard actual == expected else { throw OperationError(code: .recoveryRequired) }
+        if let htmlFolder { try OutputPublicationFS.validateHTMLFolder(htmlFolder) }
     }
 
     func removeStage(_ stage: OutputPublicationStage) throws {
@@ -171,13 +292,17 @@ private nonisolated enum OutputPublicationFS {
 
     static func descriptor<Value>(_ url: URL, flags: Int32, _ body: (Int32) throws -> Value) throws -> Value {
         try validateURL(url)
+        return try opened({ Darwin.open(url.path, flags | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, mode_t(0o600)) }, body)
+    }
+
+    static func opened<Value>(_ openDescriptor: () -> Int32, _ body: (Int32) throws -> Value) throws -> Value {
         let policy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         guard policy >= 0, setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
             IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else {
             throw OperationError(code: .destinationUnavailable)
         }
         defer { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, policy) }
-        let fd = Darwin.open(url.path, flags | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, mode_t(0o600))
+        let fd = openDescriptor()
         guard fd >= 0 else { throw posix() }
         let result = Result { try body(fd) }
         // Close exactly once, including on error. Failure never becomes success.
@@ -192,6 +317,45 @@ private nonisolated enum OutputPublicationFS {
             throw OperationError(code: .destinationUnavailable)
         }
         return info
+    }
+
+    static func retainDirectory(_ url: URL) throws -> OutputPublicationDirectory {
+        try descriptor(url, flags: O_EVTONLY | O_DIRECTORY) { try retained($0, as: url) }
+    }
+
+    static func retainChildDirectory(_ name: String, in parent: Int32, as url: URL) throws -> OutputPublicationDirectory {
+        try opened({ openat(parent, name, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC) }) { fd in
+            let info = try metadata(fd)
+            guard info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { throw OperationError(code: .recoveryRequired) }
+            return try retained(fd, as: url)
+        }
+    }
+
+    private static func retained(_ fd: Int32, as url: URL) throws -> OutputPublicationDirectory {
+        _ = try metadata(fd)
+        let copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        guard copy >= 0 else { throw posix() }
+        return .init(url: url, handle: FileHandle(fileDescriptor: copy, closeOnDealloc: true))
+    }
+
+    static func requireDirectoryEntry(_ name: String, in parent: Int32, matches directory: OutputPublicationDirectory) throws {
+        let opened = try metadata(directory.handle.fileDescriptor)
+        var entry = stat()
+        guard opened.st_uid == getuid(), opened.st_mode & 0o077 == 0,
+              fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              entry.st_uid == opened.st_uid, entry.st_mode == opened.st_mode, entry.st_flags == opened.st_flags,
+              entry.st_dev == opened.st_dev, entry.st_ino == opened.st_ino, entry.st_gen == opened.st_gen else {
+            throw OperationError(code: .recoveryRequired)
+        }
+    }
+
+    static func validateHTMLFolder(_ folder: OutputHTMLFolder) throws {
+        do {
+            try validateURL(folder.assets.url)
+            try destinationParent(folder.markup, directory: folder.parent) { parent in
+                try requireDirectoryEntry(folder.assets.url.lastPathComponent, in: parent, matches: folder.assets)
+            }
+        } catch { throw OperationError(code: .recoveryRequired) }
     }
 
     static func same(_ a: stat, _ b: stat) -> Bool {
@@ -287,9 +451,61 @@ private nonisolated enum OutputPublicationFS {
         guard try fingerprint(url) == expected else { throw OperationError(code: .sourceChanged) }
     }
 
-    static func validateDestination(_ destination: URL, source: URL) throws {
-        guard destination.standardizedFileURL != source.standardizedFileURL,
-              try !exists(destination) else { throw OperationError(code: .nameCollision) }
+    static func validateDestination(_ destination: URL, source: URL?, directory: OutputPublicationDirectory? = nil) throws {
+        guard destination.standardizedFileURL != source?.standardizedFileURL else { throw OperationError(code: .nameCollision) }
+        if let directory {
+            try destinationParent(destination, directory: directory) { parent in
+                var entry = stat()
+                if fstatat(parent, destination.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
+                    throw OperationError(code: .nameCollision)
+                }
+                guard errno == ENOENT else { throw posix() }
+            }
+        } else if try exists(destination) { throw OperationError(code: .nameCollision) }
+    }
+
+    static func destinationParent<Value>(_ destination: URL, directory: OutputPublicationDirectory?,
+                                         _ body: (Int32) throws -> Value) throws -> Value {
+        let parent = destination.deletingLastPathComponent()
+        guard let directory else { return try descriptor(parent, flags: O_EVTONLY | O_DIRECTORY, body) }
+        let name = destination.lastPathComponent
+        guard parent.standardizedFileURL == directory.url.standardizedFileURL,
+              !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\u{0000}") else {
+            throw OperationError(code: .permissionDenied)
+        }
+        return try descriptor(parent, flags: O_EVTONLY | O_DIRECTORY) { witness in
+            let anchored = directory.handle.fileDescriptor
+            let observed = try metadata(witness), selected = try metadata(anchored)
+            guard observed.st_dev == selected.st_dev, observed.st_ino == selected.st_ino,
+                  observed.st_gen == selected.st_gen else {
+                throw OperationError(code: .recoveryRequired)
+            }
+            return try body(anchored)
+        }
+    }
+
+    static func publishedFingerprint(_ destination: URL, directory: OutputPublicationDirectory?,
+                                     expected: FileAccessFingerprint) throws -> FileAccessFingerprint {
+        guard let directory else { return try fingerprint(destination, checkCancellation: false) }
+        return try destinationParent(destination, directory: directory) { parent in
+            let name = destination.lastPathComponent
+            return try opened({ Darwin.openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }) { fd in
+                let baseline = try metadata(fd)
+                guard baseline.st_size == expected.byteCount else { throw OperationError(code: .recoveryRequired) }
+                let actual = try stream(fd, baseline: baseline, copyingTo: nil, checkCancellation: false)
+                var entry = stat()
+                guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, same(baseline, entry) else {
+                    throw OperationError(code: .recoveryRequired)
+                }
+                return actual
+            }
+        }
+    }
+
+    static func requireStageFingerprint(_ stage: OutputPublicationStage) throws {
+        guard try fingerprint(stage.payload, privateOnly: true) == stage.fingerprint else {
+            throw OperationError(code: .verificationFailed)
+        }
     }
 
     static func copy(_ input: URL, to output: URL, hash: String, size: Int64) throws {
@@ -326,11 +542,10 @@ private nonisolated enum OutputPublicationFS {
         }
     }
 
-    static func atomicNewCopy(_ payload: URL, to destination: URL) throws {
+    static func atomicNewCopy(_ payload: URL, to destination: URL, directory: OutputPublicationDirectory? = nil) throws {
         // Hold the EXACT rename directories through both durability barriers.
-        // Every descriptor is closed exactly once before this method can return.
         try descriptor(payload.deletingLastPathComponent(), flags: O_EVTONLY | O_DIRECTORY) { from in
-            try descriptor(destination.deletingLastPathComponent(), flags: O_EVTONLY | O_DIRECTORY) { to in
+            try destinationParent(destination, directory: directory) { to in
                 guard try metadata(from).st_dev == metadata(to).st_dev else {
                     throw OperationError(code: .destinationUnavailable)
                 }

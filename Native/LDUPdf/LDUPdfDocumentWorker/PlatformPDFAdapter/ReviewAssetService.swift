@@ -494,7 +494,7 @@ nonisolated enum ReviewAssetService {
     }
     static func verifySaved(_ bytes: Data, pageIndex: Int, index: Int, expected: PDFAnnotation,
                                     annotationID: UUID, visibleText: String? = nil,
-                                    expectedInk: ExpectedInkGeometry? = nil,
+                                    expectedInk: ExpectedInkGeometry? = nil, verifiedCalloutIntent: Bool = false,
                                     safePoint: @escaping () throws -> Void) throws {
         try safePoint()
         ReviewStageVerifier.trace(.semanticEntered)
@@ -575,6 +575,10 @@ nonisolated enum ReviewAssetService {
             let annotationKey = PDFAnnotationKey(rawValue:key)
             let a = saved.value(forAnnotationKey:annotationKey), b = expected.value(forAnnotationKey:annotationKey)
             if a != nil || b != nil {
+                // The selected callout import has already proved the stored PDF Name.
+                // PDFKit exposes that Name with a slash, unlike its input string.
+                if verifiedCalloutIntent, key == "IT", (a as? String) == "/FreeTextCallout",
+                   (b as? String) == "FreeTextCallout" { continue }
                 guard let a = a as? NSObject, let b = b as? NSObject, a.isEqual(b) else { throw loss() }
             }
         }

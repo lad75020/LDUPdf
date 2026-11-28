@@ -67,7 +67,7 @@ import SwiftUI
             // Keep the enlarged native window inside its actual display rather
             // than leaving the right-hand editor controls beyond the screen.
             defer { previous?.windowDidResize?(notification) }
-            guard let window, state.active?.editor.visible == true,
+            guard let window, (state.active?.editor.visible == true || state.active?.review.visible == true || state.pages.visible),
                   let visible = window.screen?.visibleFrame,
                   window.frame.width <= visible.width,
                   window.frame.height <= visible.height else { return }

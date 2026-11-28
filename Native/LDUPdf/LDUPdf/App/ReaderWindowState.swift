@@ -6,6 +6,11 @@ import UniformTypeIdentifiers
 @MainActor @Observable final class ReaderWindowState {
     let id = UUID()
     let application: ReaderApplicationState
+    let pages = PagesViewModel()
+    let comparison = ComparisonViewModel()
+    let creation = PDFCreationViewModel()
+    let conversion = ExportViewModel()
+    let ocr = OCRViewModel()
     private(set) var documents: [ReaderDocumentState] = []
     private(set) var activeID: SessionID?
     private(set) var errorMessage: String?
@@ -27,7 +32,10 @@ import UniformTypeIdentifiers
     var savedCopy: Bool { savedSession != nil && savedSession == activeID && active?.model.snapshot.dirty == false }
     func select(_ document: ReaderDocumentState) {
         guard !application.isBusy else { return }
-        if activeID != document.model.snapshot.sessionID { active?.editor.invalidateSelection() }
+        if activeID != document.model.snapshot.sessionID {
+            active?.editor.invalidateSelection(); active?.review.invalidateSelection()
+            pages.invalidate(); pages.visible = false
+        }
         activeID = document.model.snapshot.sessionID
         selectionFailed = false; errorMessage = nil
     }
@@ -105,9 +113,98 @@ import UniformTypeIdentifiers
         default: return "The selected PDF could not be read or the action could not finish. Choose another file or check its permissions."
         }
     }
+    var pagesDocuments: [ReaderDocumentState] {
+        // Keep ownership in its original window, even for an explicitly opened
+        // additional input that was already owned by another scene.
+        documents + application.liveWindows.filter { $0 !== self }.flatMap(\.documents)
+    }
+    func showOrganizer() {
+        guard !application.isBusy, let active, active.canRead else { return }
+        active.editor.hide(); active.review.hide()
+        comparison.invalidate(); pages.show(reader: active)
+    }
+    func showComparison() {
+        guard !application.isBusy, active?.canRead == true else { return }
+        pages.visible = false; pages.comparing = true
+        active?.editor.hide(); active?.review.hide()
+        comparison.show(window: self)
+    }
+    /// Independent of the active document: creation reads only inputs chosen
+    /// in its own panel and saves only new copies.
+    var canCreate: Bool { application.service != nil && !application.isBusy && !application.requiresRecovery }
+    func showCreation() {
+        guard canCreate else { return }
+        conversion.operation.visible = false; ocr.operation.visible = false
+        creation.show()
+    }
+    var canConvert: Bool { canSave && active?.model.snapshot.currentRevisionID != nil }
+    func showExport() {
+        guard canConvert else { return }
+        creation.visible = false; ocr.operation.visible = false
+        conversion.operation.visible = true
+    }
+    func showOCR() {
+        guard canConvert else { return }
+        creation.visible = false; conversion.operation.visible = false
+        ocr.operation.visible = true
+    }
+    func choosePagesInput() async -> ReaderDocumentState? {
+        guard let service = application.service, let window = nativeWindow, application.beginCommand() else { return nil }
+        defer { application.admission.end() }
+        guard let url = await ReaderPanels.open(in: window) else { return nil }
+        do {
+            try Task.checkCancellation()
+            let snapshot = try await service.open(.init(id: UUID(), selectedURL: url, role: .sourceRead))
+            application.remember(url)
+            if let existing = application.existing(session: snapshot.sessionID) { return existing.1 }
+            let document = ReaderDocumentState(snapshot: snapshot, service: service, admission: application.admission)
+            documents.append(document)
+            await document.loadPresentation()
+            return document
+        } catch { show(error); return nil }
+    }
+    func choosePagesOutput(title: String, name: String? = nil, review: String? = nil) async -> FileAccessSelection? {
+        guard let window = nativeWindow, application.beginCommand() else { return nil }
+        defer { application.admission.end() }
+        return await ReaderPanels.save(in: window, title: title, outputName: name, review: review,
+            report: { [weak self] in self?.collision($0) })
+    }
     func showEditor(_ tool: EditorTool = .text) {
         guard !application.isBusy, let active, active.canRead else { return }
+        pages.visible = false; pages.comparing = false
+        active.review.hide()
         active.editor.show(tool)
+    }
+    func showReview() {
+        guard !application.isBusy, let active, active.canRead else { return }
+        pages.visible = false; pages.comparing = false
+        active.editor.hide()
+        active.review.show()
+    }
+    func chooseReviewAttachment() async {
+        guard let document = active, let revision = document.model.snapshot.currentRevisionID,
+              let window = nativeWindow, application.beginCommand() else { return }
+        defer { application.admission.end() }
+        let binding = OperationSourceBinding(sessionID: document.model.snapshot.sessionID, revisionID: revision)
+        let page = document.selectedPageID
+        guard let selection = await ReaderPanels.resource(in: window, purpose: .attachment) else { return }
+        do {
+            let resource = try await EditorResource.read(selection, binding: binding, purpose: .attachment)
+            guard active === document, document.review.visible, document.selectedPageID == page,
+                  document.model.snapshot.currentRevisionID == revision else { throw OperationError(code: .revisionConflict) }
+            document.review.receive(resource, reader: document)
+        } catch { document.review.record(error); application.recordFailure(error) }
+    }
+    func chooseReviewExport(_ format: ReviewExportFormat) async -> FileAccessSelection? {
+        guard let document = active, let window = nativeWindow, application.beginCommand() else { return nil }
+        defer { application.admission.end() }
+        let revision = document.model.snapshot.currentRevisionID
+        let selection = await ReaderPanels.save(in: window, title: document.title,
+            contentTypes: [format == .pdfNotes ? .pdf : (UTType(filenameExtension: "jsonl") ?? .plainText)],
+            outputName: format == .pdfNotes ? "Review notes.pdf" : "Review comments.jsonl",
+            report: { [weak self] in self?.collision($0) })
+        guard active === document, document.review.visible, document.model.snapshot.currentRevisionID == revision else { return nil }
+        return selection
     }
     func chooseEditorResource(_ purpose: EditorResourcePurpose) async {
         guard let document = active, let revision = document.model.snapshot.currentRevisionID,
@@ -197,6 +294,7 @@ import UniformTypeIdentifiers
             guard document.model.presentation.isClosed else { document.restoreDocumentFocus(); return false }
             document.announce("Document closed")
             document.cancelPresentation()
+            pages.invalidate(); pages.visible = false; pages.comparing = false; comparison.invalidate()
             documents.removeAll { $0 === document }
             activeID = documents.last?.model.snapshot.sessionID
             errorMessage = nil; selectionFailed = false; savedSession = nil

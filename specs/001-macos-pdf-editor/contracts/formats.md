@@ -1,3 +1,7 @@
+**Propagated**: 2026-11-26 — T104 / FR-020 — Owner defers correcting staggered ruled-table row order when native extraction already passes. Keep the existing verified ruled-table fallback and its disclosure, proved accented/formula CSV, and fail-closed behavior. The earlier T104 qpdf investigation is superseded; no new decoder, broader filter parity gate, or relaxation of resource limits, selected-file authority, cancellation, or publication. Historical failures remain failures.
+
+**Propagated**: 2026-11-26 — T104 / FR-020 — Owner authorizes bounded, read-only reuse of the existing in-worker qpdf library for selected PDF page content only. Use already-admitted bytes, with recovery disabled, bounded encoded and decoded work, and cancellation. Qualify the exact filtered PDF profiles before integration; do not assume Quartz parity or silently reduce compatibility. No new dependency, file authority, PDF rewriting, or change to fidelity review, publication, or task status.
+
 **Propagated**: 2026-11-12 — Always-connected/network-enabled baseline approved; app downloads, updates and approved non-document online services are allowed. PDF content/derived data stays local, FR-042/SC-007 remains active, and offline/no-model-download tests are retired. Keep least-privilege PDF-worker restrictions; add networking only where an approved workflow needs it, not an unsolicited updater/cloud/broker.
 
 # Format and Capability Contract
@@ -44,6 +48,7 @@ CSV/XML are export-only. Multi-input create supports combined/separate outputs i
 5. Validators must be independent of producing adapter. Check package relationships and actual contents, not just extension/openability. Do not label a raster-only Office export editable.
 6. Source permissions apply to extraction/conversion/batch too. No JS/actions/macros/automatic links or remote fonts. HTML sanitizes schemes/resources; CSV handles formula-leading values.
 7. Registry distinguishes unsupported input, absent/unqualified provider, verification failure and language/runtime limitations; persist certification references, not identifying telemetry.
+   The application OCR inventory includes only European Latin-script language tags returned by Vision whose text is exactly WinAnsi-representable in the OCR text layer (2026-11-26). Tags outside that product scope are never offered or admitted; those inside it must still be certified for the current runtime and mode before recognition.
 8. No remote document-processing fallback; no runtime download of executable document-processing dependencies. Approved non-document assets/updates may use the network. User-selected print/browser handoffs are covered by local-only-boundary.md.
 
 ## Superseding owner direction — offline availability retired

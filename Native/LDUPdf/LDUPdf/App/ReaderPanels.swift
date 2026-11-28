@@ -16,13 +16,13 @@ import UniformTypeIdentifiers
     }
 
     static func save(in window: NSWindow, title: String,
-                     contentTypes: [UTType] = [.pdf], outputName: String? = nil,
+                     contentTypes: [UTType] = [.pdf], outputName: String? = nil, review: String? = nil,
                      report: @escaping @MainActor (String?) -> Void) async -> FileAccessSelection? {
         let panel = NSSavePanel()
         panel.allowedContentTypes = contentTypes
         panel.canCreateDirectories = true
         panel.title = "Save a New Copy"
-        panel.message = "Choose a new filename. Existing files and the original are never replaced."
+        panel.message = (review.map { $0 + "\n\n" } ?? "") + "Choose a new filename. Existing files and the original are never replaced."
         panel.nameFieldStringValue = outputName ?? (title as NSString).deletingPathExtension + " copy.pdf"
         let delegate = ReaderSavePanelDelegate(panel: panel, defaultExtension: contentTypes.first?.preferredFilenameExtension ?? "pdf", report: report)
         panel.delegate = delegate

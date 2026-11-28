@@ -10,4 +10,8 @@ nonisolated struct ExportCoordinator: Sendable {
     func publish(_ request: OutputPublicationRequest) async throws -> OutputPublicationReceipt {
         try await publisher.publish(request)
     }
+
+    func prepareHTMLFolder(_ selection: FileAccessSelection, operationID: UUID) async throws -> OutputHTMLFolder {
+        try await publisher.prepareHTMLFolder(selection, operationID: operationID)
+    }
 }

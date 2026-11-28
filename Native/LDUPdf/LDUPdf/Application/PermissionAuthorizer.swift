@@ -56,9 +56,21 @@ nonisolated enum PermissionAuthorizer {
             throw OperationError(code: .unsupportedContent)
         }
         try request.validate()
+        try request.command.requireImplementedFormsExecution(allowsSelectiveFlatten: true)
+        if case .forms(.setValue) = request.command {
+            guard action == .fill else { throw OperationError(code: .permissionDenied) }
+            try inspection.permissions.authorize(.annotate)
+        }
+        if case .flatten(let command) = request.command {
+            guard action == .edit else { throw OperationError(code: .permissionDenied) }
+            try inspection.permissions.authorize(.annotate)
+            if command.selection.contains(where: { $0.kind == .widget }) {
+                try inspection.permissions.authorize(.fill)
+            }
+        }
         // Models do not qualify page execution or comparison through this legacy policy.
         switch request.command {
-        case .pages, .compare: throw OperationError(code: .unsupportedContent)
+        case .pages, .compare, .create, .convert, .ocr: throw OperationError(code: .unsupportedContent)
         default: break
         }
         // This bounded seam inspects one source; never authorize uninspected inputs.

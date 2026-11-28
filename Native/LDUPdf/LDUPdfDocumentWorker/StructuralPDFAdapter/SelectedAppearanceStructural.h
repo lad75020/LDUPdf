@@ -50,3 +50,15 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSDictionary<NSString *, id> * _Nullable LDUPdfReaderDisplayOverlay(
     NSData *source, NSInteger pageIndex, NSError **error);
 NS_ASSUME_NONNULL_END
+
+NS_ASSUME_NONNULL_BEGIN
+/// T043 only: ORIGINAL input, selected /F or explicit /Annots removals.
+/// Rows: [object, generation, pageObject, pageGeneration, pageOrdinal,
+/// annotationOrdinal, UUID string, originalFlags]. Every field is rebound to
+/// the original graph. Nil visible means removal; no implicit cascade.
+/// Existing native lane/Process mutex required. Private bytes need unchanged
+/// independent CommentMutationProof and affected-page display admission.
+FOUNDATION_EXPORT NSData * _Nullable LDUPdfMutateSelectedComments(
+    NSData *source, NSArray<NSArray *> *selection, NSNumber * _Nullable visible,
+    BOOL (NS_NOESCAPE ^safePoint)(void), NSError **error);
+NS_ASSUME_NONNULL_END

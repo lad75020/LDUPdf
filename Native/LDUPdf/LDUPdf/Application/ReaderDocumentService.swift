@@ -3,6 +3,12 @@ import Darwin
 import Foundation
 import PDFKit
 
+/// Minted only by this file's scheduler dispatch, never by a caller or wire value.
+nonisolated struct ReaderMoveReservation: Sendable {
+    let operationID: UUID
+    fileprivate init(_ operationID: UUID) { self.operationID = operationID }
+}
+
 /// Selected immutable reader revisions and app-only new-copy publication.
 /// The signed worker owns the independent outline/conservation gate.
 /// One instance must be shared by all reader documents with the canonical store.
@@ -10,12 +16,22 @@ import PDFKit
     nonisolated enum ResultValue: Sendable {
         case session(DocumentSession), query(ReaderQueryResult), bookmarks([ReaderBookmark]), closed
         case presentation(ReaderPresentationSnapshot), render(ReaderRenderPage), editor(EditorServiceResult)
+        case reviewComments(ReviewCommentListResult), reviewExport(OutputPublicationReceipt)
+        case reviewCommitted(ReviewCommitResult)
+        case moved(MultiDocumentMoveResult)
+        case pages(PagesHostResult), comparison(CompareResult)
+        case conversion(ConversionResult), created(CreateResult), ocr(OCRResult)
+        case t101Export(ConversionCoordinator.Progress), t101Capabilities(OCRCoordinator.Capabilities), t101OCR(OCRCoordinator.Progress)
     }
     nonisolated enum Input: Sendable {
         case open(FileAccessSelection, EphemeralPDFCredential?), query, bookmarks, bookmark
         case save(FileAccessSelection), history(Bool), close
         case presentation(Bool), render(ReaderRenderRequest), editor(EditorServiceInput)
         case review(ReviewCommand, [SelectedAttachmentResource])
+        case reviewRead(ReviewCommand, FileAccessSelection?)
+        case move(MultiDocumentMoveRequest)
+        case pages(FileAccessSelection?), comparison
+        case t101Export(ConversionCoordinator.Input), t101Capabilities, t101OCR(OCRCoordinator.Input)
     }
     let store: SessionStore
     private let grants: FileGrantStore
@@ -271,6 +287,27 @@ import PDFKit
         return value
     }
 
+    /// Dedicated T050 operation. Legacy page inputs remain refused. Both worker
+    /// stages, the paired commit, publication and cleanup share this scheduler.
+    func movePages(_ move: MultiDocumentMoveRequest) async throws -> MultiDocumentMoveResult {
+        try await withTaskCancellationHandler {
+            guard case .moved(let result) = try await perform(move.operation, input: .move(move)) else {
+                throw OperationError(code: .verificationFailed)
+            }
+            return result
+        } onCancel: {
+            Task { @MainActor in await self.cancel(move.operationID) }
+        }
+    }
+
+    #if DEBUG
+    private var moveObserver: (@MainActor (MoveQualificationPoint) async throws -> Void)?
+    func observeMoveForQualification(_ observer: @escaping @MainActor (MoveQualificationPoint) async throws -> Void) {
+        moveObserver = observer
+    }
+    func observeMoveBoundary(_ point: MoveQualificationPoint) async throws { try await moveObserver?(point) }
+    #endif
+
     func undo(session: SessionID, revision: RevisionID, redo: Bool, operationID: UUID) async throws -> DocumentSession {
         guard case .session(let value) = try await perform(localRequest(session, revision, operationID), input: .history(redo)) else {
             throw OperationError(code: .verificationFailed)
@@ -352,6 +389,7 @@ import PDFKit
     }
 
     func perform(_ request: OperationRequest, input: Input) async throws -> ResultValue {
+        try request.command.requireImplementedExecution()
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         guard !cleanupUncertain else { throw OperationError(code: .recoveryRequired) }
         guard completedCloseTickets[request.operationID] == nil else { throw OperationError(code: .revisionConflict) }
@@ -362,7 +400,12 @@ import PDFKit
         try await scheduler.submit(request)
         if cancelledBeforeAdmission.contains(request.operationID) { await scheduler.cancel(request.operationID) }
         switch input {
-        case .open, .presentation, .bookmarks, .render, .close, .editor, .review:
+        case .pages, .comparison:
+            return try await scheduler.takeEphemeralPagesValue(for: request).get()
+        case .move:
+            return try await scheduler.takeEphemeralMoveValue(for: request).get()
+        case .open, .presentation, .bookmarks, .render, .close, .editor, .review, .reviewRead,
+             .t101Export, .t101Capabilities, .t101OCR:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
             return try await scheduler.takeEphemeralReaderValue(for: request.operationID).get()
@@ -374,12 +417,21 @@ import PDFKit
     private func execute(_ request: OperationRequest, reporter: SchedulerReporter) async -> SchedulerCompletion<ResultValue> {
         do {
             try request.validate()
-            // T047 admits value models only; no legacy input may execute a page intent.
+            try request.command.requireImplementedExecution()
+            guard let input = inputs[request.operationID] else { throw OperationError(code: .revisionConflict) }
+            // Only the dedicated, exactly bound T050 input admits a move.
             switch request.command {
-            case .pages, .compare: throw OperationError(code: .unsupportedContent)
+            case .pages(let command):
+                if case .move = command {
+                    guard case .move(let move) = input, move.operation == request else { throw OperationError(code: .unsupportedContent) }
+                } else {
+                    guard case .pages = input else { throw OperationError(code: .unsupportedContent) }
+                }
+            case .compare:
+                guard case .comparison = input else { throw OperationError(code: .unsupportedContent) }
             default: break
             }
-            guard let input = inputs[request.operationID] else { throw OperationError(code: .revisionConflict) }
+            if case .move(let move) = input, move.operation != request { throw OperationError(code: .revisionConflict) }
             _ = await reporter.report(.phaseStarted(.preflight))
             let result: ResultValue
             switch input {
@@ -387,8 +439,20 @@ import PDFKit
             case .query: result = .query(try await readCurrent(request, reporter: reporter).0)
             case .presentation(let includePDFBytes): result = .presentation(try await loadPresentation(request, includePDFBytes: includePDFBytes))
             case .render(let render): result = .render(try await renderCurrent(request, render: render, reporter: reporter))
+            case .t101Export(let input): result = .t101Export(try await executeT101Export(request, input: input, reporter: reporter))
+            case .t101Capabilities: result = .t101Capabilities(try await executeT101Capabilities(request, reporter: reporter))
+            case .t101OCR(let input): result = .t101OCR(try await executeT101OCR(request, input: input, reporter: reporter))
             case .editor(let input): result = .editor(try await executeEditor(request, input: input, reporter: reporter))
-            case .review(let command, let resources): result = .editor(try await executeReview(request, command: command, resources: resources, reporter: reporter))
+            case .review(let command, let resources): result = .reviewCommitted(try await executeReview(request, command: command, resources: resources, reporter: reporter))
+            case .reviewRead(let command, let selection): result = try await executeReviewRead(request, command: command, selection: selection, reporter: reporter)
+            case .move(let move):
+                #if DEBUG
+                defer { moveObserver = nil }
+                #endif
+                result = .moved(try await MultiDocumentMoveCoordinator(reader: self).execute(move,
+                    reservation: ReaderMoveReservation(request.operationID), reporter: reporter))
+            case .pages(let selection): result = .pages(try await executePages(request, selection: selection, reporter: reporter))
+            case .comparison: result = .comparison(try await executeComparison(request, reporter: reporter))
             case .bookmarks: result = .bookmarks(try await inspectCurrent(request, reporter: reporter))
             case .bookmark: result = .session(try await mutateBookmark(request, reporter: reporter))
             case .save(let selection): result = .session(try await publishCurrent(request, selection: selection, reporter: reporter))
@@ -398,7 +462,17 @@ import PDFKit
                 try Task.checkCancellation()
                 retire(request.sessionID); result = .closed
             }
-            return SchedulerCompletion(result: .success(result), drain: client.foundationDrained && !cleanupUncertain ? .drained : .recoveryRequired)
+            let outputNeedsInspection: Bool
+            switch result {
+            case .t101Export(.finished(let value)): outputNeedsInspection = value.failure == .recoveryRequired
+            case .pages(let value): outputNeedsInspection = value.failure?.code == .recoveryRequired
+            case .moved(let value):
+                outputNeedsInspection = value.postCommitFailure?.code == .recoveryRequired ||
+                    value.publications.contains { $0.failure?.code == .recoveryRequired }
+            default: outputNeedsInspection = false
+            }
+            return SchedulerCompletion(result: .success(result),
+                drain: client.foundationDrained && !cleanupUncertain && !outputNeedsInspection ? .drained : .recoveryRequired)
         } catch {
             let failure = (error as? OperationError) ?? OperationError(code: error is CancellationError ? .cancelled : .verificationFailed)
             return SchedulerCompletion(result: .failure(failure), drain: client.foundationDrained && !cleanupUncertain ? .drained : .recoveryRequired)
@@ -581,11 +655,12 @@ import PDFKit
         descriptions[session]?[binding.revisionID].flatMap { $0.binding == binding ? $0 : nil }
     }
 
-    func reserveMetadata(unlessPresent value: Metadata? = nil) throws {
+    func reserveMetadata(unlessPresent value: Metadata? = nil, count: Int = 1) throws {
         if value != nil { return }
         let all = descriptions.values.flatMap { $0.values }
-        guard all.count < 1_024, all.reduce(0, { $0 + $1.bookmarks.count }) <= 65_536 - 1_024,
-              all.reduce(0, { $0 + $1.description.geometry.count }) <= 100_000 - 1_000,
+        guard (1...2).contains(count), all.count <= 1_024 - count,
+              all.reduce(0, { $0 + $1.bookmarks.count }) <= 65_536 - 1_024 * count,
+              all.reduce(0, { $0 + $1.description.geometry.count }) <= 100_000 - 1_000 * count,
               descriptions.count < 256 else { throw OperationError(code: .resourceLimit) }
     }
 
@@ -716,6 +791,13 @@ import PDFKit
 
     private func publishCurrent(_ request: OperationRequest, selection: FileAccessSelection,
                                 reporter: SchedulerReporter) async throws -> DocumentSession {
+        try await publishMoveRevision(request, selection: selection, reporter: reporter).0
+    }
+
+    /// Same existing no-overwrite publisher and independent readback, with the
+    /// receipt retained for T050's per-destination ledger inside one reservation.
+    func publishMoveRevision(_ request: OperationRequest, selection: FileAccessSelection,
+                             reporter: SchedulerReporter) async throws -> (DocumentSession, OutputPublicationReceipt) {
         guard selection.role == .outputWrite, selection.bookmark.isEmpty, let destination = selection.selectedURL else {
             throw OperationError(code: .permissionDenied)
         }
@@ -771,9 +853,12 @@ import PDFKit
             }.value
             owner = nil
             guard await close(snapshot.handle) else { cleanupUncertain = true; throw OperationError(code: .recoveryRequired) }
+            #if DEBUG
+            try await observeMoveBoundary(.outputReadBack(session.sessionID))
+            #endif
             let saved = try await store.recordSavedOutput(sessionID: session.sessionID,
                 expectedBase: snapshot.source.revision, transactionID: request.operationID, receipt: certain)
-            return saved
+            return (saved, certain)
         } catch {
             if let receipt {
                 publicationRequiringInspection = ReaderPublishedOutput(sessionID: session.sessionID,
@@ -787,6 +872,15 @@ import PDFKit
 
     func recordEditorPublicationForInspection(session: SessionID, revision: RevisionBinding, receipt: OutputPublicationReceipt) {
         publicationRequiringInspection = ReaderPublishedOutput(sessionID: session, revision: revision, receipt: receipt)
+    }
+
+    func allocatePageStage() async throws -> ReaderRevisionIO.Stage {
+        let root = workspaceURL
+        do { return try await Task.detached { try ReaderRevisionIO.create(root: root) }.value }
+        catch {
+            if (error as? OperationError)?.code == .recoveryRequired { cleanupUncertain = true }
+            throw error
+        }
     }
 
     func close(_ handle: FileHandle) async -> Bool {

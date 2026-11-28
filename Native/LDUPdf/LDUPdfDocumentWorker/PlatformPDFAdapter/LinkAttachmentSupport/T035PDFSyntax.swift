@@ -16,7 +16,29 @@ nonisolated indirect enum T035PDFValue: Equatable, Sendable {
 nonisolated final class T035PDFSyntax {
     static let maximumObjects = 20_000
     static let maximumNodes = 100_000
-    let bytes: [UInt8]
+    private nonisolated enum InputBytes: RandomAccessCollection {
+        case mutation([UInt8])
+        case selectedContent(Data)
+
+        var startIndex: Int { 0 }
+        var endIndex: Int {
+            switch self {
+            case .mutation(let bytes): bytes.count
+            case .selectedContent(let bytes): bytes.count
+            }
+        }
+        func index(after index: Int) -> Int { index + 1 }
+        func index(before index: Int) -> Int { index - 1 }
+        subscript(index: Int) -> UInt8 {
+            switch self {
+            case .mutation(let bytes): bytes[index]
+            case .selectedContent(let bytes): bytes[bytes.startIndex + index]
+            }
+        }
+    }
+
+    private let bytes: InputBytes
+    var headerMinorVersionByte: UInt8 { bytes[7] }
     private(set) var trailer: [Data: T035PDFValue] = [:]
     private var offsets: [T035PDFReference: Int] = [:]
     private var ends: [T035PDFReference: Int] = [:]
@@ -24,17 +46,24 @@ nonisolated final class T035PDFSyntax {
     private var loading = Set<T035PDFReference>()
     private var nodes = 0
     private let safePoint: () throws -> Void
+    private var streamExtents: [T035PDFReference: Range<Int>]?
     private nonisolated struct StreamKey: Hashable { let flate: Bool; let bytes: Data }
     private var decoded: [StreamKey: Data] = [:]
 
-    init(_ data: Data, safePoint: @escaping () throws -> Void = {}) throws {
+    convenience init(_ data: Data, safePoint: @escaping () throws -> Void = {}) throws {
+        try self.init(data, captureStreamExtents: false, safePoint: safePoint)
+    }
+
+    private init(_ data: Data, captureStreamExtents: Bool, safePoint: @escaping () throws -> Void) throws {
         guard !data.isEmpty, data.count <= WorkerTransportCodec.maximumStageBytes,
               data.starts(with: Data("%PDF-1.".utf8)) else { throw OperationError(code: .invalidPDF) }
-        bytes = Array(data); self.safePoint = safePoint
+        bytes = captureStreamExtents ? .selectedContent(data) : .mutation(Array(data))
+        self.safePoint = safePoint
+        streamExtents = captureStreamExtents ? [:] : nil
         guard bytes.count > 8, (48...55).contains(bytes[7]), bytes[8] == 10 || bytes[8] == 13 else { throw unsupported() }
-        let tailStart = max(0, data.count - 4096), tail = Data(data.suffix(4096))
+        let tailStart = max(0, data.count - 4096), tail = data.suffix(4096)
         guard let marker = tail.range(of: Data("startxref".utf8), options: .backwards) else { throw unsupported() }
-        var end = Cursor(owner: self, position: tailStart + marker.lowerBound, limit: bytes.count)
+        var end = Cursor(owner: self, position: tailStart + marker.lowerBound - tail.startIndex, limit: bytes.count)
         try end.expect("startxref")
         let xref = try end.unsigned()
         try end.whitespaceOnlyBeforeEOF()
@@ -80,6 +109,7 @@ nonisolated final class T035PDFSyntax {
         // length and duplicate decoded dictionary keys, including unreachable
         // objects. No permissive CG repair can admit a malformed source.
         for ref in offsets.keys.sorted(by: { $0.object < $1.object }) { _ = try object(ref) }
+        if captureStreamExtents { return }
         if let info = trailer[key("Info")] { _ = try self.dictionary(info) }
         try passiveProfile()
         // Prove expanded payload bounds before handing these bytes to another
@@ -99,6 +129,24 @@ nonisolated final class T035PDFSyntax {
     }
 
     func key(_ text: String) -> Data { Data(text.utf8) }
+    /// Outside the paired graph, only integer tokens with a unique spelling
+    /// per value are supported. Native readback still proves object identity,
+    /// type, value and streams; this check does not pair unbound references.
+    func hasCanonicalUnpairedNumbers(paired: Set<T035PDFReference>) throws -> Bool {
+        func check(_ value: T035PDFValue) throws -> Bool {
+            try safePoint()
+            switch value {
+            case .number(let token): return Int64(token).map { String($0) == token } ?? false
+            case .array(let items): return try items.allSatisfy(check)
+            case .dictionary(let items), .stream(let items, _): return try items.values.allSatisfy(check)
+            default: return true
+            }
+        }
+        for (reference, value) in parsed where !paired.contains(reference) {
+            if try !check(value) { return false }
+        }
+        return true
+    }
     func unsupported() -> OperationError { OperationError(code: .unsupportedContent) }
     func integer(_ value: T035PDFValue) -> Int? {
         guard case .number(let token) = value, !token.contains(".") else { return nil }; return Int(token)
@@ -116,12 +164,17 @@ nonisolated final class T035PDFSyntax {
         return StreamKey(flate: true, bytes: raw)
     }
     func resolve(_ value: T035PDFValue) throws -> T035PDFValue {
+        try resolvedObject(value).1
+    }
+    private func resolvedObject(_ value: T035PDFValue) throws -> (T035PDFReference?, T035PDFValue) {
         var result = value, visited = Set<T035PDFReference>()
+        var reference: T035PDFReference?
         while case .reference(let ref) = result {
             guard visited.count < 32, visited.insert(ref).inserted else { throw unsupported() }
+            reference = ref
             result = try object(ref)
         }
-        return result
+        return (reference, result)
     }
     func dictionary(_ value: T035PDFValue) throws -> [Data: T035PDFValue] {
         guard case .dictionary(let d) = try resolve(value) else { throw unsupported() }; return d
@@ -132,13 +185,15 @@ nonisolated final class T035PDFSyntax {
     func object(_ ref: T035PDFReference) throws -> T035PDFValue {
         try safePoint()
         if let value = parsed[ref] { return value }
-        guard loading.insert(ref).inserted, let start = offsets[ref], let end = ends[ref] else { throw unsupported() }
+        guard streamExtents == nil || loading.count < 32,
+              loading.insert(ref).inserted, let start = offsets[ref], let end = ends[ref] else { throw unsupported() }
         defer { loading.remove(ref) }
         var c = Cursor(owner: self, position: start, limit: end)
         guard let digit = c.peek, (48...57).contains(digit) else { throw unsupported() }
         guard try c.unsigned() == ref.object, try c.unsigned() == ref.generation else { throw unsupported() }
         try c.expect("obj")
         var value = try c.value(depth: 0)
+        var extent: Range<Int>?
         try c.space()
         if c.starts("stream") {
             guard case .dictionary(let d) = value, let rawLength = d[key("Length")],
@@ -148,7 +203,9 @@ nonisolated final class T035PDFSyntax {
             if c.peek == 13 { c.position += 1; if c.peek == 10 { c.position += 1 } }
             else if c.peek == 10 { c.position += 1 } else { throw unsupported() }
             guard length <= c.limit - c.position else { throw unsupported() }
-            let data = Data(bytes[c.position..<(c.position + length)]); c.position += length
+            let range = c.position..<(c.position + length)
+            let data = streamExtents == nil ? Data(bytes[range]) : Data()
+            extent = range; c.position += length
             // Only a PDF line delimiter may separate the payload and endstream.
             if c.peek == 13 { c.position += 1; if c.peek == 10 { c.position += 1 } }
             else if c.peek == 10 { c.position += 1 }
@@ -157,6 +214,7 @@ nonisolated final class T035PDFSyntax {
         }
         try c.expect("endobj"); try c.space()
         guard c.position == end else { throw unsupported() }
+        if let extent { streamExtents?[ref] = extent }
         parsed[ref] = value; return value
     }
 
@@ -372,6 +430,194 @@ nonisolated final class T035PDFSyntax {
                 guard result.count <= 16 * 1024 * 1024 else { throw OperationError(code: .resourceLimit) }
             }
             throw owner.unsupported()
+        }
+    }
+}
+
+extension T035PDFSyntax {
+    nonisolated struct SelectedContentLimits {
+        var encodedPerPage = 2 * 1024 * 1024
+        var decodedPerPage = 2 * 1024 * 1024
+        var totalEncoded = 8 * 1024 * 1024
+        var totalDecoded = 8 * 1024 * 1024
+    }
+
+    nonisolated final class SelectedContentReader {
+        private struct Interruption: Error {
+            let underlying: any Error
+        }
+
+        private struct Stream {
+            let extent: Range<Int>
+            let flate: Bool
+            let lengthOnly: Bool
+        }
+
+        private struct Content {
+            let encoded: Int
+            let bytes: Data
+        }
+
+        private let syntax: T035PDFSyntax
+        private let pages: [T035PDFReference]
+        private let limits: SelectedContentLimits
+        private let check: () throws -> Void
+        private var encodedRemaining: Int
+        private var decodedRemaining: Int
+        private var cache: [Int: Content] = [:]
+
+        private init(syntax: T035PDFSyntax, pages: [T035PDFReference], limits: SelectedContentLimits,
+                     check: @escaping () throws -> Void) {
+            self.syntax = syntax; self.pages = pages; self.limits = limits; self.check = check
+            encodedRemaining = limits.totalEncoded; decodedRemaining = limits.totalDecoded
+        }
+
+        static func withReader<Result>(_ data: Data, expectedPageCount: Int, limits: SelectedContentLimits,
+                                       check: () throws -> Void,
+                                       use: (SelectedContentReader?) throws -> Result) throws -> Result {
+            let maximum = SelectedContentLimits()
+            guard (0...maximum.encodedPerPage).contains(limits.encodedPerPage),
+                  (0...maximum.decodedPerPage).contains(limits.decodedPerPage),
+                  (0...maximum.totalEncoded).contains(limits.totalEncoded),
+                  (0...maximum.totalDecoded).contains(limits.totalDecoded) else {
+                throw OperationError(code: .resourceLimit)
+            }
+            return try withoutActuallyEscaping(check) { scopedCheck in
+                let safePoint: () throws -> Void = {
+                    do { try scopedCheck() } catch { throw Interruption(underlying: error) }
+                }
+                do {
+                    let reader: SelectedContentReader?
+                    do {
+                        try safePoint()
+                        let syntax = try T035PDFSyntax(data, captureStreamExtents: true, safePoint: safePoint)
+                        let pages = try syntax.pageReferences()
+                        guard pages.count == expectedPageCount else { throw syntax.unsupported() }
+                        reader = SelectedContentReader(syntax: syntax, pages: pages, limits: limits, check: safePoint)
+                    } catch {
+                        guard Self.isUnsupported(error) else { throw error }
+                        reader = nil
+                    }
+                    return try use(reader)
+                } catch let interruption as Interruption {
+                    throw interruption.underlying
+                }
+            }
+        }
+
+        func admittedContent(pageOrdinal: Int) -> Data? { cache[pageOrdinal]?.bytes }
+
+        func content(pageOrdinal: Int) throws -> Data? {
+            try check()
+            do {
+                if let cached = cache[pageOrdinal] {
+                    try charge(encoded: cached.encoded, decoded: cached.bytes.count)
+                    return cached.bytes
+                }
+                let streams = try streams(pageOrdinal: pageOrdinal).items
+                let encoded = streams.reduce(0) { $0 + $1.extent.count }
+                try charge(encoded: encoded, decoded: 0)
+                let decodedLimit = min(limits.decodedPerPage, decodedRemaining)
+                var output = Data()
+                for stream in streams {
+                    try check()
+                    let remaining = decodedLimit - output.count - 1
+                    guard remaining >= 0, stream.flate || stream.extent.count <= remaining else {
+                        throw OperationError(code: .resourceLimit)
+                    }
+                    let raw = Data(syntax.bytes[stream.extent])
+                    let payload = stream.flate ? try T035Flate.decode(raw, limit: remaining, safePoint: check) : raw
+                    try check()
+                    output.append(payload)
+                    output.append(10)
+                }
+                decodedRemaining -= output.count
+                cache[pageOrdinal] = Content(encoded: encoded, bytes: output)
+                return output
+            } catch {
+                if Self.isUnsupported(error) { return nil }
+                throw error
+            }
+        }
+
+        func reserveNativeRawContent(pageOrdinals: [Int], matchesNativeLength: (Int, Int) -> Bool) throws -> Bool {
+            guard pageOrdinals.count <= 64 else { return false }
+            var bytes = 0
+            for ordinal in pageOrdinals {
+                try check()
+                let streams: (single: Bool, items: [Stream])
+                do { streams = try self.streams(pageOrdinal: ordinal) } catch {
+                    if Self.isUnsupported(error) { return false }
+                    throw error
+                }
+                guard streams.single, let stream = streams.items.first, stream.lengthOnly,
+                      (1...(128 * 1024)).contains(stream.extent.count),
+                      matchesNativeLength(ordinal, stream.extent.count) else { return false }
+                let count = stream.extent.count
+                guard count <= limits.encodedPerPage, count <= limits.decodedPerPage else {
+                    throw OperationError(code: .resourceLimit)
+                }
+                bytes += count
+            }
+            guard bytes <= encodedRemaining, bytes <= decodedRemaining else {
+                throw OperationError(code: .resourceLimit)
+            }
+            encodedRemaining -= bytes; decodedRemaining -= bytes
+            return true
+        }
+
+        private func charge(encoded: Int, decoded: Int) throws {
+            guard encoded <= limits.encodedPerPage, encoded <= encodedRemaining,
+                  decoded <= limits.decodedPerPage, decoded <= decodedRemaining else {
+                throw OperationError(code: .resourceLimit)
+            }
+            encodedRemaining -= encoded; decodedRemaining -= decoded
+        }
+
+        private func streams(pageOrdinal: Int) throws -> (single: Bool, items: [Stream]) {
+            guard pages.indices.contains(pageOrdinal) else { throw syntax.unsupported() }
+            let page = try syntax.dictionary(.reference(pages[pageOrdinal]))
+            guard let contents = page[syntax.key("Contents")] else { return (false, []) }
+            let single: Bool, entries: [T035PDFValue]
+            switch try syntax.resolve(contents) {
+            case .stream: single = true; entries = [contents]
+            case .array(let items):
+                guard items.count <= 32 else { throw OperationError(code: .resourceLimit) }
+                single = false; entries = items
+            default: throw syntax.unsupported()
+            }
+            let allowed = Set(["Length", "Filter", "DecodeParms"].map(syntax.key))
+            return (single, try entries.map { item in
+                try check()
+                let (reference, value) = try syntax.resolvedObject(item)
+                guard let reference, let extent = syntax.streamExtents?[reference],
+                      case .stream(let dictionary, _) = value, dictionary.keys.allSatisfy(allowed.contains) else {
+                    throw syntax.unsupported()
+                }
+                let filter = try dictionary[syntax.key("Filter")].map(syntax.resolve)
+                let parameters = try dictionary[syntax.key("DecodeParms")].map(syntax.resolve)
+                let flate: Bool
+                switch filter {
+                case nil, .some(.null): flate = false
+                case .some(.name(let name)) where name == syntax.key("FlateDecode"): flate = true
+                case .some(.array(let filters)) where filters.count == 1:
+                    guard try syntax.resolve(filters[0]) == .name(syntax.key("FlateDecode")) else {
+                        throw syntax.unsupported()
+                    }
+                    flate = true
+                default: throw syntax.unsupported()
+                }
+                if let parameters, parameters != .null {
+                    guard flate, case .array(let items) = parameters, items.count == 1,
+                          try syntax.resolve(items[0]) == .null else { throw syntax.unsupported() }
+                }
+                return Stream(extent: extent, flate: flate, lengthOnly: dictionary.count == 1)
+            })
+        }
+
+        private static func isUnsupported(_ error: any Error) -> Bool {
+            guard let error = error as? OperationError else { return false }
+            return error.code == .unsupportedContent || error.code == .invalidPDF
         }
     }
 }

@@ -30,6 +30,8 @@ nonisolated struct OutputPublicationRequest: Sendable {
     let destination: FileAccessSelection
     let artifact: OutputVerifiedFileArtifact
     let intent: OutputPublicationIntent
+    var reportCleanupWarning = false
+    var htmlTarget: OutputHTMLTarget? = nil
 }
 
 nonisolated struct OutputPublicationReceipt: Sendable, Equatable {
@@ -38,6 +40,7 @@ nonisolated struct OutputPublicationReceipt: Sendable, Equatable {
     let byteCount: Int64
     // Legacy receipt compatibility; always nil for new-copy saves.
     let backupURL: URL?
+    var cleanupWarning: OperationErrorCode? = nil
 }
 
 /// One app-side new-copy save at a time, including across every suspension.
@@ -58,56 +61,134 @@ actor OutputPublisher {
         self.ioObserver = ioObserver; self.diagnostics = diagnostics
     }
 
+    private nonisolated struct Source: Sendable {
+        let selection: FileAccessSelection
+        let expected: FileAccessFingerprint
+    }
+
     func publish(_ request: OutputPublicationRequest) async throws -> OutputPublicationReceipt {
+        try await publish(transactionID: request.transactionID, destination: request.destination,
+            artifact: request.artifact, intent: request.intent,
+            source: Source(selection: request.source, expected: request.expectedSource),
+            reportCleanupWarning: request.reportCleanupWarning, htmlTarget: request.htmlTarget)
+    }
+
+    func prepareHTMLFolder(_ selection: FileAccessSelection, operationID: UUID) async throws -> OutputHTMLFolder {
+        guard !busy else { throw OperationError(code: .resourceLimit) }
+        busy = true
+        defer { busy = false }
+        var lease: FileAccessResolvedSelection?
+        let result: Result<OutputHTMLFolder, any Error>
+        do {
+            try Self.admit(.newCopy, destination: selection, source: nil)
+            let resolved = try await acquire(selection)
+            if scopeProvider.requiresSecurityScope { lease = resolved }
+            guard resolved.url.path == selection.selectedURL?.path, resolved.url.pathExtension.lowercased() == "html" else {
+                throw OperationError(code: .permissionDenied)
+            }
+            result = .success(try await files.prepareHTMLFolder(resolved.url, selectionID: selection.id))
+        } catch let failure as OutputHTMLPreparationFailure {
+            let mapped = Self.mapped(failure.underlying)
+            await emit(operationID, mapped.code)
+            result = .failure(OutputHTMLPreparationFailure(name: failure.name, underlying: mapped,
+                possiblyRetainedFolderName: failure.possiblyRetainedFolderName))
+        } catch {
+            let mapped = Self.mapped(error)
+            await emit(operationID, mapped.code)
+            result = .failure(mapped)
+        }
+        if let lease { await scopeProvider.stopAccessing(lease) }
+        return try result.get()
+    }
+
+    func publishCreated(transactionID: UUID, destination: FileAccessSelection,
+                        artifact: OutputVerifiedFileArtifact) async throws -> OutputPublicationReceipt {
+        try await publish(transactionID: transactionID, destination: destination, artifact: artifact,
+            intent: .newCopy, source: nil)
+    }
+
+    private func publish(transactionID: UUID, destination: FileAccessSelection, artifact: OutputVerifiedFileArtifact,
+                         intent: OutputPublicationIntent, source: Source?,
+                         reportCleanupWarning: Bool = false, htmlTarget: OutputHTMLTarget? = nil) async throws -> OutputPublicationReceipt {
         guard !busy else {
-            await emit(request.transactionID, .resourceLimit)
+            await emit(transactionID, .resourceLimit)
             throw OperationError(code: .resourceLimit)
         }
         busy = true
         defer { busy = false }
         var leases: [FileAccessResolvedSelection] = []
         let result: Result<OutputPublicationReceipt, OperationError>
-        do { result = .success(try await perform(request, leases: &leases)) }
-        catch { result = .failure(Self.mapped(error)) }
+        do {
+            result = .success(try await perform(transactionID: transactionID, selection: destination,
+                artifact: artifact, intent: intent, source: source, reportCleanupWarning: reportCleanupWarning,
+                htmlTarget: htmlTarget, leases: &leases))
+        } catch { result = .failure(Self.mapped(error)) }
         for lease in leases.reversed() { await scopeProvider.stopAccessing(lease) }
-        if case .failure(let failure) = result { await emit(request.transactionID, failure.code) }
+        if case .failure(let failure) = result { await emit(transactionID, failure.code) }
+        if case .success(let receipt) = result, let warning = receipt.cleanupWarning { await emit(transactionID, warning) }
         return try result.get()
     }
 
-    private func perform(_ request: OutputPublicationRequest,
-                         leases: inout [FileAccessResolvedSelection]) async throws -> OutputPublicationReceipt {
-        try Self.admit(request) // Reject legacy replacement BEFORE any access or write.
-        // Retain the accepted selected-source admission and its 512 MiB bound.
-        let observed = try await grants.readSnapshot(for: request.source, operationID: request.transactionID).fingerprint
-        guard observed == request.expectedSource else { throw OperationError(code: .sourceChanged) }
-        let source = try await acquire(request.source)
-        if scopeProvider.requiresSecurityScope { leases.append(source) }
-        let destination = try await acquire(request.destination)
+    private func perform(transactionID: UUID, selection: FileAccessSelection, artifact: OutputVerifiedFileArtifact,
+                         intent: OutputPublicationIntent, source: Source?, reportCleanupWarning: Bool,
+                         htmlTarget: OutputHTMLTarget?, leases: inout [FileAccessResolvedSelection]) async throws -> OutputPublicationReceipt {
+        try Self.admit(intent, destination: selection, source: source)
+        let sourceURL: URL?
+        if let source {
+            // Retain the accepted selected-source admission and its 512 MiB bound.
+            let observed = try await grants.readSnapshot(for: source.selection, operationID: transactionID).fingerprint
+            guard observed == source.expected else { throw OperationError(code: .sourceChanged) }
+            let resolved = try await acquire(source.selection)
+            if scopeProvider.requiresSecurityScope { leases.append(resolved) }
+            sourceURL = resolved.url
+        } else {
+            sourceURL = nil
+        }
+        let destination = try await acquire(selection)
         if scopeProvider.requiresSecurityScope { leases.append(destination) }
+        let htmlDestination: (URL, OutputPublicationDirectory)?
+        if let htmlTarget {
+            guard source != nil else { throw OperationError(code: .permissionDenied) }
+            htmlDestination = try await files.htmlDestination(htmlTarget, selected: destination.url, selectionID: selection.id)
+        } else {
+            htmlDestination = nil
+        }
+        let outputURL = htmlDestination?.0 ?? destination.url
+        let directory = htmlDestination?.1
         var stage: OutputPublicationStage?
         var committed = false
         do {
-            try await checkpoint(.beforeSourceRead, request.transactionID)
-            try await files.validateSource(source.url, expected: request.expectedSource)
-            try await files.validateDestination(destination.url, source: source.url)
-            try await checkpoint(.beforeStageWrite, request.transactionID)
-            let ready = try await files.stage(request.artifact, destination: destination.url)
+            if let source, let sourceURL {
+                try await checkpoint(.beforeSourceRead, transactionID)
+                try await files.validateSource(sourceURL, expected: source.expected)
+            }
+            try await files.validateDestination(outputURL, source: sourceURL, directory: directory)
+            try await checkpoint(.beforeStageWrite, transactionID)
+            let ready = try await files.stage(artifact, destination: outputURL, directory: directory)
             stage = ready
-            try await checkpoint(.afterStageWrite, request.transactionID)
-            try await checkpoint(.beforeAtomicPublish, request.transactionID)
+            try await checkpoint(.afterStageWrite, transactionID)
+            try await checkpoint(.beforeAtomicPublish, transactionID)
             // Native lane rechecks source, candidate and collision inside coordination.
             // This returns ONLY after rename + both directory barriers + FD closes.
-            try await files.commit(ready, source: source.url, expectedSource: request.expectedSource,
-                                   destination: destination.url)
+            if let source, let sourceURL {
+                try await files.commit(ready, source: sourceURL, expectedSource: source.expected,
+                                       destination: outputURL, directory: directory, htmlFolder: htmlTarget?.folder)
+            } else {
+                try await files.commitCreated(ready, destination: destination.url)
+            }
             committed = true
             // Cancellation after durable publication cannot undo an actual copy.
-            try await observeCommitted(.afterAtomicPublishBeforeReceipt, request.transactionID)
-            try await observeCommitted(.beforeDestinationReadback, request.transactionID)
-            try await files.verifyPublished(destination.url, expected: ready.fingerprint)
-            try await files.removeStage(ready)
+            try await observeCommitted(.afterAtomicPublishBeforeReceipt, transactionID)
+            try await observeCommitted(.beforeDestinationReadback, transactionID)
+            try await files.verifyPublished(outputURL, expected: ready.fingerprint, directory: directory,
+                                            htmlFolder: htmlTarget?.folder)
+            var cleanupWarning: OperationErrorCode?
+            do { try await files.removeStage(ready) }
+            catch where reportCleanupWarning { cleanupWarning = .recoveryRequired }
             stage = nil
-            return OutputPublicationReceipt(transactionID: request.transactionID,
-                outputSHA256: ready.fingerprint.sha256, byteCount: ready.fingerprint.byteCount, backupURL: nil)
+            return OutputPublicationReceipt(transactionID: transactionID,
+                outputSHA256: ready.fingerprint.sha256, byteCount: ready.fingerprint.byteCount, backupURL: nil,
+                cleanupWarning: cleanupWarning)
         } catch {
             // Only the current call's owned temp is removed, never the input artifact
             // or a selected user file. Cleanup and close failures remain uncertain.
@@ -150,16 +231,24 @@ actor OutputPublisher {
         catch { throw OperationError(code: .recoveryRequired) }
     }
 
-    private static func admit(_ request: OutputPublicationRequest) throws {
-        guard case .newCopy = request.intent else { throw OperationError(code: .unsupportedContent) }
-        guard request.source.role == .sourceRead, request.destination.role == .outputWrite,
-              request.source.id != request.destination.id,
-              (!request.source.bookmark.isEmpty || request.source.selectedURL != nil),
-              (!request.destination.bookmark.isEmpty || request.destination.selectedURL != nil) else {
+    private static func admit(_ intent: OutputPublicationIntent, destination: FileAccessSelection, source: Source?) throws {
+        guard case .newCopy = intent else { throw OperationError(code: .unsupportedContent) }
+        guard destination.role == .outputWrite,
+              !destination.bookmark.isEmpty || destination.selectedURL != nil else {
             throw OperationError(code: .permissionDenied)
         }
-        try FoundationValueAdmission.hash(request.expectedSource.sha256)
-        guard request.expectedSource.byteCount >= 0 else { throw OperationError(code: .sourceChanged) }
+        if let source {
+            guard source.selection.role == .sourceRead, source.selection.id != destination.id,
+                  !source.selection.bookmark.isEmpty || source.selection.selectedURL != nil else {
+                throw OperationError(code: .permissionDenied)
+            }
+            try FoundationValueAdmission.hash(source.expected.sha256)
+            guard source.expected.byteCount >= 0 else { throw OperationError(code: .sourceChanged) }
+        } else {
+            guard destination.bookmark.isEmpty, destination.selectedURL != nil else {
+                throw OperationError(code: .permissionDenied)
+            }
+        }
     }
 
     private func emit(_ id: UUID, _ code: OperationErrorCode) async {

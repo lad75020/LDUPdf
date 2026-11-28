@@ -18,6 +18,21 @@ nonisolated enum SessionPersistencePhase: Sendable, Equatable {
     case snapshotDurableBeforeJournal
 }
 
+/// Only the host's verified stages enter this boundary; values do not grant access.
+nonisolated struct SessionRevisionMutation: Sendable {
+    let expectedSession: DocumentSession
+    let revision: DocumentRevision
+    let delta: EditDelta
+    let snapshotFile: PrivateRelativePath
+}
+
+nonisolated struct SessionPairCommit: Sendable {
+    let sessions: [DocumentSession]
+    /// The private commit is authoritative even if obsolete private staging could
+    /// not be removed. No rollback or external-output replay is implied.
+    let cleanupFailure: OperationError?
+}
+
 /// The application supplies one process-wide owner per private workspace. Independent
 /// stores support sequential restart, not concurrent writers to the same directory.
 /// T010 supplies admitted ingress; T012/T015 must bind inspections to authenticated
@@ -189,6 +204,83 @@ actor SessionStore {
         try checkWorkspaceBudget(next)
         let ticket = try await prepare(next, previous: prior, ingress: snapshotFile, revision: revision)
         return try await persist(ticket, journal: next, candidate: revision.revisionID)
+    }
+
+    /// One durable namespace exchange chooses both journals. The existing
+    /// per-session schema and immutable snapshots remain the authoritative data.
+    /// No sequential commit, compensation record or recovery journal is used.
+    func commitMove(_ transaction: MultiDocumentRevisionTransaction,
+                    mutations: [SessionRevisionMutation],
+                    validateSources: @MainActor @Sendable () async throws -> Void) async throws(OperationError) -> SessionPairCommit {
+        try transaction.validate()
+        guard transaction.outcome == .committed, mutations.count == 2,
+              transaction.documents.count == 2 else { throw OperationError(code: .revisionConflict) }
+        try await acquireMutation()
+        defer { releaseMutation() }
+        var prior: [SessionStoreJournal] = [], next: [SessionStoreJournal] = []
+        for (mutation, document) in zip(mutations, transaction.documents) {
+            let old = try admitted(document.sessionID)
+            guard old.session == mutation.expectedSession,
+                  old.session.currentRevisionID == document.baseRevisionID,
+                  old.session.sourceIdentity == document.sourceIdentity,
+                  old.session.pageIDs == document.beforePageIDs,
+                  mutation.revision.revisionID == document.newRevisionID,
+                  mutation.revision.pageManifest.pageIDs == document.afterPageIDs,
+                  mutation.revision.triggeringOperationID == transaction.transactionID,
+                  mutation.delta == document.delta else { throw OperationError(code: .revisionConflict) }
+            try SessionStoreJournal.checkRevision(mutation.revision)
+            try mutation.snapshotFile.validate()
+            try mutation.delta.validate(in: old.session, producing: mutation.revision)
+            let updated = SessionStoreJournal(session: Self.moving(old.session, to: mutation.revision,
+                catalog: old.session.revisions + [mutation.revision]),
+                undoRevisionIDs: old.undoRevisionIDs + [document.baseRevisionID], redoRevisionIDs: [])
+            try updated.validate()
+            prior.append(old); next.append(updated)
+        }
+        var total: Int64 = 0
+        let replaced = Set(next.map { $0.session.sessionID })
+        for record in records.values.filter({ !replaced.contains($0.session.sessionID) }) + next {
+            for revision in record.session.revisions {
+                guard total <= 8_589_934_592 - revision.byteCount else { throw OperationError(code: .resourceLimit) }
+                total += revision.byteCount
+            }
+        }
+        let ticket = try await io.preparePair(previous: prior, next: next, mutations: mutations)
+        do {
+            // Both complete private revisions are durable but neither is chosen.
+            // Existing fault/checkpoint hooks observe this real boundary.
+            if let checkpoint {
+                for mutation in mutations {
+                    try await checkpoint(.init(sessionID: mutation.expectedSession.sessionID,
+                        revisionID: mutation.revision.revisionID, phase: .snapshotDurableBeforeJournal))
+                }
+            }
+            try await io.validatePair(ticket)
+            // Grants and selected originals remain host-owned. Revalidate them
+            // after staging/checkpoint awaits, before the authority exchange.
+            try await validateSources()
+            try SessionStoreFailure.checkCancellation()
+            let cleanupFailure = try await io.finishPair(ticket)
+            // No cancellation check or await between the two in-memory admissions.
+            // The namespace exchange changes private inode bindings, including
+            // unchanged sessions. Retire all cached inspection capabilities.
+            for id in Array(records.keys) { invalidate(id); generations[id] = UUID() }
+            for record in next { admit(record) }
+            return SessionPairCommit(sessions: next.map(\.session), cleanupFailure: cleanupFailure)
+        } catch {
+            let failure = SessionStoreFailure.map(error)
+            do { try await io.abortPair(ticket) }
+            catch {
+                // An uncertain exchange invalidates every admitted record: the
+                // namespace contains all sessions, even though only two changed.
+                for id in Array(records.keys) { forget(id) }
+                throw OperationError(code: .recoveryRequired)
+            }
+            if failure.code == .recoveryRequired {
+                for id in Array(records.keys) { forget(id) }
+            }
+            throw failure
+        }
     }
 
     /// Only a certain, independently read-back publication receipt for this exact
@@ -554,6 +646,7 @@ private actor SessionStoreIO {
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private let rootURL: URL
     private var pending: [UUID: SessionStorePrepared] = [:]
+    private var pair: (UUID, SessionStorePairPrepared)?
 
     init(rootURL: URL) { self.rootURL = rootURL }
 
@@ -631,7 +724,7 @@ private actor SessionStoreIO {
     func prepare(_ next: SessionStoreJournal, previous: SessionStoreJournal?,
                  ingress path: PrivateRelativePath?, revision: DocumentRevision?)
         throws(OperationError) -> UUID {
-        guard pending.isEmpty else { throw OperationError(code: .revisionConflict) }
+        guard pending.isEmpty, pair == nil else { throw OperationError(code: .revisionConflict) }
         try SessionStoreFailure.checkCancellation()
         try next.validate()
         let data = try SessionStoreCodec.encode(next)
@@ -799,6 +892,200 @@ private actor SessionStoreIO {
         try cleanup(transaction)
     }
 
+    /// Stage a complete replacement of the existing authoritative namespace.
+    /// Copying immutable files (rather than linking them) retains nlink == 1 and
+    /// keeps the current ingress/descriptor and per-session schema rules intact.
+    func preparePair(previous: [SessionStoreJournal], next: [SessionStoreJournal],
+                     mutations: [SessionRevisionMutation]) throws(OperationError) -> UUID {
+        guard pending.isEmpty, pair == nil else { throw OperationError(code: .revisionConflict) }
+        let originals = try catalog()
+        for old in previous {
+            guard originals.contains(old) else { throw OperationError(code: .revisionConflict) }
+        }
+        var total: Int64 = 0
+        for old in originals {
+            let updated = next.first { $0.session.sessionID == old.session.sessionID } ?? old
+            for revision in updated.session.revisions {
+                guard total <= 8_589_934_592 - revision.byteCount else { throw OperationError(code: .resourceLimit) }
+                total += revision.byteCount
+            }
+        }
+        let root = try openRoot()
+        let sessions = try SessionStoreFD.directory(root, "sessions", missing: .recoveryRequired)
+        let name = ".move-stage-" + UUID().uuidString.lowercased()
+        let staged = try SessionStoreFD.createDirectory(root, name)
+        let prepared = SessionStorePairPrepared(root: root, original: sessions, staged: staged,
+            name: name, originals: originals, next: next)
+        do {
+            try prepared.own([name], file: staged, directory: true)
+            var metadata = 0
+            for old in originals {
+                try SessionStoreFailure.checkCancellation()
+                let id = old.session.sessionID, leaf = id.rawValue.uuidString.lowercased()
+                let original = try SessionStoreFD.directory(sessions, leaf, missing: .recoveryRequired)
+                let observed = try readRecord(id, directory: original)
+                guard observed.record == old else { throw OperationError(code: .revisionConflict) }
+                let updated = next.first { $0.session.sessionID == id } ?? old
+                let data: Data
+                if updated == old { data = observed.bytes }
+                else { data = try SessionStoreCodec.encode(updated) }
+                guard metadata <= 67_108_864 - data.count else { throw OperationError(code: .resourceLimit) }
+                metadata += data.count
+                let destination = try SessionStoreFD.createDirectory(staged, leaf)
+                try prepared.own([name, leaf], file: destination, directory: true)
+                let snapshots = try SessionStoreFD.createDirectory(destination, "snapshots")
+                try prepared.own([name, leaf, "snapshots"], file: snapshots, directory: true)
+                let oldSnapshots = try SessionStoreFD.directory(original, "snapshots", missing: .verificationFailed)
+                for revision in updated.session.revisions {
+                    let snapshotName = SessionStoreJournal.snapshotName(revision.revisionID)
+                    let output: SessionStoreFD
+                    if let change = mutations.first(where: { $0.expectedSession.sessionID == id && $0.revision == revision }) {
+                        let input = try ingress(change.snapshotFile, root: root)
+                        output = try SessionStoreFD.createFile(snapshots, snapshotName)
+                        try prepared.own([name, leaf, "snapshots", snapshotName], file: output, directory: false)
+                        try input.copy(to: output, revision: revision)
+                    } else {
+                        let input = try SessionStoreFD.regularFile(oldSnapshots, snapshotName, missing: .verificationFailed)
+                        // Clone immutable history with independent inodes. Never fall back
+                        // to rewriting the entire catalog on a non-cloning filesystem.
+                        guard Darwin.fclonefileat(input.raw, snapshots.raw, snapshotName, 0) == 0 else {
+                            throw SessionStoreFailure.posix(errno)
+                        }
+                        output = try SessionStoreFD.regularFile(snapshots, snapshotName, missing: .recoveryRequired)
+                        try prepared.own([name, leaf, "snapshots", snapshotName], file: output, directory: false)
+                    }
+                    try output.synchronize()
+                    try output.verify(revision, cancellable: true)
+                }
+                try snapshots.synchronize()
+                let journal = try SessionStoreFD.createFile(destination, "journal.json")
+                try prepared.own([name, leaf, "journal.json"], file: journal, directory: false)
+                try journal.writeAll(data)
+                try journal.synchronize()
+                try destination.synchronize()
+                let readback = try readRecord(id, directory: destination)
+                guard readback.record == updated, readback.bytes == data else { throw OperationError(code: .verificationFailed) }
+                try sessions.requireIdentity(leaf, file: original)
+            }
+            try staged.synchronize()
+            try root.synchronize()
+            let ticket = UUID()
+            pair = (ticket, prepared)
+            return ticket
+        } catch {
+            do { try cleanupPairStage(prepared) }
+            catch { throw OperationError(code: .recoveryRequired) }
+            throw SessionStoreFailure.map(error)
+        }
+    }
+
+    func validatePair(_ ticket: UUID) throws(OperationError) {
+        guard let (id, prepared) = pair, id == ticket else { throw OperationError(code: .recoveryRequired) }
+        try SessionStoreFailure.checkCancellation()
+        let root = try openRoot()
+        try root.requireSame(as: prepared.root)
+        try root.requireIdentity("sessions", file: prepared.original)
+        try root.requireIdentity(prepared.name, file: prepared.staged)
+        // Exact old catalog and exact staged catalog are checked immediately
+        // before the sole authority mutation, including all immutable bytes.
+        guard try catalog() == prepared.originals else { throw OperationError(code: .revisionConflict) }
+        let expectedNames = Set(prepared.originals.map { $0.session.sessionID.rawValue.uuidString.lowercased() })
+        guard Set(try prepared.staged.names(limit: 256)) == expectedNames else { throw OperationError(code: .recoveryRequired) }
+        for old in prepared.originals {
+            let expected = prepared.next.first { $0.session.sessionID == old.session.sessionID } ?? old
+            guard try load(old.session.sessionID, sessions: prepared.staged) == expected else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
+    }
+
+    func finishPair(_ ticket: UUID) throws(OperationError) -> OperationError? {
+        guard let (id, prepared) = pair, id == ticket else { throw OperationError(code: .recoveryRequired) }
+        let root = try openRoot()
+        try root.requireSame(as: prepared.root)
+        try root.requireIdentity("sessions", file: prepared.original)
+        try root.requireIdentity(prepared.name, file: prepared.staged)
+        try SessionStoreFailure.checkCancellation()
+        let result = Darwin.renameatx_np(root.raw, prepared.name, root.raw, "sessions", UInt32(RENAME_SWAP))
+        if result != 0 {
+            let failure = SessionStoreFailure.posix(errno)
+            do { try root.requireIdentity("sessions", file: prepared.staged) }
+            catch {
+                do {
+                    try root.requireIdentity("sessions", file: prepared.original)
+                    try root.requireIdentity(prepared.name, file: prepared.staged)
+                } catch {
+                    prepared.exchanged = true // uncertain: never delete or compensate
+                    throw OperationError(code: .recoveryRequired)
+                }
+                throw failure
+            }
+        }
+        prepared.exchanged = true
+        // No cancellation checks after the authority exchange.
+        try root.synchronize()
+        try root.requireIdentity("sessions", file: prepared.staged)
+        for old in prepared.originals {
+            let expected = prepared.next.first { $0.session.sessionID == old.session.sessionID } ?? old
+            let directory = try SessionStoreFD.directory(prepared.staged,
+                old.session.sessionID.rawValue.uuidString.lowercased(), missing: .recoveryRequired)
+            guard try readRecord(old.session.sessionID, directory: directory, cancellable: false).record == expected else {
+                throw OperationError(code: .recoveryRequired)
+            }
+        }
+        try openRoot().requireSame(as: prepared.root)
+        try root.requireIdentity("sessions", file: prepared.staged)
+        pair = nil
+        // The exchanged-out namespace is obsolete PRIVATE staging. A cleanup
+        // fault cannot undo the already durable, independently read-back commit.
+        do { try removeObsoletePair(prepared); return nil }
+        catch { return OperationError(code: .recoveryRequired) }
+    }
+
+    func abortPair(_ ticket: UUID) throws(OperationError) {
+        guard let (id, prepared) = pair, id == ticket else { throw OperationError(code: .recoveryRequired) }
+        pair = nil
+        guard !prepared.exchanged else { throw OperationError(code: .recoveryRequired) }
+        try cleanupPairStage(prepared)
+    }
+
+    private func cleanupPairStage(_ prepared: SessionStorePairPrepared) throws(OperationError) {
+        try prepared.root.requireIdentity(prepared.name, file: prepared.staged)
+        for owned in prepared.owned.reversed() {
+            var parent = prepared.root
+            for component in owned.path.dropLast() { parent = try SessionStoreFD.directory(parent, component) }
+            guard let name = owned.path.last else { throw OperationError(code: .recoveryRequired) }
+            let file: SessionStoreFD
+            if owned.directory { file = try SessionStoreFD.directory(parent, name) }
+            else { file = try SessionStoreFD.regularFile(parent, name, missing: .recoveryRequired) }
+            let status = try file.status()
+            guard status.st_dev == owned.device, status.st_ino == owned.inode else { throw OperationError(code: .recoveryRequired) }
+            try parent.removeOwned(name, file: file, directory: owned.directory)
+        }
+    }
+
+    private func removeObsoletePair(_ prepared: SessionStorePairPrepared) throws(OperationError) {
+        try prepared.root.requireIdentity(prepared.name, file: prepared.original)
+        for record in prepared.originals {
+            let name = record.session.sessionID.rawValue.uuidString.lowercased()
+            let directory = try SessionStoreFD.directory(prepared.original, name)
+            guard try readRecord(record.session.sessionID, directory: directory, cancellable: false).record == record else {
+                throw OperationError(code: .recoveryRequired)
+            }
+            let snapshots = try SessionStoreFD.directory(directory, "snapshots")
+            for revision in record.session.revisions {
+                let leaf = SessionStoreJournal.snapshotName(revision.revisionID)
+                let file = try SessionStoreFD.regularFile(snapshots, leaf, missing: .recoveryRequired)
+                try snapshots.removeOwned(leaf, file: file)
+            }
+            try directory.removeOwned("snapshots", file: snapshots, directory: true)
+            let journal = try SessionStoreFD.regularFile(directory, "journal.json", missing: .recoveryRequired)
+            try directory.removeOwned("journal.json", file: journal)
+            try prepared.original.removeOwned(name, file: directory, directory: true)
+        }
+        try prepared.root.removeOwned(prepared.name, file: prepared.original, directory: true)
+    }
+
     private func openRoot() throws(OperationError) -> SessionStoreFD {
         guard rootURL.isFileURL, rootURL.host == nil || rootURL.host == "" || rootURL.host == "localhost" else {
             throw OperationError(code: .unsupportedContent)
@@ -929,6 +1216,34 @@ private nonisolated final class SessionStorePrepared {
         self.journal = journal
         self.bytes = bytes
         self.previous = previous
+    }
+}
+
+/// Confined to SessionStoreIO. Inode witnesses bound pre-commit cleanup without
+/// retaining a descriptor for every snapshot in the bounded workspace catalog.
+private nonisolated final class SessionStorePairPrepared {
+    struct Owned {
+        let path: [String]
+        let device: dev_t
+        let inode: ino_t
+        let directory: Bool
+    }
+    let root: SessionStoreFD
+    let original: SessionStoreFD
+    let staged: SessionStoreFD
+    let name: String
+    let originals: [SessionStoreJournal]
+    let next: [SessionStoreJournal]
+    var owned: [Owned] = []
+    var exchanged = false
+    init(root: SessionStoreFD, original: SessionStoreFD, staged: SessionStoreFD, name: String,
+         originals: [SessionStoreJournal], next: [SessionStoreJournal]) {
+        self.root = root; self.original = original; self.staged = staged; self.name = name
+        self.originals = originals; self.next = next
+    }
+    func own(_ path: [String], file: SessionStoreFD, directory: Bool) throws(OperationError) {
+        let status = try file.status()
+        owned.append(.init(path: path, device: status.st_dev, inode: status.st_ino, directory: directory))
     }
 }
 

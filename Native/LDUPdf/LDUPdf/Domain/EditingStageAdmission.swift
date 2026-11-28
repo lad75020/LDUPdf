@@ -167,7 +167,7 @@ extension FoundationStageReply {
     /// Shared with the kernel AFTER it has the actual bounded write receipt.
     /// Full validate(for:) separately requires real descriptor-close/drain proof.
     nonisolated func validateEditingPayload(for request: FoundationStageRequest) throws {
-        guard pageTransform == nil, comparison == nil, (request.phase == .presentationInspect || importedPresentations == nil),
+        guard reviewComments == nil, pageTransform == nil, comparison == nil, (request.phase == .presentationInspect || importedPresentations == nil),
               request.phase.isEditingStage, readerQuery == nil, readerBookmarks == nil,
               readerDescription == nil, readerRender == nil else { throw OperationError(code: .verificationFailed) }
         #if DEBUG

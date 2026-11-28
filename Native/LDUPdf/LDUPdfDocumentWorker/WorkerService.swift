@@ -21,6 +21,9 @@ nonisolated final class WorkerService: Sendable {
         foundation.execute(bytes, credential: credential, sources: sources, stages: stages, reply: reply)
     }
 
+    func cancelT101Stage(_ operationID: String) -> Bool { foundation.cancelT101Stage(operationID) }
+    func readT101OCRProgress(_ operationID: String) -> Data { foundation.readT101OCRProgress(operationID) }
+
     func execute(_ request: Data, sources: [FileHandle], stages: [FileHandle], reply: @escaping @Sendable (Data) -> Void) {
         // Legacy v1 stays refusal-only. The closed v2 foundation selector owns
         // actual inspection/preflight/staging; admission here grants none of it.

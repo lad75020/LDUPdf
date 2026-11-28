@@ -7,6 +7,8 @@ import Synchronization
 nonisolated final class FoundationStageService: Sendable {
     private nonisolated struct State {
         var abandoned = false; var job: FoundationStageJob?
+        var started = false
+        var earlyCancellation: UUID?
         #if DEBUG
         var armed: (UUID, FoundationQualificationMode)?
         var lastProbe: FoundationStageProbe?
@@ -35,9 +37,9 @@ nonisolated final class FoundationStageService: Sendable {
         }
         #endif
         #if DEBUG
-        let kind = probe.mode?.operationKind(phase: request.phase) ?? .standard
+        let kind = probe.mode?.operationKind(phase: request.phase) ?? request.productionOperationKind
         #else
-        let kind = FoundationOperationKind.standard
+        let kind = request.productionOperationKind
         #endif
         let job = FoundationStageJob(request: request, kind: kind, credential: credential, sources: sources, stages: stages, readerQueries: Self.readerQueries,
             complete: { [self] token, bytes in
@@ -47,12 +49,35 @@ nonisolated final class FoundationStageService: Sendable {
         #if DEBUG
         job.probe = probe
         #endif
-        let admitted = state.withLock { s in
-            guard !s.abandoned, s.job == nil, NativeExecutionLane.reserve(job.token) else { return false }
-            s.job = job; return true
+        let admission = state.withLock { s -> (admitted: Bool, cancelled: Bool) in
+            guard !s.abandoned, s.job == nil, NativeExecutionLane.reserve(job.token) else { return (false, false) }
+            let cancelled = s.earlyCancellation.map(job.ownsT101Stage) ?? false
+            s.started = true; s.earlyCancellation = nil; s.job = job
+            return (true, cancelled)
         }
-        if admitted { job.start() } else { job.refuse() }
+        if admission.admitted {
+            if admission.cancelled { job.cancel() }
+            job.start()
+        } else { job.refuse() }
     }
+    func cancelT101Stage(_ operationID: String) -> Bool {
+        guard let id = UUID(uuidString: operationID) else { return false }
+        let target = state.withLock { s -> (FoundationStageJob?, Bool) in
+            guard !s.abandoned else { return (nil, false) }
+            if let job = s.job { return job.ownsT101Stage(id) ? (job, true) : (nil, false) }
+            guard !s.started, s.earlyCancellation == nil || s.earlyCancellation == id else { return (nil, false) }
+            s.earlyCancellation = id
+            return (nil, true)
+        }
+        target.0?.cancel()
+        return target.1
+    }
+    func readT101OCRProgress(_ operationID: String) -> Data {
+        guard let id = UUID(uuidString: operationID), let job = state.withLock({ $0.job }),
+              let progress = job.ocrProgress(for: id) else { return Data() }
+        return (try? JSONEncoder().encode(progress)) ?? Data()
+    }
+
     func abandon() {
         let job = state.withLock { s in s.abandoned = true; return s.job }
         job?.cancel()
@@ -90,7 +115,11 @@ nonisolated final class FoundationStageService: Sendable {
 
 private nonisolated struct FoundationStageProduct {
     let bytes: Data?
-    let inspection: FoundationStageInspection
+    let inspection: FoundationStageInspection?
+    var pdfCreation: PDFCreationStageResult? = nil
+    var conversion: T101StageResult? = nil
+    var reviewComments: ReviewCommentListResult? = nil
+    var formInventory: FormInventory? = nil
     var readerQuery: ReaderQueryResult? = nil
     var readerBookmarks: [ReaderBookmark]? = nil
     var readerDescription: ReaderDocumentDescription? = nil
@@ -119,6 +148,7 @@ private nonisolated final class FoundationStageJob: Sendable {
         var cancelled = false; var cleaned = false
         var deadline: FoundationOperationDeadline?
         var watchdog: (any DispatchSourceTimer)?
+        var ocrProgress: T101OCRProgress?
     }
     private let state = Mutex(State())
     init(request: FoundationStageRequest, kind: FoundationOperationKind, credential: Data?, sources: [FileHandle], stages: [FileHandle], readerQueries: ReaderQueryService,
@@ -155,6 +185,14 @@ private nonisolated final class FoundationStageJob: Sendable {
         probe?.cancel()
         #endif
     }
+    func ownsT101Stage(_ id: UUID) -> Bool {
+        request.usesT101Cancellation && request.transport.operation.operationID == id
+    }
+    func ocrProgress(for operationID: UUID) -> T101OCRProgress? {
+        guard request.phase == .ocrApply, request.transport.operation.operationID == operationID else { return nil }
+        return state.withLock { $0.ocrProgress }
+    }
+
     /// Replacing the operation-owned timer also retires its ticket. Cancelling
     /// a DispatchSource alone cannot retract a callback already on its queue.
     private func installWatchdog(_ s: inout State) {
@@ -217,24 +255,22 @@ private nonisolated final class FoundationStageJob: Sendable {
                 return
             }
             guard sources.count == request.transport.sources.count,
-                  (request.phase == .pageTransform || sources.count == 1),
+                  (request.phase == .pageTransform || request.phase == .pdfCreation || sources.count == 1),
                   stages.count == (request.phase.requiresStage ? 1 : 0) else {
                 throw OperationError(code: .verificationFailed)
             }
-            let before: ReceiverCapabilities.Stamp
             let sourceBaselines: [ReceiverCapabilities.Stamp]
             if request.phase.requiresStage {
                 let admission = try ReceiverCapabilities.admit(request.transport, sources: sources, stages: stages)
-                sourceBaselines = admission.0; before = admission.0[0]; stageBaseline = admission.1
+                sourceBaselines = admission.0; stageBaseline = admission.1
             } else {
-                before = try ReceiverCapabilities.stamp(sources[0])
+                let before = try ReceiverCapabilities.stamp(sources[0])
                 guard before.links == 1, before.identity == request.transport.sources[0].identity.resourceIdentifier,
                       before.size == request.transport.sources[0].byteCount else { throw OperationError(code: .sourceChanged) }
                 sourceBaselines = [before]
             }
-            let (bytes, _) = try ReceiverCapabilities.read(sources[0], expected: request.transport.sources[0], baseline: before, safePoint: safePoint)
-            var capturedInputs = [bytes]
-            for index in sources.indices.dropFirst() {
+            var capturedInputs: [Data] = []
+            for index in sources.indices {
                 capturedInputs.append(try ReceiverCapabilities.read(sources[index], expected: request.transport.sources[index],
                     baseline: sourceBaselines[index], safePoint: safePoint).0)
             }
@@ -247,6 +283,33 @@ private nonisolated final class FoundationStageJob: Sendable {
             let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if request.phase == .pdfCreation {
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    let (output, verification) = try PDFCreationWorker.render(request, inputs: capturedInputs, safePoint: safePoint)
+                    var product = FoundationStageProduct(bytes: output, inspection: nil)
+                    product.pdfCreation = verification
+                    return product
+                }
+                guard let bytes = capturedInputs.first else { throw OperationError(code: .verificationFailed) }
+                if request.phase.isConversionStage {
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    if request.phase == .ocrApply {
+                        let inspection = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                        let source = request.transport.sources[0]
+                        let operation = request.transport.operation
+                        try PermissionAuthorizer.authorize(.copy, request: operation, source: source, inspection: inspection.policy)
+                        try PermissionAuthorizer.authorize(.edit, request: operation, source: source, inspection: inspection.policy,
+                            consent: request.conversion?.ocrSignatureApproval?.consent.ephemeral)
+                    }
+                    let (output, result) = try request.phase == .conversionExport
+                        ? ConversionExportWorker.run(request, bytes: bytes, safePoint: safePoint)
+                        : OCRWorker.run(request, bytes: bytes, safePoint: safePoint, report: { progress in
+                            self.state.withLock { $0.ocrProgress = progress }
+                        })
+                    var product = FoundationStageProduct(bytes: output, inspection: nil)
+                    product.conversion = result
+                    return product
+                }
                 if request.phase == .pageTransform {
                     let transformed = try PageTransformService.execute(request, capturedInputs: capturedInputs,
                         credential: secret, safePoint: safePoint)
@@ -254,6 +317,44 @@ private nonisolated final class FoundationStageJob: Sendable {
                     var product = FoundationStageProduct(bytes: first.bytes, inspection: transformed.inspection)
                     product.pageTransform = transformed.result
                     return product
+                }
+                if request.phase.isFormStage {
+                    switch request.transport.operation.command {
+                    case .forms(.inventory):
+                        let inventory = try FormService.inventory(bytes, revision: request.replyCorrelation,
+                            manifest: request.manifest, safePoint: safePoint)
+                        let inspection = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                        var product = FoundationStageProduct(bytes: nil, inspection: inspection)
+                        product.formInventory = inventory
+                        return product
+                    case .forms(.setValue(let change)):
+                        let inspection = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                        guard !inspection.certificationPermissions.contains(1) else { throw OperationError(code: .permissionDenied) }
+                        try PermissionAuthorizer.authorize(.fill, request: request.transport.operation,
+                            source: request.transport.sources[0], inspection: inspection.policy, consent: request.consent?.ephemeral)
+                        let candidate = try FormService.setValue(change, in: bytes, revision: request.replyCorrelation,
+                            manifest: request.manifest, byteLimit: request.transport.stage.byteLimit, safePoint: safePoint)
+                        return FoundationStageProduct(bytes: candidate, inspection: inspection)
+                    case .flatten(let selection):
+                        let inspection = try PDFEngine.inspect(bytes, request: request, credential: secret)
+                        guard inspection.certificationPermissions.allSatisfy({ $0 == 0 }) else { throw OperationError(code: .permissionDenied) }
+                        try PermissionAuthorizer.authorize(.edit, request: request.transport.operation,
+                            source: request.transport.sources[0], inspection: inspection.policy, consent: request.consent?.ephemeral)
+                        let candidate = try SelectiveFlattenService.flatten(selection, in: bytes,
+                            revision: request.replyCorrelation, manifest: request.manifest,
+                            byteLimit: request.transport.stage.byteLimit, safePoint: safePoint)
+                        return FoundationStageProduct(bytes: candidate, inspection: inspection)
+                    default: throw OperationError(code: .unsupportedContent)
+                    }
+                }
+                if request.phase == .reviewList || request.phase == .reviewExport {
+                    try ReviewReadAdmission.validate(request)
+                    guard secret == nil else { throw OperationError(code: .unsupportedContent) }
+                    let inspection = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                    let (list, output) = try CommentService.read(bytes, request: request, inspection: inspection, safePoint: safePoint)
+                    var result = FoundationStageProduct(bytes: output, inspection: inspection)
+                    result.reviewComments = list
+                    return result
                 }
                 if case .review(let command) = request.transport.operation.command {
                     try ReviewStageAdmission.validate(request, command: command)
@@ -266,6 +367,10 @@ private nonisolated final class FoundationStageJob: Sendable {
                     #endif
                     let output: Data
                     switch command {
+                    case .setVisibility, .deleteAnnotations:
+                        output = try CommentService.mutate(bytes, operation: request.transport.operation,
+                            source: request.transport.sources[0], manifest: request.manifest, inspection: inspected,
+                            captureCandidate: capture, safePoint: safePoint)
                     case .measure, .placeAsset, .placeVisualSignature, .addAttachment:
                         let resources = request.linkAttachmentResources ?? []
                         let context = try ReviewInventoryReader.prepare(bytes, operation: request.transport.operation,
@@ -672,11 +777,26 @@ private nonisolated final class FoundationStageJob: Sendable {
             if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
             #endif
             if request.phase.isEditingStage { try validateEditingProduct(product, receipt: receipt) }
+            if request.phase.isConversionStage {
+                guard let result = product.conversion else { throw OperationError(code: .verificationFailed) }
+                try result.validate(for: request, stage: receipt)
+            }
+            if request.phase == .pdfCreation {
+                guard let receipt, let verification = product.pdfCreation else { throw OperationError(code: .verificationFailed) }
+                try verification.validate(for: request, stage: receipt)
+            }
             if request.phase == .pageTransform {
                 guard let receipt, let first = product.pageTransform?.outputs.first,
                       receipt.byteCount == first.bytes.count, receipt.contentHash == ReceiverCapabilities.hash(first.bytes) else {
                     throw OperationError(code: .verificationFailed)
                 }
+            }
+            if request.phase == .reviewList || request.phase == .reviewExport {
+                var reply = FoundationStageReply(operationID: request.transport.operation.operationID,
+                    sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+                    stageID: request.transport.stage.stageID, inspection: product.inspection, stage: receipt, error: nil, cleanup: nil)
+                reply.reviewComments = product.reviewComments
+                try ReviewReadAdmission.validate(reply, for: request)
             }
             try safePoint()
             finish(inspection: product.inspection, stage: receipt, error: nil, cleanRollback: true, product: product)
@@ -836,25 +956,33 @@ private nonisolated final class FoundationStageJob: Sendable {
             return (true, s.cancelled)
         }
         guard terminal.deliver else { return }
-        // Cancellation during the final close seam cannot publish comparison.
-        let finalError = request.phase == .compare && terminal.cancelled ? OperationError(code: .cancelled) : checkedError
+        // Cancellation during the final close seam cannot return a read-only
+        // comparison/comment result or a publishable comment artifact.
+        let readOnlyReview = request.phase == .formInventory || request.phase == .reviewList || request.phase == .reviewExport || request.phase == .pdfCreation
+            || request.usesT101Cancellation
+        let finalError = (request.phase == .compare || readOnlyReview) && terminal.cancelled ? OperationError(code: .cancelled) : checkedError
+        let includeProduct = clean && (!readOnlyReview || finalError == nil)
         NativeExecutionLane.end(token)
         NativeExecutionLane.release(token)
         let ack = clean ? FoundationStageCleanup(operationID: request.transport.operation.operationID,
             stageID: request.transport.stage.stageID, received: closed.received, closed: closed.closed) : nil
         #if DEBUG
         var result = FoundationStageReply(operationID: request.transport.operation.operationID,
-            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
-            stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
+            sessionID: request.transport.operation.sessionID, revision: request.replyCorrelation,
+            stageID: request.transport.stage.stageID, inspection: includeProduct ? inspection : nil, stage: includeProduct ? stage : nil,
             error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #else
         var result = FoundationStageReply(operationID: request.transport.operation.operationID,
-            sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
-            stageID: request.transport.stage.stageID, inspection: clean ? inspection : nil, stage: clean ? stage : nil,
+            sessionID: request.transport.operation.sessionID, revision: request.replyCorrelation,
+            stageID: request.transport.stage.stageID, inspection: includeProduct ? inspection : nil, stage: includeProduct ? stage : nil,
             error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #endif
         if clean, finalError == nil {
+            result.reviewComments = product?.reviewComments
+            result.formInventory = product?.formInventory
             result.pageTransform = product?.pageTransform
+            result.pdfCreation = product?.pdfCreation
+            result.conversion = product?.conversion
             if request.phase == .compare { result.comparison = comparison }
             result.readerQuery = product?.readerQuery
             result.readerBookmarks = product?.readerBookmarks
@@ -874,13 +1002,13 @@ private nonisolated final class FoundationStageJob: Sendable {
         if clean, finalError == nil, stage != nil { probe?.completedOCRStage() }
         probe?.closed(closed.closed, clean: clean)
         #endif
-        if request.phase == .compare, clean {
+        if request.phase == .compare || readOnlyReview, clean {
             do { try result.validate(for: request) }
             catch {
                 // No partial/unbound comparison can escape even an internal
                 // validation failure. Actual source-close counts remain intact.
                 result = FoundationStageReply(operationID: request.transport.operation.operationID,
-                    sessionID: request.transport.operation.sessionID, revision: request.transport.sources[0].revision,
+                    sessionID: request.transport.operation.sessionID, revision: request.replyCorrelation,
                     stageID: request.transport.stage.stageID, inspection: nil, stage: nil,
                     error: OperationError(code: .verificationFailed), cleanup: ack)
             }

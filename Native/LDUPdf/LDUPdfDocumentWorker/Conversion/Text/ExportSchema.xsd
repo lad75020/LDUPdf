@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <!-- Coordinates are finite decimal PDF user-space points, with a lower-left origin. -->
+  <xs:simpleType name="coordinate">
+    <xs:restriction base="xs:decimal">
+      <xs:minInclusive value="-1000000000"/>
+      <xs:maxInclusive value="1000000000"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="pointSize">
+    <xs:restriction base="xs:decimal">
+      <xs:minInclusive value="1"/>
+      <xs:maxInclusive value="144"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="fontName">
+    <xs:restriction base="xs:string">
+      <xs:minLength value="1"/>
+      <xs:maxLength value="128"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:complexType name="quad">
+    <xs:attribute name="x1" type="coordinate" use="required"/>
+    <xs:attribute name="y1" type="coordinate" use="required"/>
+    <xs:attribute name="x2" type="coordinate" use="required"/>
+    <xs:attribute name="y2" type="coordinate" use="required"/>
+    <xs:attribute name="x3" type="coordinate" use="required"/>
+    <xs:attribute name="y3" type="coordinate" use="required"/>
+    <xs:attribute name="x4" type="coordinate" use="required"/>
+    <xs:attribute name="y4" type="coordinate" use="required"/>
+  </xs:complexType>
+  <xs:complexType name="style">
+    <xs:attribute name="font" type="fontName" use="required"/>
+    <xs:attribute name="size" type="pointSize" use="required"/>
+    <xs:attribute name="bold" type="xs:boolean" use="required"/>
+    <xs:attribute name="italic" type="xs:boolean" use="required"/>
+  </xs:complexType>
+  <xs:complexType name="span">
+    <xs:sequence>
+      <xs:element name="text" type="xs:string"/>
+      <!-- A separator-only style run may have no native glyph geometry. -->
+      <xs:element name="quad" type="quad" minOccurs="0"/>
+      <xs:element name="style" type="style"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="line">
+    <xs:sequence>
+      <xs:element name="quad" type="quad"/>
+      <xs:element name="span" type="span" maxOccurs="20000"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="block">
+    <xs:sequence>
+      <xs:element name="quad" type="quad"/>
+      <xs:element name="line" type="line" maxOccurs="1000"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="page">
+    <xs:sequence>
+      <xs:element name="mediaQuad" type="quad"/>
+      <xs:element name="cropQuad" type="quad"/>
+      <xs:element name="nativeText" type="xs:string"/>
+      <xs:element name="block" type="block" minOccurs="0" maxOccurs="1000"/>
+    </xs:sequence>
+    <xs:attribute name="occurrence" type="xs:nonNegativeInteger" use="required"/>
+    <xs:attribute name="sourceOrdinal" type="xs:nonNegativeInteger" use="required"/>
+  </xs:complexType>
+  <xs:element name="document">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="pages">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="page" type="page" maxOccurs="100"/>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+      </xs:sequence>
+      <xs:attribute name="schemaVersion" type="xs:string" use="required" fixed="1"/>
+    </xs:complexType>
+    <xs:key name="uniqueOccurrence">
+      <xs:selector xpath="pages/page"/>
+      <xs:field xpath="@occurrence"/>
+    </xs:key>
+  </xs:element>
+</xs:schema>

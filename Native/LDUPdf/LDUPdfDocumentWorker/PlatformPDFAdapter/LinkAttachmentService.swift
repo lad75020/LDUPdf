@@ -126,14 +126,24 @@ nonisolated enum LinkAttachmentService {
                 annotationIndex = selected.annotationIndex
                 sdkChange = "remove"
                 guard let page = native.page(at: pageIndex), page.annotations.indices.contains(annotationIndex) else { throw OperationError(code: .revisionConflict) }
-                if selected.element.kind == .link, case .link(let descriptor) = selected.element.payload,
+                if selected.element.kind == .attachment, case .attachment = selected.element.payload {
+                    // Explicit selected FileAttachment removal on the ORIGINAL
+                    // graph. Never serialize or repair an SDK document here.
+                    guard selected.attachmentResource != nil else { throw unsupported() }
+                    typedCandidate = try checkpoint(safePoint) { check in
+                        try LDUPdfNativeStage.removeAttachment(bytes, expectedFacts: facts, page: pageIndex,
+                            annotationIndex: annotationIndex, annotationObject: selected.reference.object,
+                            annotationGeneration: selected.reference.generation,
+                            bounds: coordinates(selected.element.bounds), safePoint: check)
+                    }
+                } else if selected.element.kind == .link, case .link(let descriptor) = selected.element.payload,
                    case .web = descriptor.target, !sdkWebQualification {
                     typedCandidate = try checkpoint(safePoint) { check in
                         try LDUPdfNativeStage.removeWebLink(bytes, expectedFacts: facts, page: pageIndex,
                             annotationIndex: annotationIndex, bounds: coordinates(selected.element.bounds), safePoint: check)
                     }
                 } else {
-                    // Internal-Link/attachment removal retains its existing route.
+                    // Internal-Link removal retains its existing route.
                     page.removeAnnotation(page.annotations[annotationIndex])
                 }
             case .addAttachment(let id, let fileName, let resourceID):
@@ -169,7 +179,7 @@ nonisolated enum LinkAttachmentService {
                     try LDUPdfNativeStage.observeSDKLinkIDs(bytes, candidate: generated, safePoint: check)
                 }
                 if annotationIndex < 0 { annotationIndex = try inventory.syntax.annotations(page: inventory.pageReferences[pageIndex]).count }
-                // SDK payload remains authoritative only for unchanged non-web
+                // SDK payload remains authoritative only for internal-Link
                 // removals and the explicit DEBUG raw-ID qualification. Prove all
                 // retained generated graphs before applying only its actual
                 // annotation delta to the original graph/trailer.

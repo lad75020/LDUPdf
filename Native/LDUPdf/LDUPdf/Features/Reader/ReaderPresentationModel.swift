@@ -11,11 +11,12 @@ import Observation
 @MainActor @Observable final class ReaderDocumentState {
     let model: DocumentSessionViewModel
     let editor = EditorViewModel()
+    let review = ReviewViewModel()
     private let service: ReaderDocumentService
     private(set) var displayPayload: ReaderPresentationSnapshot?
     private(set) var loadState: ReaderPresentationLoadState = .idle
     private(set) var selectedPageID: PageID? {
-        didSet { if oldValue != selectedPageID { editor.invalidateSelection() } }
+        didSet { if oldValue != selectedPageID { editor.invalidateSelection(); review.invalidateSelection() } }
     }
     private(set) var selectedMatch: SelectionToken?
     private(set) var errorMessage: String?
@@ -101,7 +102,7 @@ import Observation
         let priorPage = selectedPageID
         let ticket = UUID(), session = model.snapshot.sessionID, revision = model.snapshot.currentRevisionID
         generation = ticket
-        editor.invalidateSelection()
+        editor.invalidateSelection(); review.invalidateSelection()
         displayPayload = nil; selectedMatch = nil; searchResult = nil; routedQuery = nil; measurements = []
         selectedPageID = nil; errorMessage = nil
         guard let revision, !model.presentation.isClosed else { loadState = .idle; return }
@@ -145,11 +146,18 @@ import Observation
         return value
     }
 
+    /// The shared page service has already committed and the model refreshed.
+    func refreshAfterPagesCommit() async {
+        redoTargets = []
+        await loadPresentation()
+        restoreDocumentFocus()
+    }
+
     func refreshAfterRevisionChange() async { await loadPresentation() }
     func workerRecovered() { requiresWorkerRecovery = false }
 
     func cancelPresentation() {
-        editor.invalidateSelection()
+        editor.invalidateSelection(); review.invalidateSelection()
         generation = UUID()
         displayPayload = nil; selectedMatch = nil; searchResult = nil; routedQuery = nil; selectedPageID = nil
         loadState = .cancelled; errorMessage = nil
@@ -175,7 +183,7 @@ import Observation
 
     func observedPage(_ pageID: PageID) {
         guard canRead, model.snapshot.pageIDs.contains(pageID) else { return }
-        if selectedPageID != pageID { editor.invalidateSelection() }
+        if selectedPageID != pageID { editor.invalidateSelection(); review.invalidateSelection() }
         selectedPageID = pageID
     }
 
@@ -258,8 +266,30 @@ import Observation
         guard canRead, !commandsBlocked, admission?.begin() ?? true else { throw OperationError(code: .resourceLimit) }
         defer { admission?.end() }
         do {
+            let before = model.snapshot
+            let removedAttachment: EditorAttachmentRemoval?
+            if case .apply(let command, _) = input {
+                removedAttachment = try await service.attachmentRemovalIdentity(command)
+                guard model.snapshot == before, canRead else { throw OperationError(code: .revisionConflict) }
+            } else { removedAttachment = nil }
             let value = try await model.editor(input)
-            if case .committed = value {
+            if case .committed(let after, let delta) = value {
+                // A verified web-link addition changes the annotation inventory
+                // but preserves each existing annotation. Selected attachment
+                // removal carries its exact source identity separately; other
+                // content edits still need an explicit preservation receipt.
+                let addedWebLink: Bool
+                if case .apply(let command, _) = input,
+                   case .some(.addLink(_, _, .web(_))) = command.command,
+                   command.binding.sessionID == before.sessionID,
+                   command.binding.revisionID == before.currentRevisionID {
+                    addedWebLink = true
+                } else {
+                    addedWebLink = false
+                }
+                guard model.snapshot == after, !model.presentation.isClosed else { throw OperationError(code: .revisionConflict) }
+                try? review.annotationsPreserved(from: before, to: after, delta: delta,
+                    addedWebLink: addedWebLink, removedAttachment: removedAttachment)
                 redoTargets = []
                 await loadPresentation()
                 restoreDocumentFocus()
@@ -269,6 +299,49 @@ import Observation
             fail(error, clearsDisplay: false)
             throw error
         }
+    }
+
+    func performReview(_ command: ReviewCommand, resources: [SelectedAttachmentResource] = []) async throws -> ReviewCommitResult {
+        guard canRead, !commandsBlocked, admission?.begin() ?? true else { throw OperationError(code: .resourceLimit) }
+        defer { admission?.end() }
+        do {
+            let result = try await model.review(command) { session, revision, operation in
+                try await self.service.review(session: session, revision: revision, command: command,
+                    resources: resources, operationID: operation)
+            }
+            redoTargets = []
+            await loadPresentation()
+            restoreDocumentFocus()
+            return result
+        } catch { fail(error, clearsDisplay: false); throw error }
+    }
+
+    func listReviewComments(_ filter: ReviewFilter) async throws -> ReviewCommentListResult {
+        guard canRead, !commandsBlocked, admission?.begin() ?? true else { throw OperationError(code: .resourceLimit) }
+        defer { admission?.end() }
+        do {
+            return try await model.reviewComments { session, revision, operation in
+                try await self.service.listComments(session: session, revision: revision, filter: filter,
+                    sort: .pageThenPositionThenID, operationID: operation)
+            }
+        } catch {
+            if let code = (error as? OperationError)?.code, code == .workerCrashed || code == .recoveryRequired {
+                requiresWorkerRecovery = true
+            }
+            throw error
+        }
+    }
+
+    func exportReviewComments(_ format: ReviewExportFormat, includeHidden: Bool,
+                              destination: FileAccessSelection) async throws -> OutputPublicationReceipt {
+        guard canRead, !commandsBlocked, admission?.begin() ?? true else { throw OperationError(code: .resourceLimit) }
+        defer { admission?.end() }
+        do {
+            return try await model.reviewExport { session, revision, operation in
+                try await self.service.exportComments(session: session, revision: revision, format: format,
+                    includeHidden: includeHidden, sort: .pageThenPositionThenID, selection: destination, operationID: operation)
+            }
+        } catch { fail(error, clearsDisplay: false); throw error }
     }
 
     /// Only successful canonical mutations create UI history readiness. Undo
@@ -302,6 +375,7 @@ import Observation
             }
             let before = model.snapshot
             try await model.route(command)
+            try review.annotationsPreserved(from: before, to: model.snapshot)
             try editor.bookmarkCommitted(from: before, to: model.snapshot)
             redoTargets = []
             await loadPresentation()
@@ -316,6 +390,7 @@ import Observation
         do {
             let before = model.snapshot
             try await model.route(.removeBookmark(id: id))
+            try review.annotationsPreserved(from: before, to: model.snapshot)
             try editor.bookmarkCommitted(from: before, to: model.snapshot)
             redoTargets = []
             await loadPresentation()

@@ -540,6 +540,40 @@ import XCTest
         XCTAssertFalse(model.presentation.isBusy)
         await refuses(.revisionConflict) { _ = try await second.value }
     }
+
+    func testT044EditorCancellationBeforeJournalDoesNotCommit() async throws {
+        let entered = expectation(description: "Editor snapshot durable, journal not yet committed")
+        let gate = EditorCleanupGate(entered)
+        let (files, service, original) = try await host(checkpoint: { _ in await gate.waitIfArmed() })
+        let selected = try await hit(service, original)
+        let command = EditorCommand(request: try self.command(original, .removeElement(token: selected.token)),
+            options: try EditorOptions.forRemoval(selected.token))
+        let reader = ReaderDocumentState(snapshot: original, service: service)
+        defer { reader.cancelPresentation() }
+        await reader.loadPresentation()
+        XCTAssertTrue(reader.canRead)
+        await gate.arm()
+        let pending = Task { try await reader.performEditor(.apply(command, consent: nil)) }
+        let observed = await XCTWaiter.fulfillment(of: [entered], timeout: 10)
+        guard observed == .completed else {
+            await reader.model.cancelCurrentOperation()
+            await gate.release(); _ = try? await pending.value
+            return XCTFail("Mutation did not reach the pre-journal checkpoint")
+        }
+        let storedBeforeCancellation = try? await service.snapshot(session: original.sessionID)
+        XCTAssertEqual(storedBeforeCancellation, original)
+        await reader.model.cancelCurrentOperation()
+        XCTAssertTrue(reader.model.presentation.cancellationRequested)
+        XCTAssertTrue(reader.model.presentation.isBusy)
+        await gate.release()
+        await refuses(.cancelled) { _ = try await pending.value }
+        let storedAfterCancellation = try await service.snapshot(session: original.sessionID)
+        XCTAssertEqual(storedAfterCancellation, original)
+        XCTAssertEqual(reader.model.snapshot, original)
+        XCTAssertEqual(reader.displayPayload?.revisionID, original.currentRevisionID)
+        XCTAssertFalse(reader.model.presentation.isBusy)
+        XCTAssertEqual(try Data(contentsOf: files.root.appendingPathComponent("original.pdf")), files.bytes)
+    }
     #endif
 
     // T037 approved follow-up: authored before either worker extension.
@@ -750,6 +784,265 @@ import XCTest
         }
     }
 
+    /// T044 source-only regression: normal signed worker and native host models,
+    /// with no UI typing, launch hook, synthetic success or Save As/T045 work.
+    func testT044EditorAttachmentRemovalRetainsExactReviewSurvivorsAcrossHistoryAndSessions() async throws {
+        try await assertT044EditorAttachmentRemoval(cancelAfterCommit: false)
+    }
+
+    #if DEBUG
+    func testT044EditorCancellationAfterDurableCommitAcknowledgesExactAttachmentRemoval() async throws {
+        try await assertT044EditorAttachmentRemoval(cancelAfterCommit: true)
+    }
+    #endif
+
+    private func assertT044EditorAttachmentRemoval(cancelAfterCommit: Bool) async throws {
+        let (root, service, original) = try await importedHost(T039ReviewFixture.pdf())
+        let reader = ReaderDocumentState(snapshot: original, service: service)
+        defer { reader.cancelPresentation() }
+        await reader.loadPresentation()
+        XCTAssertTrue(reader.canRead)
+        let page = original.pageIDs[1]
+        reader.observedPage(page); reader.review.show()
+        reader.review.draft.tool = .ink
+        reader.review.draft.points = "40,100;140,140"
+        let inkBase = reader.model.snapshot.currentRevisionID
+        await reader.review.submit(reader: reader)
+        // Submission also refreshes the separate comment projection; its
+        // error does not mean the edit failed. Require an actual new revision.
+        XCTAssertNotEqual(reader.model.snapshot.currentRevisionID, inkBase, reader.review.errorMessage ?? "Ink must commit")
+        XCTAssertNil(reader.review.errorMessage, "A refused comment refresh must not report the committed Ink as a failed edit")
+        XCTAssertEqual(reader.review.status, "Annotation committed")
+        let ink = try XCTUnwrap(reader.review.creations(reader: reader).first)
+        XCTAssertEqual(ink.tool, .ink)
+        // The mixed T039 source has actual non-UUID comments. Strict listing
+        // still refuses; a landed edit must not turn that refusal into an empty list.
+        await refuses(.unsupportedContent) {
+            _ = try await reader.listReviewComments(.init(query: nil, author: nil, includeHidden: true))
+        }
+        XCTAssertNil(reader.review.comments)
+        XCTAssertTrue(reader.review.currentCommentsUnavailableMessage(reader: reader)?.hasPrefix("Comments unavailable.") == true)
+        XCTAssertNil(reader.review.errorMessage)
+        XCTAssertEqual(reader.review.status, "Annotation committed")
+
+        var attachments = [ReviewViewModel.Created]()
+        for name in ["retained.txt", "removed.txt"] {
+            let attachmentBase = reader.model.snapshot.currentRevisionID
+            let prior = Set(reader.review.creations(reader: reader).map(\.id))
+            let payload = Data((name + " selected inert bytes\n").utf8)
+            let descriptor = try AttachmentDescriptor(resourceID: UUID(), fileName: name, declaredBytes: Int64(payload.count))
+            let resource = try SelectedAttachmentResource(descriptor: descriptor, bytes: payload)
+            reader.review.draft.tool = .attachment
+            // Deliberately overlapping geometry: only the actual selected source
+            // occurrence's stored UUID can distinguish the removed attachment.
+            reader.review.draft.x = 40; reader.review.draft.y = 40
+            reader.review.draft.width = 20; reader.review.draft.height = 20
+            reader.review.receive(.init(binding: .init(sessionID: original.sessionID,
+                revisionID: try XCTUnwrap(reader.model.snapshot.currentRevisionID)), purpose: .attachment,
+                payload: .attachment(resource), displayName: name), reader: reader)
+            await reader.review.submit(reader: reader)
+            XCTAssertNotEqual(reader.model.snapshot.currentRevisionID, attachmentBase, reader.review.errorMessage ?? "Attachment must commit")
+            XCTAssertNil(reader.review.errorMessage, "Comment listing is separate from the committed attachment edit")
+            XCTAssertEqual(reader.review.status, "Annotation committed")
+            let added = try XCTUnwrap(reader.review.creations(reader: reader).first { !prior.contains($0.id) })
+            XCTAssertEqual(added.tool, .attachment); attachments.append(added)
+        }
+        let retained = attachments[0], removed = attachments[1]
+        let before = reader.model.snapshot
+        XCTAssertEqual(reader.review.creations(reader: reader), [ink, retained, removed])
+        reader.review.select(removed, reader: reader)
+        XCTAssertEqual(reader.review.selectedID, removed.id)
+        reader.editor.show(.attachment)
+        await reader.editor.hit(reader: reader, point: .init(x: 50, y: 50))
+        XCTAssertNil(reader.editor.errorMessage)
+        XCTAssertEqual(reader.editor.elements.count, 2, "Both overlapping source occurrences require explicit choice")
+        let selected = try XCTUnwrap(reader.editor.elements.first {
+            if case .attachment(let descriptor) = $0.payload { return descriptor.fileName == "removed.txt" }
+            return false
+        })
+        reader.editor.choose(selected, reader: reader)
+        let command = try reader.editor.makeCommand(reader: reader)
+        let observedIdentity = try await service.attachmentRemovalIdentity(command)
+        let identity = try XCTUnwrap(observedIdentity)
+        XCTAssertEqual(identity.source, .init(sessionID: original.sessionID, revisionID: try XCTUnwrap(before.currentRevisionID)))
+        XCTAssertEqual(identity.pageID, page); XCTAssertEqual(identity.annotationID, removed.id)
+        XCTAssertFalse(command.preservation.preserved.contains(.annotations), "No broader preservation claim")
+        #if DEBUG
+        if cancelAfterCommit {
+            try await assertT044LateCancellation(reader: reader, service: service, command: command, before: before)
+        } else {
+            await reader.editor.submit(reader: reader)
+            XCTAssertNil(reader.editor.errorMessage)
+        }
+        #else
+        await reader.editor.submit(reader: reader)
+        XCTAssertNil(reader.editor.errorMessage)
+        #endif
+        let after = reader.model.snapshot
+        XCTAssertNotEqual(after.currentRevisionID, before.currentRevisionID)
+        XCTAssertEqual(reader.review.creations(reader: reader), [ink, retained])
+        XCTAssertNil(reader.review.selectedID); XCTAssertEqual(reader.review.annotationUUID, "")
+        XCTAssertNil(reader.review.resource); XCTAssertNil(reader.editor.selection)
+        reader.review.select(removed, reader: reader)
+        XCTAssertNil(reader.review.selectedID, "A row from the old revision cannot select the removed UUID")
+
+        let snapshot = try await service.presentationSnapshot(session: after.sessionID, revision: XCTUnwrap(after.currentRevisionID))
+        let document = try XCTUnwrap(PDFDocument(data: snapshot.readOnlyData))
+        let annotations = try XCTUnwrap(document.page(at: 1)).annotations
+        func annotation(_ id: UUID) -> PDFAnnotation? {
+            annotations.first { ($0.value(forAnnotationKey: PDFAnnotationKey(rawValue: "NM")) as? String)
+                .flatMap { UUID(uuidString: $0) } == id }
+        }
+        XCTAssertEqual(annotation(ink.id)?.type, "Ink")
+        XCTAssertEqual(annotation(retained.id)?.type, "FileAttachment")
+        XCTAssertNil(annotation(removed.id), "Read actual committed PDF bytes independently of the creation list")
+        XCTAssertEqual(annotations.filter { $0.type == "FileAttachment" }.count, 1)
+        let originalAnnotations = try T039ReviewFixture.inspect(T039ReviewFixture.pdf())
+        let committedAnnotations = try T039ReviewFixture.inspect(snapshot.readOnlyData)
+        for historicalID in ["markup", "ink", "thread-root", "thread-reply"] {
+            let originalAnnotation = try XCTUnwrap(originalAnnotations[historicalID])
+            let committedAnnotation = try XCTUnwrap(committedAnnotations[historicalID], historicalID)
+            for field in ["Subtype", "Contents", "IRT"] {
+                XCTAssertEqual(committedAnnotation[field], originalAnnotation[field], "\(historicalID) \(field)")
+            }
+        }
+        reader.review.select(ink, reader: reader); XCTAssertEqual(reader.review.selectedID, ink.id)
+        await reader.moveHistory(redo: false)
+        XCTAssertEqual(reader.model.snapshot.currentRevisionID, before.currentRevisionID)
+        XCTAssertEqual(reader.review.creations(reader: reader), [ink, retained, removed])
+        XCTAssertNil(reader.review.selectedID)
+        reader.review.select(removed, reader: reader); XCTAssertEqual(reader.review.selectedID, removed.id)
+        await reader.moveHistory(redo: true)
+        XCTAssertEqual(reader.model.snapshot.currentRevisionID, after.currentRevisionID)
+        XCTAssertEqual(reader.review.creations(reader: reader), [ink, retained])
+        XCTAssertNil(reader.review.selectedID)
+
+        let (_, otherService, other) = try await importedHost(snapshot.readOnlyData)
+        let otherReader = ReaderDocumentState(snapshot: other, service: otherService)
+        defer { otherReader.cancelPresentation() }
+        await otherReader.loadPresentation()
+        XCTAssertTrue(reader.review.creations(reader: otherReader).isEmpty, "Local ownership never crosses sessions")
+        otherReader.review.select(ink, reader: otherReader); XCTAssertNil(otherReader.review.selectedID)
+        // A later genuine Review commit must inherit the surviving rows.
+        reader.review.draft.tool = .ink
+        reader.review.draft.points = "70,160;110,170"
+        await reader.review.submit(reader: reader)
+        XCTAssertNotEqual(reader.model.snapshot.currentRevisionID, after.currentRevisionID, reader.review.errorMessage ?? "Subsequent Ink must commit")
+        XCTAssertNil(reader.review.errorMessage, "A later successful edit must also survive a refused comment refresh")
+        XCTAssertEqual(reader.review.status, "Annotation committed")
+        let final = reader.review.creations(reader: reader)
+        XCTAssertEqual(Array(final.prefix(2)), [ink, retained]); XCTAssertEqual(final.count, 3)
+        XCTAssertFalse(final.contains(removed))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("original.pdf")), T039ReviewFixture.pdf())
+    }
+
+    #if DEBUG
+    private func assertT044LateCancellation(reader: ReaderDocumentState, service: ReaderDocumentService,
+                                           command: EditorCommand, before: DocumentSession) async throws {
+        let entered = expectation(description: "Editor journal committed before acknowledgement")
+        let gate = EditorCleanupGate(entered)
+        let operationID = command.request.operationID
+        ReaderDocumentService.observeEditorCommitForQualification(operationID: operationID, observer: { await gate.wait() })
+        defer { ReaderDocumentService.observeEditorCommitForQualification(operationID: operationID, observer: nil) }
+        let pending = Task { try await reader.performEditor(.apply(command, consent: nil)) }
+        let observed = await XCTWaiter.fulfillment(of: [entered], timeout: 10)
+        guard observed == .completed else {
+            await gate.release(); _ = try? await pending.value
+            return XCTFail("Mutation did not reach the durable commit checkpoint")
+        }
+        let storedBeforeCancellation = try? await service.snapshot(session: before.sessionID)
+        XCTAssertEqual(reader.model.snapshot, before, "The model has not acknowledged the committed edit yet")
+        await reader.model.cancelCurrentOperation()
+        XCTAssertTrue(reader.model.presentation.cancellationRequested)
+        XCTAssertTrue(reader.model.presentation.isBusy)
+        await gate.release()
+        let expected = try XCTUnwrap(storedBeforeCancellation)
+        let committedRevisionID = try XCTUnwrap(expected.currentRevisionID)
+        let committedRevision = try XCTUnwrap(expected.revisions.first { $0.revisionID == committedRevisionID })
+        XCTAssertNotEqual(committedRevisionID, before.currentRevisionID)
+        XCTAssertEqual(expected.revisions.count, before.revisions.count + 1)
+        XCTAssertEqual(committedRevision.verificationState, .verified)
+        XCTAssertEqual(committedRevision.parentRevisionID, before.currentRevisionID)
+        XCTAssertEqual(committedRevision.triggeringOperationID, operationID)
+        guard case .committed(let acknowledged, let delta) = try await pending.value else {
+            return XCTFail("A durable edit must return its exact committed receipt after cancellation")
+        }
+        XCTAssertEqual(acknowledged, expected)
+        XCTAssertEqual(delta.baseRevisionID, before.currentRevisionID)
+        XCTAssertEqual(delta.newRevisionID, committedRevisionID)
+        let storedAfterAcknowledgement = try await service.snapshot(session: before.sessionID)
+        XCTAssertEqual(storedAfterAcknowledgement, expected)
+        XCTAssertEqual(reader.model.snapshot, expected)
+        XCTAssertEqual(reader.displayPayload?.revisionID, committedRevisionID)
+        XCTAssertTrue(reader.canRead)
+        XCTAssertNil(reader.errorMessage)
+        XCTAssertFalse(reader.model.presentation.isBusy)
+    }
+    #endif
+
+    func testT044StrictCommentListingFailureStaysInReviewSidebar() async throws {
+        let reader = try await readerWithT044CommittedInk()
+        defer { reader.cancelPresentation() }
+        let committed = reader.model.snapshot
+        XCTAssertNil(reader.errorMessage, "The automatic strict refresh must not poison the reader banner")
+        XCTAssertTrue(reader.canRead)
+        XCTAssertEqual(reader.displayPayload?.revisionID, committed.currentRevisionID)
+        reader.model.reportFocus(.search)
+        await refuses(.unsupportedContent) {
+            _ = try await reader.listReviewComments(.init(query: nil, author: nil, includeHidden: true))
+        }
+        XCTAssertNil(reader.errorMessage)
+        XCTAssertEqual(reader.model.presentation.focus, .search)
+        XCTAssertEqual(reader.model.snapshot, committed)
+        XCTAssertNil(reader.review.comments)
+        XCTAssertTrue(reader.review.currentCommentsUnavailableMessage(reader: reader)?.hasPrefix("Comments unavailable.") == true)
+        XCTAssertNil(reader.review.errorMessage)
+        XCTAssertEqual(reader.review.status, "Annotation committed")
+    }
+
+    func testT044CommentListingFailureSurvivesLocalFiltersWithinReviewPanel() async throws {
+        let reader = try await readerWithT044CommittedInk()
+        defer { reader.cancelPresentation() }
+        let committed = reader.model.snapshot
+        let message = try XCTUnwrap(reader.review.currentCommentsUnavailableMessage(reader: reader))
+        let ink = try XCTUnwrap(reader.review.creations(reader: reader).first)
+        reader.review.select(ink, reader: reader)
+        XCTAssertEqual(reader.review.selectedID, ink.id)
+        reader.review.query = "Ink"
+        XCTAssertNil(reader.review.selectedID)
+        XCTAssertEqual(reader.review.currentCommentsUnavailableMessage(reader: reader), message)
+        reader.review.authorFilter = "Reviewer"
+        XCTAssertEqual(reader.review.currentCommentsUnavailableMessage(reader: reader), message)
+        reader.review.includeHidden = true
+        XCTAssertEqual(reader.review.currentCommentsUnavailableMessage(reader: reader), message)
+        XCTAssertEqual(reader.model.snapshot, committed)
+        XCTAssertFalse(reader.review.hasCurrentComments(reader: reader))
+        XCTAssertNil(reader.review.comments)
+        reader.review.hide()
+        XCTAssertNil(reader.review.currentCommentsUnavailableMessage(reader: reader))
+        reader.review.show()
+        XCTAssertNil(reader.review.currentCommentsUnavailableMessage(reader: reader))
+        await reader.review.refresh(reader: reader)
+        XCTAssertEqual(reader.review.currentCommentsUnavailableMessage(reader: reader), message)
+        await reader.moveHistory(redo: false)
+        XCTAssertNotEqual(reader.model.snapshot.currentRevisionID, committed.currentRevisionID)
+        XCTAssertNil(reader.review.currentCommentsUnavailableMessage(reader: reader))
+    }
+
+    private func readerWithT044CommittedInk() async throws -> ReaderDocumentState {
+        let (_, service, original) = try await importedHost(T039ReviewFixture.pdf())
+        let reader = ReaderDocumentState(snapshot: original, service: service)
+        await reader.loadPresentation()
+        XCTAssertTrue(reader.canRead)
+        reader.observedPage(original.pageIDs[1]); reader.review.show()
+        reader.review.draft.tool = .ink
+        reader.review.draft.points = "40,100;140,140"
+        await reader.review.submit(reader: reader)
+        XCTAssertNotEqual(reader.model.snapshot.currentRevisionID, original.currentRevisionID)
+        XCTAssertEqual(reader.review.status, "Annotation committed")
+        return reader
+    }
+
     private func importedHost(_ bytes: Data) async throws -> (URL, ReaderDocumentService, DocumentSession) {
         let root = try fixturePhysical(FileManager.default.temporaryDirectory).appendingPathComponent("T037-approved-" + UUID().uuidString)
         try await Task.detached { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); try bytes.write(to: root.appendingPathComponent("original.pdf"), options: .withoutOverwriting) }.value
@@ -766,12 +1059,15 @@ import XCTest
         return (root, service, session)
     }
 
-    private func host(displayQualified: Bool = true) async throws -> (T033Fixtures, ReaderDocumentService, DocumentSession) {
+    private func host(displayQualified: Bool = true,
+                      checkpoint: (@Sendable (SessionPersistenceCheckpoint) async throws -> Void)? = nil) async throws
+        -> (T033Fixtures, ReaderDocumentService, DocumentSession) {
         let files = try await Task.detached { try T033Fixtures.make(variant: displayQualified ? "t037-display" : "ordinary", subset: false) }.value
         addTeardownBlock { try files.finish() }
         let physicalRoot = try fixturePhysical(files.root)
         let root = physicalRoot.appendingPathComponent("host-store")
-        let service = try ReaderDocumentService(store: SessionStore(rootURL: root), workspaceURL: root, client: DocumentWorkerClient())
+        let service = try ReaderDocumentService(store: SessionStore(rootURL: root, checkpoint: checkpoint),
+            workspaceURL: root, client: DocumentWorkerClient())
         addTeardownBlock { try await service.finish() }
         let session: DocumentSession
         do { session = try await service.open(.init(id: UUID(), selectedURL: physicalRoot.appendingPathComponent("original.pdf"), role: .sourceRead)) }
@@ -808,7 +1104,14 @@ private actor EditorCleanupGate {
     let entered: XCTestExpectation
     var continuation: CheckedContinuation<Void, Never>?
     var released = false
+    var armed = false
     init(_ entered: XCTestExpectation) { self.entered = entered }
+    func arm() { armed = true }
+    func waitIfArmed() async {
+        guard armed else { return }
+        armed = false
+        await wait()
+    }
     func wait() async {
         entered.fulfill()
         if !released { await withCheckedContinuation { continuation = $0 } }

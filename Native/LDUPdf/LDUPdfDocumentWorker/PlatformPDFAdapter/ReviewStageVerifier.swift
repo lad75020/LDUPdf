@@ -61,9 +61,11 @@ nonisolated enum ReviewStageVerifier {
         var cancellation: (any Error)?
         let checkpoint: () -> Bool = { do { try safePoint(); return true } catch { cancellation = error; return false } }
         let candidate: Data
+        let ordinaryAppearance: Bool
         do {
             let observation = try LDUPdfNativeStage.observeSDKReview(original, candidate: raw, page: page,
                 annotationID: id.uuidString, subtype: subtype, bounds: coordinates, metadata: metadata, safePoint: checkpoint)
+            ordinaryAppearance = observation.ordinaryAppearance
             candidate = try LDUPdfNativeStage.applySDKReview(original, expectedFacts: facts, candidate: raw,
                 observation: observation, page: page, annotationID: id.uuidString, subtype: subtype, bounds: coordinates, metadata: metadata, safePoint: checkpoint)
         } catch { if let cancellation { throw cancellation }; throw failure(error) }
@@ -74,9 +76,11 @@ nonisolated enum ReviewStageVerifier {
         try T035Conservation.verify(source: original, candidate: candidate, pageIndex: page, annotationIndex: index,
             operation: .add, safePoint: safePoint)
         trace(.importConservationPassed);trace(.importSelectionEntered)
-        try storedSelection(candidate, page: page, index: index, id: id, subtype: subtype, bounds: bounds)
+        let callout = try metadata.flatMap { try calloutGeometry($0) }
+        guard callout == nil || ordinaryAppearance else { throw loss() }
+        try storedSelection(candidate, page: page, index: index, id: id, subtype: subtype, bounds: bounds, coordinates: callout?.coordinates)
         trace(.importSelectionPassed)
-        if let metadata {
+        if let metadata, metadata.kind != .ordinaryText || ordinaryAppearance {
             let syntax=try T035PDFSyntax(candidate,safePoint:safePoint),pages=try syntax.pageReferences()
             let items=try syntax.annotations(page:pages[page]),a=try syntax.dictionary(items[index])
             switch metadata.kind {
@@ -85,6 +89,11 @@ nonisolated enum ReviewStageVerifier {
             case .typedText:
                 guard metadata.fontName == "Helvetica",metadata.fontSize == 66,
                       a[Data("DA".utf8)] == .string(Data("/Helvetica 66 Tf 0 g".utf8)) else {throw loss()}
+            case .ordinaryText:
+                try verifyOrdinaryDA(a[Data("DA".utf8)])
+                do {try LDUPdfNativeStage.verifyOrdinaryReview(candidate,page:page,annotationIndex:index,
+                    annotationID:id.uuidString,metadata:metadata,safePoint:checkpoint)}
+                catch {if let cancellation {throw cancellation};throw failure(error)}
             case .practicalText:
                 guard metadata.fontName == "Helvetica",metadata.fontSize>0,metadata.fontSize<=72,
                       metadata.fontSize.rounded(.down)==metadata.fontSize,
@@ -110,7 +119,47 @@ nonisolated enum ReviewStageVerifier {
         }
         try safePoint(); return candidate
     }
-    static func storedSelection(_ bytes: Data, page: Int, index: Int, id: UUID, subtype: String, bounds: CGRect) throws {
+    static func verifyOrdinaryDA(_ value:T035PDFValue?) throws {
+        guard value == .string(Data("/Helvetica 12 Tf 0 g".utf8)) else {throw loss()}
+    }
+    static func calloutGeometry(_ metadata: LDUPdfSDKReviewMetadata) throws -> (bounds: CGRect, insets: [NSNumber], coordinates: [CGFloat])? {
+        guard metadata.kind == .ordinaryText, metadata.ordinaryKind == "callout" else { return nil }
+        guard let text = metadata.textBounds?.map(\.doubleValue), text.count == 4,
+              let points = metadata.callout?.map(\.doubleValue), points.count == 4 || points.count == 6 else { throw loss() }
+        var rect = text
+        for index in stride(from: 0, to: points.count, by: 2) {
+            rect[0] = min(rect[0], points[index] - 1)
+            rect[1] = min(rect[1], points[index + 1] - 1)
+            rect[2] = max(rect[2], points[index] + 1)
+            rect[3] = max(rect[3], points[index + 1] + 1)
+        }
+        return (CGRect(x: rect[0], y: rect[1], width: rect[2] - rect[0], height: rect[3] - rect[1]),
+                [text[0] - rect[0], rect[3] - text[3], rect[2] - text[2], text[1] - rect[1]].map { NSNumber(value: $0) },
+                rect.map { CGFloat($0) })
+    }
+    static func ordinaryMetadata(kind:String,text:String,author:String,bounds:CGRect,callout:[Double],
+                                 safePoint:()throws->Void)throws -> LDUPdfSDKReviewMetadata? {
+        let units=Array(text.utf16)
+        let validCallout = kind == "callout" ? (callout.count == 4 || callout.count == 6) : callout.isEmpty
+        guard validCallout,callout.allSatisfy({$0.isFinite && abs($0)<=1e9}),
+              !units.isEmpty,units.count<=1024,units.allSatisfy({(32...126).contains($0)}),
+              units.contains(where:{$0 != 32}),!author.isEmpty,author.utf8.count<=256 else {return nil}
+        let font=CTFontCreateWithName("Helvetica" as CFString,12,nil)
+        guard CTFontCopyPostScriptName(font) as String == "Helvetica",CTFontGetMatrix(font) == .identity else {return nil}
+        var glyphs=[CGGlyph](repeating:0,count:units.count)
+        guard CTFontGetGlyphsForCharacters(font,units,&glyphs,units.count),!glyphs.contains(0) else {return nil}
+        var tables=[Data](),total=0
+        for tag in ["head","hhea","maxp","cmap","glyf","hmtx","loca","cvt ","fpgm","prep","name","post","Zapf"] {
+            try safePoint();let value=tag.utf8.reduce(UInt32(0)){($0<<8)|UInt32($1)}
+            guard let data=CTFontCopyTable(font,CTFontTableTag(value),[]) as Data?,data.count<=1_048_576 else {return nil}
+            total+=data.count;guard total<=4_194_304 else {return nil};tables.append(data)
+        }
+        return .init(ordinaryText:text,kind:kind,bounds:[bounds.minX,bounds.minY,bounds.maxX,bounds.maxY].map{NSNumber(value:Double($0))},
+            author:author,callout:callout.map{NSNumber(value:$0)},trustedTables:tables,
+            glyphPairs:zip(units,glyphs).flatMap{[NSNumber(value:$0.0),NSNumber(value:$0.1)]})
+    }
+    static func storedSelection(_ bytes: Data, page: Int, index: Int, id: UUID, subtype: String, bounds: CGRect,
+                                coordinates: [CGFloat]? = nil) throws {
         guard let provider = CGDataProvider(data: bytes as CFData), let pdf = CGPDFDocument(provider), let p = pdf.page(at: page + 1)?.dictionary else { throw loss() }
         var array: CGPDFArrayRef?, a: CGPDFDictionaryRef?, rectangle: CGPDFArrayRef?, ap: CGPDFDictionaryRef?, stream: CGPDFStreamRef?
         var type: UnsafePointer<CChar>?, name: CGPDFStringRef?
@@ -120,7 +169,7 @@ nonisolated enum ReviewStageVerifier {
               CGPDFDictionaryGetString(a, "NM", &name), let name, let text = CGPDFStringCopyTextString(name), text as String == id.uuidString,
               CGPDFDictionaryGetArray(a, "Rect", &rectangle), let rectangle, CGPDFArrayGetCount(rectangle) == 4,
               CGPDFDictionaryGetDictionary(a, "AP", &ap), let ap, CGPDFDictionaryGetStream(ap, "N", &stream), stream != nil else { throw loss() }
-        let expected = [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY]
+        let expected = coordinates ?? [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY]
         for i in 0..<4 {
             var n: CGPDFReal = 0
             guard CGPDFArrayGetNumber(rectangle, i, &n), n.isFinite, n == expected[i] else { throw loss() }
@@ -1544,4 +1593,215 @@ nonisolated enum ReviewStageVerifier {
         }
         try safePoint()
     }
+}
+
+// T043-only independent read/compare path. It never writes or normalizes PDF
+// objects and does not change the accepted T035/T041/T042 proof paths above.
+extension ReviewStageVerifier {
+    static func verifyCommentMutation(source: Data, candidate: Data, selected: [T035PDFReference: Int],
+                                      visible: Bool?, safePoint: @escaping () throws -> Void) throws {
+        try CommentMutationProof.verify(source: source, candidate: candidate, selected: selected, visible: visible, safePoint: safePoint)
+    }
+}
+
+private nonisolated enum CommentMutationProof {
+    static func verify(source: Data, candidate: Data, selected: [T035PDFReference: Int],
+                       visible: Bool?, safePoint: @escaping () throws -> Void) throws {
+        let before = try T035PDFSyntax(source, safePoint: safePoint)
+        do {
+            let after = try T035PDFSyntax(candidate, safePoint: safePoint)
+            guard let p = CGDataProvider(data: source as CFData), let old = CGPDFDocument(p),
+                  let q = CGDataProvider(data: candidate as CFData), let new = CGPDFDocument(q) else { throw loss() }
+            try Comparison(before: before, after: after, original: old, candidate: new,
+                selected: selected, visible: visible, safePoint: safePoint).run()
+        } catch let error as OperationError where error.code == .cancelled || error.code == .resourceLimit { throw error }
+        catch { throw loss() }
+    }
+
+    private nonisolated struct Pair: Hashable { let before: T035PDFReference; let after: T035PDFReference }
+    private nonisolated enum CGNode {
+        case object(CGPDFObjectRef), dictionary(CGPDFDictionaryRef)
+        func dictionary() throws -> CGPDFDictionaryRef {
+            switch self {
+            case .dictionary(let d): return d
+            case .object(let o):
+                var d: CGPDFDictionaryRef?
+                guard CGPDFObjectGetValue(o, .dictionary, &d), let d else { throw CommentMutationProof.loss() }; return d
+            }
+        }
+        func child(_ key: Data) throws -> CGNode {
+            guard let key = String(data: key, encoding: .utf8), !key.contains("\0") else { throw CommentMutationProof.loss() }
+            var value: CGPDFObjectRef?
+            guard CGPDFDictionaryGetObject(try dictionary(), key, &value), let value else { throw CommentMutationProof.loss() }
+            return .object(value)
+        }
+        func item(_ index: Int) throws -> CGNode {
+            guard case .object(let o) = self else { throw CommentMutationProof.loss() }
+            var a: CGPDFArrayRef?, item: CGPDFObjectRef?
+            guard CGPDFObjectGetValue(o, .array, &a), let a,
+                  index < CGPDFArrayGetCount(a), CGPDFArrayGetObject(a, index, &item), let item else { throw CommentMutationProof.loss() }
+            return .object(item)
+        }
+        func stream() throws -> (CGPDFDictionaryRef, Data, CGPDFDataFormat) {
+            guard case .object(let o) = self else { throw CommentMutationProof.loss() }
+            var s: CGPDFStreamRef?
+            guard CGPDFObjectGetValue(o, .stream, &s), let s else { throw CommentMutationProof.loss() }
+            var format = CGPDFDataFormat.raw
+            guard let data = CGPDFStreamCopyData(s, &format), CFDataGetLength(data) <= WorkerTransportCodec.maximumStageBytes else {
+                throw OperationError(code: .resourceLimit)
+            }
+            guard let dictionary = CGPDFStreamGetDictionary(s) else { throw CommentMutationProof.loss() }
+            return (dictionary, data as Data, format)
+        }
+    }
+
+    private nonisolated final class Comparison {
+        let before: T035PDFSyntax, after: T035PDFSyntax
+        let oldCG: CGPDFDocument, newCG: CGPDFDocument
+        let oldPages: [T035PDFReference], newPages: [T035PDFReference]
+        let selected: [T035PDFReference: Int], visible: Bool?
+        let deletionPages: Set<T035PDFReference>
+        let safePoint: () throws -> Void
+        var visited = Set<Pair>(), forward: [T035PDFReference: T035PDFReference] = [:], reverse: [T035PDFReference: T035PDFReference] = [:]
+        var annotationArrays = Set<T035PDFReference>(), ordinaryReferences = Set<T035PDFReference>()
+        var visitedNodes = 0, decodedBytes = 0
+
+        init(before: T035PDFSyntax, after: T035PDFSyntax, original: CGPDFDocument, candidate: CGPDFDocument,
+             selected: [T035PDFReference: Int], visible: Bool?, safePoint: @escaping () throws -> Void) throws {
+            self.before = before; self.after = after; self.selected = selected; self.visible = visible; self.safePoint = safePoint
+            guard !original.isEncrypted, !candidate.isEncrypted, !selected.isEmpty else { throw CommentMutationProof.loss() }
+            oldCG = original; newCG = candidate
+            oldPages = try before.pageReferences(); newPages = try after.pageReferences()
+            // Independently bind the supplied selection to actual original
+            // occurrences and flags before permitting any /F exemption.
+            var matched = Set<T035PDFReference>()
+            for page in oldPages {
+                for item in try before.annotations(page: page) {
+                    try safePoint()
+                    guard case .reference(let ref) = item else { throw CommentMutationProof.loss() }
+                    guard let expected = selected[ref] else { continue }
+                    guard matched.insert(ref).inserted else { throw CommentMutationProof.loss() }
+                    let dictionary = try before.dictionary(item)
+                    if let flags = dictionary[CommentMutationProof.key("F")] {
+                        guard let actual = before.integer(flags), (0...1023).contains(actual), actual == expected else { throw CommentMutationProof.loss() }
+                    } else { guard expected == 0 else { throw CommentMutationProof.loss() } }
+                }
+            }
+            guard matched == Set(selected.keys) else { throw CommentMutationProof.loss() }
+            deletionPages = visible == nil ? Set(try oldPages.filter { page in
+                try before.annotations(page: page).contains { if case .reference(let ref) = $0 { return selected[ref] != nil }; return false }
+            }) : []
+            guard oldPages.count == newPages.count, original.numberOfPages == oldPages.count,
+                  candidate.numberOfPages == newPages.count else { throw CommentMutationProof.loss() }
+        }
+
+        func run() throws {
+            guard let old = oldCG.catalog, let new = newCG.catalog else { throw CommentMutationProof.loss() }
+            try compare(before.root, after.root, .dictionary(old), .dictionary(new), depth: 0)
+            // Size is xref bookkeeping; Root is already proved as a complete
+            // graph. All remaining trailer metadata/IDs retain exact values.
+            let keys = Set(before.trailer.keys).subtracting([CommentMutationProof.key("Size"), CommentMutationProof.key("Root")])
+            guard keys == Set(after.trailer.keys).subtracting([CommentMutationProof.key("Size"), CommentMutationProof.key("Root")]) else { throw CommentMutationProof.loss() }
+            for name in keys {
+                let left: CGNode?, right: CGNode?
+                if name == CommentMutationProof.key("Info") {
+                    guard let a = oldCG.info, let b = newCG.info else { throw CommentMutationProof.loss() }
+                    left = .dictionary(a); right = .dictionary(b)
+                } else { left = nil; right = nil }
+                try compare(before.trailer[name]!, after.trailer[name]!, left, right, depth: 0)
+            }
+            guard try before.hasCanonicalUnpairedNumbers(paired: Set(forward.keys)),
+                  try after.hasCanonicalUnpairedNumbers(paired: Set(reverse.keys)) else { throw CommentMutationProof.loss() }
+            try safePoint()
+        }
+
+        func compare(_ a: T035PDFValue, _ b: T035PDFValue, _ x: CGNode?, _ y: CGNode?,
+                     depth: Int, flags: Int? = nil, selectedPage: Bool = false, annotationArray: Bool = false) throws {
+            try safePoint(); visitedNodes += 1
+            guard depth <= 96, visitedNodes <= T035PDFSyntax.maximumNodes else { throw OperationError(code: .resourceLimit) }
+            switch (a, b) {
+            case (.number(let p), .number(let q)):
+                guard p == q else { throw CommentMutationProof.loss() }
+            case (.reference(let p), .reference(let q)):
+                // An Annots array aliased into another retained role cannot
+                // acquire a deletion exemption through traversal order.
+                if annotationArray {
+                    guard !ordinaryReferences.contains(p) else { throw CommentMutationProof.loss() }
+                    annotationArrays.insert(p)
+                } else {
+                    guard !annotationArrays.contains(p) else { throw CommentMutationProof.loss() }
+                    ordinaryReferences.insert(p)
+                }
+                guard forward[p] == nil || forward[p] == q, reverse[q] == nil || reverse[q] == p else { throw CommentMutationProof.loss() }
+                forward[p] = q; reverse[q] = p
+                guard visited.insert(Pair(before: p, after: q)).inserted else { return }
+                if visible == nil, selected[p] != nil { throw CommentMutationProof.loss() }
+                let pageIndex = oldPages.firstIndex(of: p)
+                if let pageIndex { guard q == newPages[pageIndex] else { throw CommentMutationProof.loss() } }
+                try compare(before.object(p), after.object(q), x, y, depth: depth + 1,
+                    flags: selected[p], selectedPage: deletionPages.contains(p), annotationArray: annotationArray)
+            case (.dictionary(let p), .dictionary(let q)):
+                var removed = Set<Data>()
+                if let flags, let visible {
+                    let expected = visible ? flags & ~(2 | 32) : flags | 2
+                    if expected != flags {
+                        guard q[CommentMutationProof.key("F")] == .number(String(expected)) else { throw CommentMutationProof.loss() }
+                        removed.insert(CommentMutationProof.key("F"))
+                    }
+                }
+                if selectedPage, visible == nil {
+                    removed.insert(CommentMutationProof.key("Annots"))
+                    let left = p[CommentMutationProof.key("Annots")], right = q[CommentMutationProof.key("Annots")]
+                    if let left, let right {
+                        try compare(left, right, x.map { try $0.child(CommentMutationProof.key("Annots")) },
+                            y.map { try $0.child(CommentMutationProof.key("Annots")) }, depth: depth + 1, annotationArray: true)
+                    } else if let left {
+                        let items = try before.array(left)
+                        guard !items.isEmpty, items.allSatisfy({ if case .reference(let r) = $0 { return selected[r] != nil }; return false }) else { throw CommentMutationProof.loss() }
+                    } else { guard right == nil else { throw CommentMutationProof.loss() } }
+                }
+                try dictionaries(p, q, x, y, removing: removed, depth: depth + 1)
+            case (.array(let p), .array(let q)):
+                if annotationArray {
+                    let kept = p.indices.filter { if case .reference(let r) = p[$0] { return selected[r] == nil }; return true }
+                    guard kept.count == q.count else { throw CommentMutationProof.loss() }
+                    for (next, index) in kept.enumerated() {
+                        try compare(p[index], q[next], x.map { try $0.item(index) }, y.map { try $0.item(next) }, depth: depth + 1)
+                    }
+                } else {
+                    guard p.count == q.count else { throw CommentMutationProof.loss() }
+                    for i in p.indices { try compare(p[i], q[i], x.map { try $0.item(i) }, y.map { try $0.item(i) }, depth: depth + 1) }
+                }
+            case (.stream(let p, let rawA), .stream(let q, let rawB)):
+                // This is the FINAL retained graph, not raw SDK transport.
+                // Encoded bytes and every transport dictionary value must be
+                // exact in addition to the bounded independent/CG decodes.
+                guard rawA == rawB else { throw CommentMutationProof.loss() }
+                guard let x, let y else { throw CommentMutationProof.loss() }
+                let left = try before.decodedStream(rawA, dictionary: p), right = try after.decodedStream(rawB, dictionary: q)
+                decodedBytes += left.count + right.count
+                guard decodedBytes <= WorkerTransportCodec.maximumStageBytes * 2 else { throw OperationError(code: .resourceLimit) }
+                guard left == right else { throw CommentMutationProof.loss() }
+                // The bounded independent decoder establishes the allocation
+                // ceiling BEFORE the second consumer asks CG to decode.
+                let old = try x.stream(), new = try y.stream()
+                guard old.2 == .raw, new.2 == .raw, old.1 == left, new.1 == right else { throw CommentMutationProof.loss() }
+                try dictionaries(p, q, .dictionary(old.0), .dictionary(new.0),
+                    removing: [], depth: depth + 1)
+            default: guard a == b else { throw CommentMutationProof.loss() }
+            }
+        }
+
+        func dictionaries(_ a: [Data: T035PDFValue], _ b: [Data: T035PDFValue], _ x: CGNode?, _ y: CGNode?,
+                          removing: Set<Data>, depth: Int) throws {
+            let keys = Set(a.keys).subtracting(removing)
+            guard keys == Set(b.keys).subtracting(removing) else { throw CommentMutationProof.loss() }
+            for name in keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+                try compare(a[name]!, b[name]!, x.map { try $0.child(name) }, y.map { try $0.child(name) }, depth: depth + 1)
+            }
+        }
+
+    }
+    private static func key(_ text: String) -> Data { Data(text.utf8) }
+    private static func loss() -> OperationError { OperationError(code: .fidelityRequiresReview) }
 }

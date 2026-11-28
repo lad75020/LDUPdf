@@ -19,6 +19,8 @@ extension FocusedValues {
                 else { application.requestWindow(.openPanel); openWindow(id: "reader") }
             }.keyboardShortcut("o")
                 .disabled(!canOpen)
+            Button("Create PDF…") { visibleWindow?.showCreation() }.keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(visibleWindow?.canCreate != true)
             Menu("Open Recent") {
                 ForEach(application.recentURLs, id: \.self) { url in
                     Button(url.lastPathComponent) {
@@ -34,6 +36,7 @@ extension FocusedValues {
                 .disabled(window?.canSave != true)
             Button("Save As…") { window?.save() }.keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(window?.canSave != true)
+            Button("Export…") { visibleWindow?.showExport() }.disabled(visibleWindow?.canConvert != true)
             Button("Close Document") { window?.closeActive() }.keyboardShortcut("w")
                 .disabled(window?.active == nil || application.isBusy)
         }
@@ -46,6 +49,12 @@ extension FocusedValues {
         CommandGroup(after: .textEditing) {
             Button("Edit Text") { window?.showEditor() }.keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(window?.active?.canRead != true || application.isBusy)
+            Button("Review") { window?.showReview() }.keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(window?.active?.canRead != true || application.isBusy)
+            Button("Organize") { visibleWindow?.showOrganizer() }.keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(visibleWindow?.active?.canRead != true || application.isBusy)
+            Button("Compare") { visibleWindow?.showComparison() }.keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled(visibleWindow?.active?.canRead != true || application.isBusy)
             Button("Find…") { window?.find() }.keyboardShortcut("f")
                 .disabled(window?.active?.canSearch != true || application.isBusy)
         }

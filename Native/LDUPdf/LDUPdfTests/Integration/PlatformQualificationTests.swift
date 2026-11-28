@@ -354,6 +354,27 @@ import XCTest
             }
         }
     }
+    func testStoredAppearanceBackgroundFillDirectAndFoundation() async throws {
+        let text = "BT /F1 12 Tf 2 8 Td (FIXED VALUE) Tj ET"
+        try await requireReviewPositive(E2PlatformPDF.backgroundFillInput("0.2 0.4 0.6 rg 0 0 120 25 re f 0 g \(text)"))
+        try await requireReviewPositive(E2PlatformPDF.backgroundFillInput(
+            "q 0.3 g 0.125 0.125 119.75 24.75 re f Q q 1 2 100 20 re W n 1 g \(text) Q"))
+    }
+
+    func testStoredAppearanceRefusesInvalidBackgroundFillDirectAndFoundation() async throws {
+        let fill = "0.5 g 0 0 120 25 re f"
+        let text = "BT /F1 12 Tf 2 8 Td (FIXED VALUE) Tj ET"
+        for payload in [
+            "\(fill) 0.5 0.5 0.5 rg \(text)",
+            // Text inherits the fill colour when none is set after it: indistinguishable, refused.
+            "0.2 0.4 0.6 rg 0 0 120 25 re f \(text)",
+            "q 0 0 120 25 re W n \(fill) Q \(text)",
+            "\(fill) 0 g BT /F1 0.000000000001 Tf 2 8 Td (FIXED VALUE) Tj ET"
+        ] {
+            try await requireContractRefusal(E2PlatformPDF.backgroundFillInput(payload), gate: "stale-appearance")
+        }
+    }
+
     func testSurvivorSemanticEvidenceDetectsDecodedByteValueAndMissingKey() async throws {
         try await work {
             let source = E2PlatformPDF.survivorEvidenceInput()
@@ -1635,6 +1656,12 @@ private nonisolated enum E2PlatformPDF {
         case "unregistered": values[0] = values[0].replacingOccurrences(of: "/Fields [10 0 R 16 0 R]", with: "/Fields [10 0 R]")
         default: break
         }
+        return assemble(values)
+    }
+
+    static func backgroundFillInput(_ payload: String) -> Data {
+        var values = reviewObjects("visible")
+        values[17] = stream(payload + "\n", dictionary: "/Type /XObject /Subtype /Form /BBox [0 0 120 25] /Resources << /Font << /F1 7 0 R >> >>")
         return assemble(values)
     }
 

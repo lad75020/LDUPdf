@@ -101,10 +101,10 @@ import XCTest
         XCTAssertEqual(try Data(contentsOf:destination),final.readOnlyData)
         XCTAssertEqual(try Data(contentsOf:root.appendingPathComponent("original.pdf")),source)
     }
-    private func host() async throws -> (URL, ReaderDocumentService, DocumentSession, Data) {
+    private func host(fixture: Data? = nil) async throws -> (URL, ReaderDocumentService, DocumentSession, Data) {
         let root = try physicalTestTemporaryDirectory().appendingPathComponent("T041-owned-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let bytes = T039ReviewFixture.pdf(), source = root.appendingPathComponent("original.pdf")
+        let bytes = fixture ?? T039ReviewFixture.pdf(), source = root.appendingPathComponent("original.pdf")
         try bytes.write(to: source, options: .withoutOverwriting); add(pdf(bytes, "T041-ordinary-source"))
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let store = root.appendingPathComponent("store")
@@ -227,6 +227,12 @@ import ImageIO
         } catch { collision = (error as? OperationError)?.code; qualificationError(error, label: "new-copy-collision") }
         XCTAssertEqual(collision, .nameCollision)
         XCTAssertEqual(try Data(contentsOf: destination), output)
+        let reopened = try await service.open(.init(id: UUID(), selectedURL: destination, role: .sourceRead))
+        XCTAssertNotEqual(reopened.sessionID, session.sessionID)
+        try await qualificationPrivateBytes(service, session: reopened, expected: published)
+        try await Self.qualificationNative {
+            try Self.qualificationAttachment(published, id: id, name: name, payload: T035Fixture.payload)
+        }
         try qualificationClean(root, service, source: source)
         try await qualificationSubsequent(root, service, session: saved, prior: output, original: source)
     }
@@ -2331,3 +2337,301 @@ import ImageIO
     }
 }
 // END finish practical XPC qualification append (SOURCE PREPARED / NATIVE UNRUN)
+
+@MainActor extension ReviewWorkerRoundTripTests {
+    func testT045HostOrdinaryFreeTextRotatedCroppedNewCopy() async throws {
+        try await t045OrdinaryCommentNewCopy(.freeText)
+    }
+
+    func testT045HostOrdinaryTextBoxRotatedCroppedNewCopy() async throws {
+        try await t045OrdinaryCommentNewCopy(.textBox)
+    }
+
+    func testT045HostOrdinaryCalloutRotatedCroppedNewCopy() async throws {
+        try await t045OrdinaryCommentNewCopy(.callout)
+    }
+
+    func testT045HostCalloutLeaderRotatedCroppedSaveAsReopen() async throws {
+        try await t045OrdinaryCommentNewCopy(.callout, contents: "Leader T045", author: "Editor",
+            leader: [.init(x: 18, y: 104), .init(x: 28, y: 64), .init(x: 40, y: 64)])
+    }
+
+    func testT045HostOrdinaryFreeTextDistinctRequestNewCopy() async throws {
+        try await t045OrdinaryCommentNewCopy(.freeText, contents: "visible T041", author: "Editor")
+    }
+
+    func testT045PublishAndReopenAllMarkupKinds() async throws {
+        let quad = PDFQuad(lowerLeft: .init(x: 40, y: 180), lowerRight: .init(x: 140, y: 180),
+            upperRight: .init(x: 140, y: 200), upperLeft: .init(x: 40, y: 200))
+        for kind in [ReviewMarkupKind.highlight, .underline, .squiggle, .strikeout] {
+            try await t045PublishAndReopen(kind.rawValue) { page, id in
+                .addMarkup(pageID: page, annotationID: id, subtype: kind, quads: [quad],
+                    color: .init(red: 1, green: 0, blue: 0, alpha: 1), author: "Reviewer")
+            }
+        }
+    }
+
+    func testT045PublishAndReopenAllShapeKinds() async throws {
+        for kind in [ReviewShapeKind.line, .arrow, .rectangle, .ellipse, .polygon, .polyline] {
+            try await t045PublishAndReopen(kind.rawValue) { page, id in
+                let points: [PDFPoint] = kind == .line || kind == .arrow
+                    ? [.init(x: 40, y: 40), .init(x: 140, y: 80)]
+                    : [.init(x: 40, y: 40), .init(x: 140, y: 40), .init(x: 140, y: 80)]
+                return .addShape(pageID: page, annotationID: id, kind: kind, points: points,
+                    color: .init(red: 1, green: 0, blue: 0, alpha: 1), width: 2)
+            }
+        }
+    }
+
+    func testT045PublishAndReopenNoteAndInk() async throws {
+        try await t045PublishAndReopen("note") { page, id in
+            .addComment(pageID: page, annotationID: id, subtype: .note,
+                bounds: .init(x: 40, y: 40, width: 100, height: 40), contents: "T041 visible",
+                author: "Reviewer", calloutPoints: nil)
+        }
+        try await t045PublishAndReopen("ink") { page, id in
+            .addInk(pageID: page, annotationID: id, strokes: [[.init(x: 40, y: 40), .init(x: 140, y: 80)]],
+                width: 2, color: .init(red: 1, green: 0, blue: 0, alpha: 1), author: "Reviewer")
+        }
+    }
+
+    func testT045PublishAndReopenMeasurements() async throws {
+        let calibration = try ReviewCalibration(unit: .inches, pointsPerUnit: 72)
+        for kind in [ReviewMeasurementKind.length, .area, .perimeter] {
+            let points: [PDFPoint] = kind == .length ? [.init(x: 40, y: 80), .init(x: 184, y: 80)] : Self.qualificationPolygon
+            try await t045PublishAndReopen("measure-\(kind.rawValue)", rotated: false) { page, id in
+                .measure(pageID: page, annotationID: id, kind: kind, calibration: calibration, points: points)
+            }
+        }
+    }
+
+    func testT045PublishAndReopenAssetsAndSignatures() async throws {
+        for (kind, asset) in [(ReviewAssetKind.sticker, "review.sticker.smile"), (.stamp, "review.stamp.check")] {
+            try await t045PublishAndReopen(kind.rawValue, rotated: false) { page, id in
+                .placeAsset(pageID: page, annotationID: id, bounds: .init(x: 60, y: 160, width: 72, height: 72),
+                    kind: kind, bundledAssetID: asset)
+            }
+        }
+        for (label, mark) in [("typed-signature", ReviewVisualMark.typed(text: "Ada", fontName: "Helvetica")),
+                              ("drawn-signature", Self.qualificationDrawnMark)] {
+            try await t045PublishAndReopen(label, rotated: false) { page, id in
+                .placeVisualSignature(pageID: page, annotationID: id,
+                    bounds: .init(x: 40, y: 150, width: 200, height: 70), mark: mark)
+            }
+        }
+    }
+
+    private func t045PublishAndReopen(_ label: String, rotated: Bool = true,
+        command: (PageID, UUID) -> ReviewCommand) async throws {
+        let (root, service, original, source) = try await host(fixture: rotated ? T039ReviewFixture.pdf(importFlags: 1) : nil)
+        let selectedIndex = rotated ? 5 : 4
+        let page = original.pageIDs[1], base = try XCTUnwrap(original.currentRevisionID), id = UUID()
+        let prefix = "T045-q3-" + label
+        let request = command(page, id)
+        add(pdf(source, prefix + "-source"))
+        qualificationData(try JSONEncoder().encode(request), name: prefix + "-request", type: "public.json")
+        let result = try await qualificationReview(root, service, original, source: source, command: request, operation: UUID())
+        let rev = try XCTUnwrap(result.session.currentRevisionID)
+        XCTAssertNotEqual(rev, base)
+        XCTAssertEqual(result.delta.affectedPageIDs, [page])
+        let destination = root.appendingPathComponent(prefix + ".pdf")
+        _ = try await service.saveCopy(session: original.sessionID, revision: rev,
+            selection: .init(id: UUID(), selectedURL: destination, role: .outputWrite), operationID: UUID())
+        let published = try Data(contentsOf: destination)
+        add(pdf(published, prefix + "-published"))
+        try await qualificationPrivateBytes(service, session: result.session, expected: published)
+        let reopened = try await service.open(.init(id: UUID(), selectedURL: destination, role: .sourceRead))
+        XCTAssertNotEqual(original.sessionID, reopened.sessionID)
+        try await qualificationPrivateBytes(service, session: reopened, expected: published)
+        try await Self.qualificationNative {
+            let syntax = try T035PDFSyntax(published), pages = try syntax.pageReferences()
+            let items = try syntax.annotations(page: pages[1])
+            XCTAssertEqual(items.count, selectedIndex + 1)
+            let selected = try syntax.dictionary(XCTUnwrap(items.last))
+            XCTAssertEqual(selected[Data("NM".utf8)], .string(Data(id.uuidString.utf8)))
+            XCTAssertEqual(selected[Data("P".utf8)], .reference(pages[1]))
+            try T035Conservation.verify(source: source, candidate: published, pageIndex: 1, annotationIndex: selectedIndex, operation: .add)
+        }
+        try qualificationClean(root, service, source: source)
+    }
+
+    private func t045OrdinaryCommentNewCopy(_ kind: ReviewCommentKind, contents: String = "T041 visible",
+        author: String = "Reviewer", x: Double = 40, leader: [PDFPoint]? = nil) async throws {
+        let profile = "T045-host-rotated-cropped-\(kind.rawValue)"
+        let root = try physicalTestTemporaryDirectory().appendingPathComponent(profile + "-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let sourceURL = root.appendingPathComponent("original.pdf")
+        let fixture = T039ReviewFixture.pdf(importFlags: 1)
+        try fixture.write(to: sourceURL, options: .withoutOverwriting)
+        let source = try Data(contentsOf: sourceURL)
+        add(pdf(source, profile + "-source"))
+        XCTAssertEqual(source, fixture)
+        defer { XCTAssertEqual(try Data(contentsOf: sourceURL), source) }
+
+        let store = root.appendingPathComponent("store")
+        let service = try ReaderDocumentService(store: SessionStore(rootURL: store), workspaceURL: store, client: DocumentWorkerClient())
+        addTeardownBlock { try await service.finish() }
+        var phase = "source-open"
+        defer {
+            qualificationText("phase=\(phase) boundary=\(service.reviewBoundaryForQualification.rawValue) foundationDrained=\(service.client.foundationDrained) cleanupUncertain=\(service.cleanupUncertain)", name: profile + "-exit")
+        }
+        let original = try await service.open(.init(id: UUID(), selectedURL: sourceURL, role: .sourceRead))
+        XCTAssertEqual(service.reviewBoundaryForQualification, .bootstrapPassed)
+        phase = "source-snapshot"
+        let base = try XCTUnwrap(original.currentRevisionID)
+        let sourceIdentity = try XCTUnwrap(original.sourceIdentity)
+        XCTAssertEqual(sourceIdentity.contentHash, Self.qualificationHash(source))
+        XCTAssertEqual(original.pageIDs.count, 2)
+        let page = try XCTUnwrap(original.pageIDs.dropFirst().first)
+        XCTAssertFalse(original.dirty)
+        let before = try await service.snapshot(session: original.sessionID)
+        XCTAssertEqual(before, original)
+        try await qualificationPrivateBytes(service, session: before, expected: source)
+
+        let annotationID = UUID(), operationID = UUID()
+        let command = ReviewCommand.addComment(pageID: page, annotationID: annotationID, subtype: kind,
+            bounds: .init(x: x, y: 40, width: 100, height: 40), contents: contents, author: author,
+            calloutPoints: kind == .callout ? leader ?? [.init(x: 25, y: 30), .init(x: 40, y: 40)] : nil)
+        qualificationData(try JSONEncoder().encode(command), name: profile + "-command", type: "public.json")
+        let destination = root.appendingPathComponent(profile + "-published.pdf")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        phase = "host-review"
+        let result: ReviewCommitResult
+        do {
+            result = try await service.review(session: original.sessionID, revision: base, command: command, operationID: operationID)
+        } catch {
+            let reviewError = error
+            qualificationText("operation=\(operationID) boundary=\(service.reviewBoundaryForQualification.rawValue) code=\((reviewError as? OperationError)?.code.rawValue ?? "non-OperationError")", name: profile + "-review-error")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            do {
+                let unchanged = try await service.snapshot(session: original.sessionID)
+                XCTAssertEqual(unchanged, before)
+                try await qualificationPrivateBytes(service, session: unchanged, expected: source)
+            } catch {
+                XCTFail("Could not verify unchanged private source after review error: \(error)")
+            }
+            throw reviewError
+        }
+        qualificationText("operation=\(operationID) boundary=\(service.reviewBoundaryForQualification.rawValue)", name: profile + "-review-return")
+
+        phase = "committed-snapshot"
+        let revision = try XCTUnwrap(result.session.currentRevisionID)
+        XCTAssertNotEqual(revision, base)
+        XCTAssertEqual(result.annotationID, annotationID)
+        XCTAssertEqual(result.delta.baseRevisionID, base)
+        XCTAssertEqual(result.delta.newRevisionID, revision)
+        XCTAssertEqual(result.delta.undoRevisionID, base)
+        XCTAssertEqual(result.delta.affectedPageIDs, [page])
+        XCTAssertEqual(result.delta.affectedResourceIDs, [])
+        let committed = try await service.snapshot(session: original.sessionID)
+        XCTAssertEqual(committed, result.session)
+        XCTAssertEqual(committed.sessionID, original.sessionID)
+        XCTAssertEqual(committed.pageIDs, original.pageIDs)
+        XCTAssertEqual(committed.sourceIdentity, original.sourceIdentity)
+        XCTAssertTrue(committed.dirty)
+        XCTAssertEqual(committed.revisions.count, original.revisions.count + 1)
+        let stored = try XCTUnwrap(committed.revisions.first { $0.revisionID == revision })
+        XCTAssertEqual(stored.parentRevisionID, base)
+        XCTAssertEqual(stored.triggeringOperationID, operationID)
+        XCTAssertEqual(stored.verificationState, .verified)
+        let view = try await service.presentationSnapshot(session: original.sessionID, revision: revision)
+        let output = view.readOnlyData
+        XCTAssertNotEqual(output, source)
+        XCTAssertEqual(stored.contentHash, Self.qualificationHash(output))
+        XCTAssertEqual(stored.byteCount, Int64(output.count))
+        try await qualificationPrivateBytes(service, session: committed, expected: output)
+
+        phase = "publish-new-copy"
+        let saved = try await service.saveCopy(session: original.sessionID, revision: revision,
+            selection: .init(id: UUID(), selectedURL: destination, role: .outputWrite), operationID: UUID())
+        let published = try Data(contentsOf: destination)
+        add(pdf(published, profile + "-published"))
+        XCTAssertFalse(saved.dirty)
+        XCTAssertEqual(published, output)
+
+        phase = "reopen-new-copy"
+        let reopened = try await service.open(.init(id: UUID(), selectedURL: destination, role: .sourceRead))
+        XCTAssertNotEqual(reopened.sessionID, original.sessionID)
+        XCTAssertEqual(reopened.revisions.count, 1)
+        XCTAssertFalse(reopened.dirty)
+        XCTAssertEqual(reopened.pageIDs.count, original.pageIDs.count)
+        let reopenedIdentity = try XCTUnwrap(reopened.sourceIdentity)
+        XCTAssertNotEqual(reopenedIdentity.resourceIdentifier, sourceIdentity.resourceIdentifier)
+        XCTAssertEqual(reopenedIdentity.contentHash, Self.qualificationHash(published))
+        try await qualificationPrivateBytes(service, session: reopened, expected: published)
+        let reopenedRevision = try XCTUnwrap(reopened.currentRevisionID)
+        let reopenedView = try await service.presentationSnapshot(session: reopened.sessionID, revision: reopenedRevision)
+        let reopenedBytes = reopenedView.readOnlyData
+        XCTAssertEqual(reopenedBytes, published)
+
+        phase = "published-pdf-facts"
+        try await Self.qualificationNative {
+            try Self.t045OrdinaryCommentFacts(source: source, published: published, annotationID: annotationID,
+                kind: kind, contents: contents, author: author, x: x, leader: leader)
+            if let leader {
+                for point in [leader[0], .init(x: 23, y: 84), .init(x: 34, y: 64)] {
+                    XCTAssertTrue(try T045CalloutLeaderRaster.hasInk(reopenedBytes, id: annotationID, near: point),
+                        "Reopened appearance has no leader ink at \(point)")
+                }
+                XCTAssertFalse(try T045CalloutLeaderRaster.hasInk(reopenedBytes, id: annotationID, near: .init(x: 161, y: 33)))
+            }
+        }
+        try qualificationClean(root, service, source: source)
+        phase = "checked"
+    }
+
+    nonisolated private static func t045OrdinaryCommentFacts(source: Data, published: Data, annotationID: UUID,
+        kind: ReviewCommentKind, contents: String, author: String, x: Double, leader: [PDFPoint]?) throws {
+        let originalPDF = try XCTUnwrap(CGPDFDocument(try XCTUnwrap(CGDataProvider(data: source as CFData))))
+        let publishedPDF = try XCTUnwrap(CGPDFDocument(try XCTUnwrap(CGDataProvider(data: published as CFData))))
+        XCTAssertEqual(originalPDF.numberOfPages, 2)
+        XCTAssertEqual(publishedPDF.numberOfPages, 2)
+        for pageNumber in [1, 2] {
+            let originalPage = try XCTUnwrap(originalPDF.page(at: pageNumber))
+            let publishedPage = try XCTUnwrap(publishedPDF.page(at: pageNumber))
+            let crop = originalPage.getBoxRect(.cropBox), media = originalPage.getBoxRect(.mediaBox)
+            if pageNumber == 2 {
+                XCTAssertEqual(originalPage.rotationAngle, 90)
+                XCTAssertEqual(crop, CGRect(x: 10, y: 20, width: 280, height: 360))
+                XCTAssertEqual(media, CGRect(x: 0, y: 0, width: 300, height: 400))
+            }
+            XCTAssertEqual(publishedPage.rotationAngle, originalPage.rotationAngle)
+            XCTAssertEqual(publishedPage.getBoxRect(.cropBox), crop)
+            XCTAssertEqual(publishedPage.getBoxRect(.mediaBox), media)
+        }
+        try T035Conservation.verify(source: source, candidate: published, pageIndex: 1, annotationIndex: 5, operation: .add)
+        let syntax = try T035PDFSyntax(published)
+        let pages = try syntax.pageReferences()
+        let secondPage = try XCTUnwrap(pages.dropFirst().first)
+        let items = try syntax.annotations(page: secondPage)
+        XCTAssertEqual(items.count, 6)
+        let selected = try syntax.dictionary(try XCTUnwrap(items.dropFirst(5).first))
+        XCTAssertEqual(selected[Data("NM".utf8)], .string(Data(annotationID.uuidString.utf8)))
+        XCTAssertEqual(selected[Data("Subtype".utf8)], .name(Data("FreeText".utf8)))
+        XCTAssertEqual(selected[Data("DA".utf8)], .string(Data("/Helvetica 12 Tf 0 g".utf8)),
+            "Published FreeText-family default appearance must be a PDF string")
+        let appearance = try syntax.dictionary(try XCTUnwrap(selected[Data("AP".utf8)]))
+        guard case .stream(let form, _) = try syntax.resolve(try XCTUnwrap(appearance[Data("N".utf8)])) else {
+            throw OperationError(code: .verificationFailed)
+        }
+        let document = try XCTUnwrap(PDFDocument(data: published)), page = try XCTUnwrap(document.page(at: 1))
+        let annotation = try XCTUnwrap(page.annotations.first { ($0.value(forAnnotationKey: .name) as? String) == annotationID.uuidString })
+        XCTAssertEqual(page.annotations.count, 6)
+        XCTAssertTrue(annotation.bounds.contains(CGRect(x: x, y: 40, width: 100, height: 40)))
+        XCTAssertEqual(annotation.contents, contents)
+        XCTAssertEqual(annotation.userName, author)
+        if kind == .callout {
+            XCTAssertEqual(selected[Data("IT".utf8)], .name(Data("FreeTextCallout".utf8)))
+            XCTAssertNil(selected[Data("LE".utf8)])
+            try finishXPCNumbers(try syntax.resolve(try XCTUnwrap(selected[Data("CL".utf8)])),
+                expected: leader?.flatMap { [$0.x, $0.y] } ?? [25, 30, 40, 40])
+            try finishXPCNumbers(selected[Data("Rect".utf8)], expected: leader == nil ? [24, 29, 140, 80] : [17, 40, 140, 105])
+            try finishXPCNumbers(selected[Data("RD".utf8)], expected: leader == nil ? [16, 0, 0, 11] : [23, 25, 0, 0])
+            try finishXPCNumbers(form[Data("BBox".utf8)], expected: leader == nil ? [0, 0, 116, 51] : [0, 0, 123, 65])
+            XCTAssertNil(form[Data("Matrix".utf8)])
+        } else {
+            try finishXPCNumbers(selected[Data("Rect".utf8)], expected: [x, 40, x + 100, 80])
+        }
+    }
+}

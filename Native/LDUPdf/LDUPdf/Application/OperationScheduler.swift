@@ -79,6 +79,7 @@ actor OperationScheduler<Output: Sendable> {
         guard !blocked, !recovering else { throw OperationError(code: .recoveryRequired) }
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         try request.validate()
+        try request.command.requireImplementedFormsExecution()
         guard entries[request.operationID] == nil, !keys.contains(request.idempotencyKey) else {
             throw OperationError(code: .revisionConflict)
         }
@@ -117,6 +118,29 @@ actor OperationScheduler<Output: Sendable> {
         guard let entry = entries[id], case .reader(.describe) = entry.request.command,
               entry.request.outputIntent == nil, entry.request.consentReceipt == nil,
               (entry.request.additionalSources ?? []).isEmpty else { throw OperationError(code: .unsupportedContent) }
+        return try await consumeTerminalValue(for: id)
+    }
+
+    /// The dedicated move caller consumes its own exactly bound result, never a legacy page job.
+    func takeEphemeralMoveValue(for request: OperationRequest) async throws -> Result<Output, OperationError> {
+        guard case .pages(.move) = request.command, entries[request.operationID]?.request == request else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        return try await consumeTerminalValue(for: request.operationID)
+    }
+
+    /// Call-local T051 results, admitted only with their exact typed request.
+    func takeEphemeralPagesValue(for request: OperationRequest) async throws -> Result<Output, OperationError> {
+        guard entries[request.operationID]?.request == request,
+              request.outputIntent == nil, request.consentReceipt == nil else { throw OperationError(code: .unsupportedContent) }
+        switch request.command {
+        case .pages(.move): throw OperationError(code: .unsupportedContent)
+        case .pages, .compare: return try await consumeTerminalValue(for: request.operationID)
+        default: throw OperationError(code: .unsupportedContent)
+        }
+    }
+
+    private func consumeTerminalValue(for id: UUID) async throws -> Result<Output, OperationError> {
         let result = try await value(for: id)
         guard active?.id != id, !queue.contains(id), let completed = entries[id], completed.result != nil,
               completed.waiter == nil else { throw OperationError(code: .verificationFailed) }

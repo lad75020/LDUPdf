@@ -105,10 +105,12 @@ nonisolated enum PageTransformAdmission {
         case .replace(let s, let sources):
             let target = try selected(s, .retained).map(\.ordinal)
             let copies = try sources.flatMap { try selected($0, .replaced) }
-            guard let first = target.first, target == Array(first..<(first + target.count)), copies.count == target.count else {
+            guard !target.isEmpty, zip(target, target.dropFirst()).allSatisfy({ $0.0 < $0.1 }), copies.count == target.count else {
                 throw OperationError(code: .unsupportedContent)
             }
-            result = [Array(retained.prefix(first)) + copies + Array(retained.dropFirst(first + target.count))]
+            var replaced = retained
+            for (position, copy) in zip(target, copies) { replaced[position] = copy }
+            result = [replaced]
         case .extract(let s): result = [try selected(s, .inserted)]
         case .split(let groups): result = try groups.map { try selected($0, .inserted) }
         case .merge(let sources): result = [try sources.flatMap { try selected($0, .inserted) }]

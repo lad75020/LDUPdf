@@ -34,8 +34,8 @@ import SwiftUI
         .task(id: state.model.snapshot.currentRevisionID) { if managesDisplayLifetime { await state.loadPresentation() } }
         .onChange(of: state.pageString) { _, value in pageInput = value }
         .onChange(of: state.zoomString) { _, value in zoomInput = value }
-        .onChange(of: state.model.snapshot.currentRevisionID) { state.editor.invalidateSelection() }
-        .onChange(of: state.model.snapshot.permissionSnapshot) { state.editor.invalidateSelection() }
+        .onChange(of: state.model.snapshot.currentRevisionID) { state.editor.invalidateSelection(); state.review.invalidateSelection() }
+        .onChange(of: state.model.snapshot.permissionSnapshot) { state.editor.invalidateSelection(); state.review.invalidateSelection() }
         .onChange(of: state.model.presentation.isClosed) { _, closed in if closed { state.cancelPresentation() } }
         .onChange(of: state.loadState) { _, value in
             if (value == .rendering || value == .readable || value == .cancelled || value == .failed),
@@ -122,10 +122,14 @@ import SwiftUI
                 onMeasurement: { if state.presentationID == displayID { state.record($0, session: payload.sessionID, revision: payload.revisionID) } },
                 onError: { if state.presentationID == displayID { state.displayFailed($0, session: payload.sessionID, revision: payload.revisionID) } },
                 editorSelection: state.editor.visible ? (state.editor.selection?.token ?? state.editor.selectedImportedPresentation?.selector.token) : nil,
-                onEditorHit: state.editor.visible ? { page, point in
+                onEditorHit: (state.editor.visible || (state.review.visible && state.review.capturePagePoints)) ? { page, point in
                     guard state.presentationID == displayID, !state.commandsBlocked else { return }
-                    state.observedPage(page)
-                    Task { await state.editor.hit(reader: state, page: page, point: point) }
+                    if state.review.visible {
+                        state.review.appendPagePoint(point, page: page, reader: state)
+                    } else {
+                        state.observedPage(page)
+                        Task { await state.editor.hit(reader: state, page: page, point: point) }
+                    }
                 } : nil)
                 .id(displayID)
                 .focusable().focused($focus, equals: .document)

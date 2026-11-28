@@ -84,10 +84,10 @@ import Foundation
     }
 
     func execute(_ request: FoundationStageRequest, credential: EphemeralPDFCredential?,
-                 sources: [FileHandle], stages: [FileHandle]) async throws -> FoundationStageReply {
+                 sources: [FileHandle], stages: [FileHandle], ocrProgress: OCRCoordinator.Report? = nil) async throws -> FoundationStageReply {
         try request.validate()
         let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: sources,
-            stages: stages, qualification: false, foundation: request, credential: credential)
+            stages: stages, qualification: false, foundation: request, credential: credential, ocrProgress: ocrProgress)
         return try FoundationStageReply.decode(response, for: request)
     }
 
@@ -126,6 +126,10 @@ import Foundation
     }
     private(set) var lastFoundationObservationForQualification: FoundationQualificationObservation?
     func armFoundationForQualification(_ mode: FoundationQualificationMode) { nextFoundationMode = mode }
+    var activeT101OperationForQualification: UUID? {
+        guard let active, active.foundation?.usesT101Cancellation == true else { return nil }
+        return active.request.operation.operationID
+    }
 
     /// Bounded sideband on the same signed, operation-owned DEBUG control
     /// selector. Observations never certify production drain/admission.
@@ -298,7 +302,8 @@ import Foundation
     #endif
 
     private func transfer(_ request: WorkerTransportRequest, bytes: Data, sources: [FileHandle], stages: [FileHandle], qualification: Bool,
-                          foundation: FoundationStageRequest? = nil, credential: EphemeralPDFCredential? = nil)
+                          foundation: FoundationStageRequest? = nil, credential: EphemeralPDFCredential? = nil,
+                          ocrProgress: OCRCoordinator.Report? = nil)
         async throws -> Data {
         let id = request.operation.operationID
         guard !stopped else { throw OperationError(code: .workerCrashed) }
@@ -335,14 +340,15 @@ import Foundation
         let connection = NSXPCConnection(serviceName: "com.lad75020.LDUPdfDocumentWorker")
         connection.remoteObjectInterface = DocumentWorkerXPCInterfaces.make()
         connection.setCodeSigningRequirement("anchor apple generic and certificate leaf[subject.OU] = \"RJYVGK9S3F\" and identifier \"com.lad75020.LDUPdfDocumentWorker\"")
+        let productionKind = foundation?.productionOperationKind ?? .standard
         #if DEBUG
         let foundationMode = foundation == nil ? nil : nextFoundationMode
-        let kind = foundationMode?.operationKind(phase: foundation?.phase ?? .inspect) ?? .standard
+        let kind = foundationMode?.operationKind(phase: foundation?.phase ?? .inspect) ?? productionKind
         if foundation != nil {
             nextFoundationMode = nil
         }
         #else
-        let kind = FoundationOperationKind.standard
+        let kind = productionKind
         #endif
         let job = ClientTransfer(token: token, connection: connection, handles: copied.handles, request: request,
             qualification: qualification, foundation: foundation)
@@ -399,6 +405,7 @@ import Foundation
                                 proxy.executeFoundationStage(bytes, credential: credential?.withBytes { $0 },
                                     sourceHandles: Array(job.handles.prefix(sources.count)),
                                     stageHandles: Array(job.handles.dropFirst(sources.count)), withReply: reply)
+                                if job.t101CancellationRequested { sendT101Cancellation(job, id: id) }
                             } catch { invalidate(id, token: token) }
                         }
                     } else {
@@ -422,6 +429,16 @@ import Foundation
                     proxy.executeDocument(bytes, sourceHandles: Array(job.handles.prefix(sources.count)),
                         stageHandles: Array(job.handles.dropFirst(sources.count)), withReply: reply)
                 }
+                if foundation?.phase == .ocrApply, let ocrProgress {
+                    job.progressPoll = Task { @MainActor [weak self] in
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                            guard let self, let job = self.current(id, token), !job.cleanupStarted,
+                                  !job.t101CancellationRequested else { return }
+                            self.pollT101OCRProgress(job, id: id, report: ocrProgress)
+                        }
+                    }
+                }
                 if Task.isCancelled { cancelled(id, token: token) }
             }
         } onCancel: { [self] in Task { @MainActor in cancelled(id, token: token) } }
@@ -442,6 +459,22 @@ import Foundation
     private func cancelled(_ id: UUID, token: UUID) {
         guard let job = current(id, token), job.continuation != nil,
               !job.cleanupStarted, job.failureRequested == nil else { return }
+        if job.foundation?.usesT101Cancellation == true {
+            guard !job.t101CancellationRequested else { return }
+            job.t101CancellationRequested = true
+            job.cancellationDeadline = Task { @MainActor [self] in
+                do { try await Task.sleep(for: FoundationOperationKind.cancellationHostWait) } catch { return }
+                hostDeadlineReached(id, token: token)
+            }
+            #if DEBUG
+            if job.foundationArmPending { return }
+            #endif
+            sendT101Cancellation(job, id: id)
+            return
+        }
+        // Creation owns a writable workspace slot until the worker's verified
+        // drain. Its coordinator observes cancellation before review/publication.
+        if job.foundation?.phase == .pdfCreation { return }
         resume(job, .failure(OperationError(code: .cancelled)))
         #if DEBUG
         if job.qualification {
@@ -454,6 +487,10 @@ import Foundation
         #endif
         invalidate(id, token: token)
     }
+    private func sendT101Cancellation(_ job: ClientTransfer, id: UUID) {
+        let proxy = job.connection.remoteObjectProxyWithErrorHandler({ @Sendable _ in }) as? any DocumentWorkerXPC
+        proxy?.cancelT101Stage(id.uuidString) { _ in }
+    }
     private func invalidate(_ id: UUID, token: UUID) {
         guard let job = current(id, token), !job.transferCompleted else { return }
         Self.lifecycle = .recoveryRequired; Self.failedOperationID = id
@@ -465,7 +502,7 @@ import Foundation
         Self.lifecycle = .recoveryRequired; Self.failedOperationID = id
         job.failureRequested = OperationError(code: .workerCrashed)
         await cleanup(job)
-        resume(job, .failure(OperationError(code: .workerCrashed)))
+        resume(job, .failure(OperationError(code: job.t101CancellationRequested ? .recoveryRequired : .workerCrashed)))
     }
     private func received(_ data: Data, id: UUID, token: UUID) async {
         guard let job = current(id, token), !job.cleanupStarted else { return }
@@ -520,6 +557,10 @@ import Foundation
         }
         await cleanup(job)
         if alreadyTerminal { lateReplies += 1 }
+        else if job.t101CancellationRequested {
+            let drained = job.receiverClean && !job.closeFailed && job.failureRequested == nil
+            resume(job, .failure(OperationError(code: drained ? .cancelled : .recoveryRequired)))
+        }
         else if let requested = job.failureRequested { lateReplies += 1; resume(job, .failure(requested)) }
         else { resume(job, job.closeFailed ? .failure(OperationError(code: .verificationFailed)) : result) }
     }
@@ -527,9 +568,28 @@ import Foundation
         guard let continuation = job.continuation else { return }
         job.continuation = nil; resumptions += 1; continuation.resume(with: result)
     }
+    private func pollT101OCRProgress(_ job: ClientTransfer, id: UUID, report: @escaping OCRCoordinator.Report) {
+        guard !job.progressPending,
+              let proxy = job.connection.remoteObjectProxyWithErrorHandler({ _ in }) as? any DocumentWorkerXPC else { return }
+        job.progressPending = true
+        let token = job.token
+        proxy.readT101OCRProgress(id.uuidString) { [weak self] data in
+            Task { @MainActor in
+                guard let job = self?.current(id, token), !job.cleanupStarted else { return }
+                job.progressPending = false
+                guard !job.t101CancellationRequested, data.count <= 512, data != job.lastProgress,
+                      let progress = try? JSONDecoder().decode(T101OCRProgress.self, from: data) else { return }
+                job.lastProgress = data
+                report(progress)
+            }
+        }
+    }
+
     private func cleanup(_ job: ClientTransfer) async {
         job.cleanupStarted = true
+        job.progressPoll?.cancel(); job.progressPoll = nil
         job.deadline?.cancel(); job.deadline = nil
+        job.cancellationDeadline?.cancel(); job.cancellationDeadline = nil
         job.closeFailed = await dispose(job.handles)
         job.handles.removeAll(); job.transferCompleted = true
         if job.closeFailed || job.remoteCloseFailed || (job.foundation != nil && !job.receiverClean) {
@@ -568,6 +628,11 @@ import Foundation
     var handles: [FileHandle]
     var continuation: CheckedContinuation<Data, any Error>?
     var deadline: Task<Void, Never>?
+    var cancellationDeadline: Task<Void, Never>?
+    var progressPoll: Task<Void, Never>?
+    var progressPending = false
+    var lastProgress: Data?
+    var t101CancellationRequested = false
     var controlInFlight = false, cleanupStarted = false, transferCompleted = false
     var closeFailed = false, remoteCloseFailed = false, receiverClean = false
     #if DEBUG

@@ -59,7 +59,20 @@ nonisolated enum DocumentCommand: Codable, Sendable, Equatable {
     case review(command: ReviewCommand)
     // T047 admits immutable intents only; runtime owners must refuse until qualified.
     case pages(command: PageCommand)
+    case create(CreateCommand)
+    case convert(ConvertCommand)
+    case ocr(OCRConfig)
     case compare(left: OperationSourceBinding, right: OperationSourceBinding, alignment: CompareAlignment)
+    case forms(command: FormCommand)
+    case flatten(FlattenSelectionCommand)
+
+    func requireImplementedFormsExecution(allowsSelectiveFlatten: Bool = false) throws(OperationError) {
+        switch self {
+        case .forms(.placeVisualSignature): throw OperationError(code: .unsupportedContent)
+        case .flatten where !allowsSelectiveFlatten: throw OperationError(code: .unsupportedContent)
+        default: break
+        }
+    }
 }
 
 nonisolated struct OperationSourceBinding: Codable, Sendable, Hashable {
@@ -109,10 +122,11 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
 
     /// Every service must call this for raw requests as well as decoded messages,
     /// then check live revisions, membership and permission before dispatch.
-    func validate() throws(OperationError) {
+    func validate(allowPDFCreationBindings: Bool = false) throws(OperationError) {
         guard schemaVersion == Self.currentSchemaVersion else { throw OperationError(code: .unsupportedFormat) }
         switch command {
         case .pages, .compare: try validatePageSources()
+        case .forms, .flatten: try validateSingleSourceEnvelope()
         default: break
         }
         var bindings: Set<OperationSourceBinding> = [OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)]
@@ -127,6 +141,33 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
             throw OperationError(code: .permissionDenied)
         }
         switch command {
+        case .create(let create):
+            guard outputIntent == nil, consentReceipt == nil, bindings.count <= 128 else { throw OperationError(code: .unsupportedContent) }
+            try create.validate()
+            var used = Set<OperationSourceBinding>()
+            for input in create.inputs {
+                if let selection = input.selection {
+                    guard bindings.contains(selection.source) else { throw OperationError(code: .revisionConflict) }
+                    used.insert(selection.source)
+                }
+            }
+            // The foundation creation sideband validates the exact asset IDs.
+            let hasHTML = create.inputs.contains { $0.kind == .selectedFile && $0.resource?.format == .html }
+            for binding in additionalSources ?? [] where !used.contains(binding) {
+                guard allowPDFCreationBindings else { throw OperationError(code: .revisionConflict) }
+                guard hasHTML || create.inputs.contains(where: {
+                    $0.kind == .selectedFile && $0.selection == nil && $0.resource?.resourceID == binding.sessionID.rawValue
+                }) else { throw OperationError(code: .revisionConflict) }
+            }
+        case .convert(let convert):
+            try validateSingleSourceEnvelope(); try convert.validate()
+            try convert.selection.validate(primary: OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID))
+        case .ocr(let config):
+            try validateSingleSourceEnvelope(); try config.validate()
+            try config.selection.validate(primary: OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID))
+        case .forms: break
+        case .flatten(let flatten):
+            guard flatten.consent.revisionID == expectedRevisionID else { throw OperationError(code: .revisionConflict) }
         case .pages(let pages):
             let primary = OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)
             try pages.validate(primary: primary, bindings: bindings)
@@ -145,6 +186,12 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
     }
 
+    private func validateSingleSourceEnvelope() throws(OperationError) {
+        guard (additionalSources ?? []).isEmpty, outputIntent == nil, consentReceipt == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+    }
+
     /// T047-only source admission keeps older command validation unchanged.
     private func validatePageSources() throws(OperationError) {
         guard (additionalSources?.count ?? 0) < PageOperationLimits.maximumSources else {
@@ -159,6 +206,10 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
 
     /// Unsupported versions fail closed. Structural errors retain DecodingError.
     init(from decoder: any Decoder) throws {
+        try self.init(from: decoder, allowPDFCreationBindings: false)
+    }
+
+    init(from decoder: any Decoder, allowPDFCreationBindings: Bool) throws {
         let admitted = try FoundationValueAdmission.container(decoder, keys: Set(CodingKeys.allCases.map(\.rawValue)))
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let version = try container.decode(Int.self, forKey: .schemaVersion)
@@ -167,18 +218,31 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         self.operationID = try container.decode(UUID.self, forKey: .operationID)
         self.sessionID = SessionID(rawValue: try container.decode(FoundationUUIDPayload.self, forKey: .sessionID).rawValue)
         self.expectedRevisionID = RevisionID(rawValue: try container.decode(FoundationUUIDPayload.self, forKey: .expectedRevisionID).rawValue)
-        let decodedCommand = try container.decode(DocumentCommand.self, forKey: .command)
+        let decodedCommand: DocumentCommand
+        do {
+            decodedCommand = try container.decode(DocumentCommand.self, forKey: .command)
+        } catch {
+            if let command = try? container.nestedContainer(keyedBy: FlattenWireKey.self, forKey: .command),
+               let flatten = try? command.nestedContainer(keyedBy: FlattenWireKey.self, forKey: .flatten),
+               let selection = try? flatten.decode([FlattenTarget].self, forKey: .selection),
+               (try? flatten.decode(FlattenConsent.self, forKey: .consent))?.selection != selection {
+                throw OperationError(code: .fidelityRequiresReview)
+            }
+            throw error
+        }
         self.command = decodedCommand
         switch decodedCommand {
-        case .pages, .compare: try WorkerTransportCodec.refuseNulls(admitted)
+        case .pages, .compare, .create, .convert, .ocr, .forms, .flatten: try WorkerTransportCodec.refuseNulls(admitted)
         default: break
         }
         self.idempotencyKey = try container.decode(UUID.self, forKey: .idempotencyKey)
         self.additionalSources = try container.decodeIfPresent([OperationSourceBinding].self, forKey: .additionalSources)
         self.consentReceipt = try container.decodeIfPresent(ReplaceConsentReceipt.self, forKey: .consentReceipt)
         self.outputIntent = try container.decodeIfPresent(OutputTransaction.self, forKey: .outputIntent)
-        try validate()
+        try validate(allowPDFCreationBindings: allowPDFCreationBindings)
     }
+
+    private enum FlattenWireKey: String, CodingKey { case flatten, selection, consent }
 }
 
 // MARK: - T012 transport boundary
@@ -257,15 +321,31 @@ nonisolated enum WorkerTransportCodec {
             throw OperationError(code: .unsupportedContent)
         }
     }
-    static func validate(_ request: WorkerTransportRequest) throws {
+    static func validate(_ request: WorkerTransportRequest, allowsPDFCreation: Bool = false,
+                         allowsSelectiveFlatten: Bool = false) throws {
         try FoundationValueAdmission.version(request.schemaVersion, current: 1)
-        try request.operation.validate()
+        try request.operation.validate(allowPDFCreationBindings: allowsPDFCreation)
+        try request.operation.command.requireImplementedFormsExecution(allowsSelectiveFlatten: allowsSelectiveFlatten)
+        if case .create = request.operation.command, allowsPDFCreation {
+            // Only the validated foundation creation phase opts into dispatch.
+        } else {
+            try request.operation.command.requireImplementedExecution()
+        }
         let bindings = [OperationSourceBinding(sessionID: request.operation.sessionID,
             revisionID: request.operation.expectedRevisionID)] + (request.operation.additionalSources ?? [])
         guard bindings.count <= maximumSources, request.sources.count <= maximumSources else {
             throw OperationError(code: .resourceLimit)
         }
-        guard bindings.count == request.sources.count else { throw OperationError(code: .verificationFailed) }
+        if request.sources.isEmpty, allowsPDFCreation, case .create(let command) = request.operation.command {
+            let id = request.operation.operationID
+            guard command.inputs.allSatisfy({ $0.kind != .selectedFile }),
+                  request.operation.sessionID.rawValue == id, request.operation.expectedRevisionID.rawValue == id,
+                  (request.operation.additionalSources ?? []).isEmpty else {
+                throw OperationError(code: .verificationFailed)
+            }
+        } else {
+            guard bindings.count == request.sources.count else { throw OperationError(code: .verificationFailed) }
+        }
         var total: Int64 = 0
         for (binding, source) in zip(bindings, request.sources) {
             guard source.operationID == request.operation.operationID, source.sessionID == binding.sessionID,
@@ -306,6 +386,10 @@ extension WorkerStageDescriptor {
 }
 extension WorkerTransportRequest {
     nonisolated init(from decoder: any Decoder) throws {
+        try self.init(from: decoder, allowsPDFCreation: false)
+    }
+
+    nonisolated init(from decoder: any Decoder, allowsPDFCreation: Bool, allowsSelectiveFlatten: Bool = false) throws {
         let c = try FoundationValueAdmission.container(decoder, keys: ["schemaVersion", "operation", "sources", "stage"])
         let version = try c.value(Int.self, "schemaVersion")
         try FoundationValueAdmission.version(version, current: 1)
@@ -316,9 +400,11 @@ extension WorkerTransportRequest {
             let key = FoundationValueKey(name)
             if op.contains(key), try op.decodeNil(forKey: key) { throw OperationError(code: .unsupportedContent) }
         }
-        self.init(schemaVersion: version, operation: try c.value(OperationRequest.self, "operation"),
+        self.init(schemaVersion: version, operation: try OperationRequest(from: c.superDecoder(forKey: FoundationValueKey("operation")),
+            allowPDFCreationBindings: allowsPDFCreation),
             sources: try c.value([WorkerSourceDescriptor].self, "sources"), stage: try c.value(WorkerStageDescriptor.self, "stage"))
-        try WorkerTransportCodec.validate(self)
+        try WorkerTransportCodec.validate(self, allowsPDFCreation: allowsPDFCreation,
+            allowsSelectiveFlatten: allowsSelectiveFlatten)
     }
 }
 extension WorkerStageReceipt {
@@ -373,6 +459,8 @@ nonisolated struct WorkerRecoveryStatus: Codable, Sendable {
                          withReply reply: @escaping @Sendable (Data) -> Void)
     func executeFoundationStage(_ request: Data, credential: Data?, sourceHandles: [FileHandle], stageHandles: [FileHandle],
                                 withReply reply: @escaping @Sendable (Data) -> Void)
+    func cancelT101Stage(_ operationID: String, withReply reply: @escaping @Sendable (Bool) -> Void)
+    func readT101OCRProgress(_ operationID: String, withReply reply: @escaping @Sendable (Data) -> Void)
     #if DEBUG
     func qualifyDescriptors(_ request: Data, sourceHandles: [FileHandle], stageHandles: [FileHandle],
                             withReply reply: @escaping @Sendable (Data) -> Void)

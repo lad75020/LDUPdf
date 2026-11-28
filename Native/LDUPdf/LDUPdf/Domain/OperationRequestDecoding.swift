@@ -4,13 +4,24 @@ import Foundation
 // existing value-only Codable shape; no unknown execution semantics are ignored.
 extension DocumentCommand {
     nonisolated init(from decoder: any Decoder) throws {
-        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content", "review", "pages", "compare"])
+        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content", "review", "pages", "compare", "create", "convert", "ocr", "forms", "flatten"])
         guard container.allKeys.count == 1, let key = container.allKeys.first else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                 debugDescription: "Expected exactly one supported document command."))
         }
+        switch key.stringValue {
+        case "create": self = .create(try container.value(CreateCommand.self, "create")); return
+        case "convert": self = .convert(try container.value(ConvertCommand.self, "convert")); return
+        case "ocr": self = .ocr(try container.value(OCRConfig.self, "ocr")); return
+        case "flatten": self = .flatten(try container.value(FlattenSelectionCommand.self, "flatten")); return
+        default: break
+        }
         let payload = try container.nestedContainer(keyedBy: FoundationValueKey.self, forKey: key)
         switch key.stringValue {
+        case "forms":
+            try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
+            try WorkerTransportCodec.refuseNulls(payload)
+            self = .forms(command: try payload.value(FormCommand.self, "command"))
         case "pages":
             try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
             try WorkerTransportCodec.refuseNulls(payload)
@@ -90,5 +101,46 @@ extension SelectionToken {
             engineObjectLocator: try container.value(String.self, "engineObjectLocator"),
             boundingQuads: try container.value([PDFQuad].self, "boundingQuads"),
             contentFingerprint: try container.value(String.self, "contentFingerprint"))
+    }
+}
+
+extension DocumentCommand {
+    nonisolated func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: FoundationValueKey.self)
+        switch self {
+        case .create(let value): try c.encode(value, forKey: FoundationValueKey("create"))
+        case .convert(let value): try c.encode(value, forKey: FoundationValueKey("convert"))
+        case .ocr(let value): try c.encode(value, forKey: FoundationValueKey("ocr"))
+        case .flatten(let value): try c.encode(value, forKey: FoundationValueKey("flatten"))
+        case .forms(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("forms"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
+        case .extractPages(let range):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("extractPages"))
+            try p.encode(range, forKey: FoundationValueKey("range"))
+        case .inspectSelection(let token):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("inspectSelection"))
+            try p.encode(token, forKey: FoundationValueKey("token"))
+        case .foundationRoundTrip(let regenerating):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("foundationRoundTrip"))
+            try p.encode(regenerating, forKey: FoundationValueKey("regenerating"))
+        case .reader(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("reader"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
+        case .content(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("content"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
+        case .review(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("review"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
+        case .pages(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("pages"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
+        case .compare(let left, let right, let alignment):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("compare"))
+            try p.encode(left, forKey: FoundationValueKey("left"))
+            try p.encode(right, forKey: FoundationValueKey("right"))
+            try p.encode(alignment, forKey: FoundationValueKey("alignment"))
+        }
     }
 }

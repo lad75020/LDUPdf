@@ -2290,6 +2290,20 @@ id StageError(NSError** error, NSInteger code) {
     if((self=[self initWithPracticalText:text fontSize:12 bounds:bounds producerAuthor:author trustedTables:tables glyphLayout:layout]))_kind=LDUPdfSDKReviewMetadataKindTextBox;
     return self;
 }
+- (instancetype)initWithOrdinaryText:(NSString *)text kind:(NSString *)kind bounds:(NSArray<NSNumber *> *)bounds
+    author:(NSString *)author callout:(NSArray<NSNumber *> *)callout trustedTables:(NSArray<NSData *> *)tables glyphPairs:(NSArray<NSNumber *> *)pairs {
+    if((self=[self initWithPracticalText:text fontSize:12 bounds:bounds producerAuthor:author trustedTables:tables glyphLayout:pairs])) {
+        _kind=LDUPdfSDKReviewMetadataKindOrdinaryText;_ordinaryKind=[kind copy];
+        if([callout isKindOfClass:NSArray.class] && callout.count<=6) {
+            NSMutableArray *values=[NSMutableArray arrayWithCapacity:callout.count];
+            for(id value in callout) {
+                if(![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID() || !std::isfinite([value doubleValue]))return self;
+                [values addObject:@([value doubleValue])];
+            }
+            _callout=[values copy];
+        }
+    }return self;
+}
 - (instancetype)initWithPracticalText:(NSString *)text fontSize:(double)size bounds:(NSArray<NSNumber *> *)bounds
     producerAuthor:(NSString *)author trustedTables:(NSArray<NSData *> *)tables glyphLayout:(NSArray<NSNumber *> *)layout {
     if((self=[super init])) {
@@ -2348,6 +2362,12 @@ id StageError(NSError** error, NSInteger code) {
 @end
 
 @implementation LDUPdfNativeStage
++ (BOOL)verifyOrdinaryReview:(NSData *)bytes page:(NSInteger)page annotationIndex:(NSInteger)index
+    annotationID:(NSString *)identity metadata:(LDUPdfSDKReviewMetadata *)metadata
+    safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError **)error {
+    NSInteger code=0;if(LDUPdfVerifyOrdinaryReview(bytes,page,index,identity,metadata,safePoint,code))return YES;
+    StageError(error,code?code:4);return NO;
+}
 + (BOOL)verifyPracticalReview:(NSData *)bytes page:(NSInteger)page annotationIndex:(NSInteger)index
     annotationID:(NSString *)identity metadata:(LDUPdfSDKReviewMetadata *)metadata
     safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError **)error {
@@ -2402,6 +2422,16 @@ id StageError(NSError** error, NSInteger code) {
         , nil, nil, nil, nil
 #endif
         , nil, safePoint, nil, nil, false, @{@"kind":@"removeWebLink", @"page":@(page), @"index":@(index), @"bounds":bounds});
+    } catch (const StageFailure& f) { return StageError(error,f.code); } catch (...) { return StageError(error,4); }
+    } @catch(NSException*) { return StageError(error,4); }
+}
++ (NSData*)removeAttachmentPDF:(NSData*)data expectedFacts:(NSDictionary*)facts page:(NSInteger)page annotationIndex:(NSInteger)index annotationObject:(NSInteger)object annotationGeneration:(NSInteger)generation bounds:(NSArray<NSNumber*>*)bounds safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError**)error {
+    @try { try { return RunStage(data, nil, facts, nil, false
+#if DEBUG
+        , nil, nil, nil, nil
+#endif
+        , nil, safePoint, nil, nil, false, @{@"kind":@"removeAttachment", @"page":@(page), @"index":@(index),
+            @"object":@(object), @"generation":@(generation), @"bounds":bounds});
     } catch (const StageFailure& f) { return StageError(error,f.code); } catch (...) { return StageError(error,4); }
     } @catch(NSException*) { return StageError(error,4); }
 }
@@ -2780,6 +2810,11 @@ id StageError(NSError** error, NSInteger code) {
     } @catch (NSException* exception) { return StageError(error, 4); }
 }
 #endif
++ (NSData *)mutateCommentsPDF:(NSData *)source selection:(NSArray<NSArray *> *)selection
+    visible:(NSNumber *)visible safePoint:(BOOL (NS_NOESCAPE ^)(void))safePoint error:(NSError **)error {
+    auto& process = Process(); std::lock_guard<std::mutex> lock(process.mutex);
+    return LDUPdfMutateSelectedComments(source, selection, visible, safePoint, error);
+}
 + (NSData*)normalizeGeneratedOutlinePDF:(NSData*)data nativePreorder:(NSArray<NSArray*>*)nativePreorder error:(NSError**)error {
     auto& process = Process(); std::lock_guard<std::mutex> lock(process.mutex);
     return LDUPdfNormalizeGeneratedOutlineLinks(data, nativePreorder, error);

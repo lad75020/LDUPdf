@@ -192,6 +192,13 @@ nonisolated enum EditorServiceInput: Sendable {
     case apply(EditorCommand, consent: SignatureInvalidationConsent?)
     case extract(EditorCommand, destination: FileAccessSelection, consent: SignatureInvalidationConsent?)
 }
+/// Transient host readback of the selected source occurrence, never worker wire.
+nonisolated struct EditorAttachmentRemoval: Sendable {
+    let source: OperationSourceBinding
+    let operationID: UUID
+    let pageID: PageID
+    let annotationID: UUID?
+}
 nonisolated enum EditorServiceResult: Sendable {
     case metadata(MetadataFieldsValue)
     case elements([ContentElement])

@@ -1171,6 +1171,29 @@
       "story": "US5"
     },
     {
+      "id": "T101",
+      "key": "u5Route",
+      "text": "Route PDF → export conversion through the T057–T062 adapters, searchable/editable OCR through T064/T065 and a runtime OCR-language/format availability query through the existing single signed worker as value-only phases with worker-side output verification; add host coordinators that reuse selected read-only source descriptors, private staging, cooperative cancellation/drain and the existing exclusive Save As new-copy publisher for every output file, with no in-place replacement, directory-wide authority, recovery service or new file-access layer",
+      "paths": [
+        "LDUPdf/Application/ConversionCoordinator.swift",
+        "LDUPdf/Application/OCRCoordinator.swift",
+        "LDUPdfDocumentWorker/FoundationStageService.swift",
+        "LDUPdf/Domain/FoundationStageValues.swift"
+      ],
+      "deps": [
+        "T063",
+        "T065"
+      ],
+      "refs": [
+        "FR-020",
+        "FR-022",
+        "FR-023"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
       "id": "T066",
       "key": "u5UI",
       "text": "Wire create/convert/OCR native controls with format/subset/language availability before start, range/order selection, fidelity/low-confidence review, progress/cancellation and verified outputs only in `LDUPdf/Features/Convert/ConvertView.swift`, `LDUPdf/Features/Convert/OCRView.swift`.",
@@ -1180,7 +1203,8 @@
       ],
       "deps": [
         "T063",
-        "T065"
+        "T065",
+        "T101"
       ],
       "refs": [],
       "parallel": false,
@@ -1188,16 +1212,76 @@
       "story": "US5"
     },
     {
+      "id": "T102",
+      "key": "u5OcrGeom",
+      "text": "Normalize bounded near-horizontal Vision line quads to axis-aligned bounds in OCR composition (searchable and editable) instead of routing legible scans to review; keep refusal for materially rotated, non-finite, out-of-crop or degenerate quads, low confidence and uncovered ink; add paired positive (real Vision quads on a letter-size 16 pt scan) and rotated/degenerate negative tests in `LDUPdfDocumentWorker/OCR/OCRCompositor.swift`, `LDUPdfTests/Integration/T065OCRCompositorTests.swift`. Depends: T065. Coverage: FR-022, SC-005.",
+      "paths": [
+        "LDUPdfDocumentWorker/OCR/OCRCompositor.swift",
+        "LDUPdfTests/Integration/T065OCRCompositorTests.swift"
+      ],
+      "deps": [
+        "T065"
+      ],
+      "refs": [
+        "FR-022"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T103",
+      "key": "u5OcrScope",
+      "text": "Limit OCR product scope to European Latin-script languages whose text is exactly WinAnsi-representable (Vision revision 3: en-US, fr-FR, it-IT, de-DE, es-ES, pt-BR, da-DK, nl-NL, no-NO, nn-NO, nb-NO, sv-SE, fi-FI) and report distinct `providerUnavailable`/`languageUnsupported`/`providerUnqualified` refusals through worker, coordinator and OCR UI status in `LDUPdfDocumentWorker/OCR/VisionOCRService.swift`, `LDUPdfDocumentWorker/OCR/OCRWorker.swift`, `LDUPdf/Application/OCRCoordinator.swift`, `LDUPdf/Features/Convert/OCRView.swift`. Depends: T101. Coverage: FR-023.",
+      "paths": [
+        "LDUPdfDocumentWorker/OCR/VisionOCRService.swift",
+        "LDUPdfDocumentWorker/OCR/OCRWorker.swift",
+        "LDUPdf/Application/OCRCoordinator.swift",
+        "LDUPdf/Features/Convert/OCRView.swift"
+      ],
+      "deps": [
+        "T101"
+      ],
+      "refs": [
+        "FR-023"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
+      "id": "T104",
+      "key": "u5TextOrder",
+      "text": "Retain the existing proved ruled-table fallback and explicit reorder disclosure for TXT/RTF/XML/HTML, fail closed on unproved order conflicts, and qualify proved accented/formula CSV with neutralization disclosure and paired controls in `LDUPdfDocumentWorker/Conversion/Text/TextAdapter.swift`, `LDUPdfTests/Integration/T060TextAdapterTests.swift`. Correcting staggered rows that pass native order validation is deferred and non-blocking; no new decoder or broader filter qualification. Depends: T060, T101. Coverage: FR-020.",
+      "paths": [
+        "LDUPdfDocumentWorker/Conversion/Text/TextAdapter.swift",
+        "LDUPdfTests/Integration/T060TextAdapterTests.swift"
+      ],
+      "deps": [
+        "T060",
+        "T101"
+      ],
+      "refs": [
+        "FR-020"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US5"
+    },
+    {
       "id": "T067",
       "key": "u5Exit",
-      "text": "[US5] Run Q5 build/test, independent package/render/content checks for each of twelve exports and every import direction; per-language/per-matrix >=95% phrase recall, visible editable OCR save/reopen, honest unavailable-asset reporting and unsupported/cancel/error cases; record format/language support evidence in `LDUPdfTests/Integration/ConversionMatrixTests.swift`, `Documentation/Acceptance/US5.md`, `Documentation/SupportMatrix.md`. Depends: T066. Coverage: SC-005, FR-046.",
+      "text": "[US5] Run Q5 build/test, independent package/render/content checks for each of twelve exports and every import direction; >=95% exact phrase recall for each required SC-005 language/mode pair (including French in both modes), visible editable OCR save/reopen, honest unavailable-asset reporting and unsupported/cancel/error cases; record format/language support evidence in `LDUPdfTests/Integration/ConversionMatrixTests.swift`, `Documentation/Acceptance/US5.md`, `Documentation/SupportMatrix.md`. Depends: T066, T102, T103, T104. Coverage: SC-005, FR-046.",
       "paths": [
         "LDUPdfTests/Integration/ConversionMatrixTests.swift",
         "Documentation/Acceptance/US5.md",
         "Documentation/SupportMatrix.md"
       ],
       "deps": [
-        "T066"
+        "T066",
+        "T102",
+        "T103",
+        "T104"
       ],
       "refs": [
         "FR-046"
@@ -1288,6 +1372,24 @@
       "story": "US6"
     },
     {
+      "id": "T105",
+      "key": "u6FlattenBackgroundFill",
+      "text": "[US6] Extend the T017 `/Tx` stored-appearance profile in `StoredAppearanceText`/`ProveMeasuredVisibility` to admit one solid background fill (single `g`/`rg` + one in-BBox `re` + `f`, before the single text object, outside any clip). Prove every nonspace glyph has an opaque sample differing from the background colour, and keep exact stored-AP reuse and all other refusals. Add paired positives (background-filled field flattens with exact AP reuse and unchanged unselected content) and negatives (stroke/border, `f*`/`B`/`S`, two fills, fill after or inside the text, same-colour text, ExtGState/alpha, pattern/shading/image, clip hiding glyphs) with no output and the source unchanged. Rerun the T017 PlatformQualification flatten probes and the T072 suite in `LDUPdfDocumentWorker/StructuralPDFAdapter/SelectedAppearanceStructural.mm`, `LDUPdfTests/Integration/T072SelectiveFlattenServiceTests.swift`. Depends: T072. Coverage: FR-028.",
+      "paths": [
+        "LDUPdfDocumentWorker/StructuralPDFAdapter/SelectedAppearanceStructural.mm",
+        "LDUPdfTests/Integration/T072SelectiveFlattenServiceTests.swift"
+      ],
+      "deps": [
+        "T072"
+      ],
+      "refs": [
+        "FR-028"
+      ],
+      "parallel": false,
+      "kind": "implementation",
+      "story": "US6"
+    },
+    {
       "id": "T073",
       "key": "u6UI",
       "text": "Implement accessible form fill/signature/selective-flatten controls (~~form designer~~ owner-deferred), field type/state validation and distinct visual-versus-certified copy, route through revision/export pipeline in `LDUPdf/Features/Forms/FormsView.swift`, `LDUPdf/Features/Forms/SignatureView.swift`.",
@@ -1313,7 +1415,8 @@
         "Documentation/Acceptance/US6.md"
       ],
       "deps": [
-        "T073"
+        "T073",
+        "T105"
       ],
       "refs": [],
       "parallel": false,

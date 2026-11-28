@@ -1,5 +1,5 @@
 #import "SelectedAppearanceStructural.h"
-#if DEBUG
+#import <CommonCrypto/CommonDigest.h>
 #include <CoreGraphics/CoreGraphics.h>
 // Public headers ONLY. Parent must qualify/link the candidate SDK before use.
 #include <qpdf/QPDF.hh>
@@ -13,6 +13,7 @@
 #include <qpdf/QPDFTokenizer.hh>
 #include <qpdf/BufferInputSource.hh>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -117,7 +118,7 @@ bool Intersects(std::vector<double> const& a, std::vector<double> const& b) {
 // Read every xref entry without getAllObjects(), whose documented implicit
 // fixDanglingReferences() could silently replace an invalid reference with null.
 // Resolving all objects and checking warnings precedes creating ANY output.
-void ValidateSource(QPDF& pdf) {
+void ValidateSource(QPDF& pdf, bool typed) {
     Need(!pdf.isEncrypted(), "protected-source", 8);
     auto xref = pdf.getXRefTable(); Need(xref.size() <= 16384, "object-limit", 2);
     size_t budget = 64 * MiB, nodes = 0;
@@ -141,10 +142,15 @@ void ValidateSource(QPDF& pdf) {
             visit(d, depth + 1);
         } else if (h.isDictionary()) {
             // URI links on surviving annotations remain inert and are preserved.
-            // Refuse executable/dynamic content and every signature/certification.
             Absent(h, {"/AA", "/OpenAction", "/JS", "/XFA"}, "active-content");
-            Absent(h, {"/Perms", "/ByteRange"}, "signature-policy", 8);
-            Need(Name(h, "/FT") != "/Sig" && Name(h, "/Type") != "/Sig", "signature-policy", 8);
+            Absent(h, {"/Perms"}, "signature-policy", 8);
+            if (typed) {
+                Need((!h.hasKey("/ByteRange") || Name(h, "/Type") == "/Sig") &&
+                     Name(h, "/TransformMethod") != "/DocMDP", "signature-policy", 8);
+            } else {
+                Absent(h, {"/ByteRange"}, "signature-policy", 8);
+                Need(Name(h, "/FT") != "/Sig" && Name(h, "/Type") != "/Sig", "signature-policy", 8);
+            }
             auto action = Name(h, "/S");
             Need(action != "/JavaScript" && action != "/Launch" && action != "/SubmitForm" &&
                  action != "/ImportData" && action != "/GoToR", "active-content");
@@ -234,14 +240,14 @@ void ValidateDeclaredStreamEnds(QPDF& pdf, NSData *data) {
         Need(next().isWord("endstream") && next().isWord("endobj"), "inconsistent-stream-length");
     }
 }
-void Read(QPDF& pdf, NSData *data) {
+void Read(QPDF& pdf, NSData *data, bool typed = false) {
     auto logger = QPDFLogger::create();
     logger->setInfo(logger->discard()); logger->setWarn(logger->discard()); logger->setError(logger->discard());
     pdf.setLogger(logger);
     pdf.setSuppressWarnings(true); pdf.setAttemptRecovery(false); pdf.setMaxWarnings(1);
     pdf.processMemoryFile("selected-memory", static_cast<char const *>(data.bytes), data.length);
     ValidateDeclaredStreamEnds(pdf, data);
-    ValidateSource(pdf);
+    ValidateSource(pdf, typed);
 }
 
 class QPDF_DLL_CLASS BalancedContent final : public H::ParserCallbacks {
@@ -319,7 +325,7 @@ struct ExactGraph {
         } else Need(a.unparseBinary() == b.unparseBinary(), "readback-value", 4);
     }
 };
-NSData *Write(QPDF& pdf) {
+NSData *Write(QPDF& pdf, bool typed = false) {
     Need(!pdf.anyWarnings(), "prewrite-warning");
     BoundedBytes sink(OutputLimit);
     {
@@ -332,7 +338,7 @@ NSData *Write(QPDF& pdf) {
     }
     Need(!sink.bytes.empty() && !pdf.anyWarnings(), "write-warning", 4);
     NSData *data = [NSData dataWithBytes:sink.bytes.data() length:sink.bytes.size()];
-    QPDF checked; Read(checked, data);
+    QPDF checked; Read(checked, data, typed);
     ExactGraph check; check.equal(pdf.getRoot(), checked.getRoot());
     check.equal(pdf.getTrailer().getKey("/Info"), checked.getTrailer().getKey("/Info"));
     Need(!pdf.anyWarnings() && !checked.anyWarnings(), "readback-warning", 4);
@@ -373,17 +379,35 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
     H resources;
     std::vector<H> args;
     size_t tokens = 0;
-    struct State { std::vector<double> clip; bool nonwhite = true; } state;
+    struct State {
+        std::vector<double> clip;
+        std::array<double, 3> colour = {0, 0, 0};
+        bool hasClip = false;
+    } state;
     std::vector<State> stack;
     std::vector<double> bbox, rectangle;
+    std::string rectangleSyntax, clipOperator;
+    struct Clip { size_t beforeCommand; std::string syntax; };
+    std::vector<Clip> clips;
+    bool lastWasColour = false, rectangleFollowsColour = false;
     int path = 0; // 0: none; 1: exactly one re; 2: W/W* awaiting n
     bool inText = false, font = false, shown = false;
     double x = 0, y = 0, sx = 1, sy = 1, fontSize = 0;
     CGFontRef metricFont = nullptr;
     struct Command { std::string syntax, value; bool text; };
     std::vector<Command> commands;
+    struct Background {
+        std::array<double, 3> colour;
+        std::string colourSyntax, rectangleSyntax;
+        size_t commandIndex;
+    } background{};
     unsigned textObjects = 0;
     void count(size_t n) { Need(args.size() == n, "stale-appearance"); }
+    std::string syntaxFor(std::string const& op) {
+        std::string syntax;
+        for (auto a : args) syntax += a.unparseBinary() + " ";
+        return syntax + op + "\n";
+    }
     void numbers(size_t n) {
         count(n);
         for (auto h : args) Need(h.isNumber() && std::isfinite(h.getNumericValue()) &&
@@ -475,16 +499,23 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
     std::vector<CGRect> glyphClips;
     bool glyphsFit = true;
     explicit StoredAppearanceText(H resources, std::vector<double> bounds)
-        : resources(resources), state{bounds, true}, bbox(bounds), domain(bounds) {
+        : resources(resources), state{bounds}, bbox(bounds), domain(bounds) {
         // Device defaults may otherwise be rebound to an arbitrary colour space.
         Need(!resources.hasKey("/ColorSpace"), "stale-appearance");
     }
     ~StoredAppearanceText() override { if (metricFont) CGFontRelease(metricFont); }
+    bool hasBackground() const { return !background.colourSyntax.empty(); }
+    std::string backgroundOnlySyntax() const { return background.colourSyntax + background.rectangleSyntax + "f\n"; }
+    enum class Replay { unclipped, clipped, glyphOnly };
     // Full unclipped value, or ONE isolated glyph with all other advances
     // preserved by invisible control-only Tj. Real input never admits Tr != 0.
-    std::string control(int selectedGlyph = -1) const {
-        std::string result; int offset = 0;
-        for (auto const& command : commands) {
+    std::string control(int selectedGlyph = -1, Replay replay = Replay::unclipped) const {
+        std::string result; int offset = 0; size_t nextClip = 0;
+        for (size_t index = 0; index < commands.size(); ++index) {
+            if (replay == Replay::glyphOnly && hasBackground() && index == background.commandIndex) continue;
+            while (replay == Replay::clipped && nextClip < clips.size() && clips[nextClip].beforeCommand == index)
+                result += clips[nextClip++].syntax;
+            auto const& command = commands[index];
             if (!command.text) { result += command.syntax; continue; }
             if (selectedGlyph < 0) result += "(" + command.value + ") Tj\n";
             else for (unsigned char c : command.value) {
@@ -502,7 +533,7 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
         Need(++tokens <= 200000, "content-token-limit", 2);
         if (!h.isOperator()) { Need(args.size() < 16, "stale-appearance"); args.push_back(h); return; }
         auto op = h.getOperatorValue();
-        Need(path == 0 || (path == 1 && (op == "W" || op == "W*")) ||
+        Need(path == 0 || (path == 1 && (op == "W" || op == "W*" || op == "f")) ||
              (path == 2 && op == "n"), "stale-appearance");
         if (op == "BT") {
             count(0); Need(!inText && ++textObjects == 1, "stale-appearance"); inText = true; font = false;
@@ -513,7 +544,8 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
             count(1); Need(inText && font && args[0].isString(), "stale-appearance");
             auto value = args[0].getStringValue();
             Need(PlainASCII(value) && value.size() <= 256 - painted.size(), "stale-appearance");
-            Need(state.nonwhite && x > bbox[0] && x < bbox[2] && y > bbox[1] && y < bbox[3] &&
+            auto backdrop = hasBackground() ? background.colour : std::array<double, 3>{1, 1, 1};
+            Need(state.colour != backdrop && x > bbox[0] && x < bbox[2] && y > bbox[1] && y < bbox[3] &&
                  x > state.clip[0] && x < state.clip[2] && y > state.clip[1] && y < state.clip[3], "stale-appearance");
             measure(value);
             painted += value; shown = true; nonemptyShown |= !value.empty();
@@ -531,10 +563,10 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
         } else if (op == "Q") {
             count(0); Need(!inText && !stack.empty(), "stale-appearance"); state = stack.back(); stack.pop_back();
         } else if (op == "g" || op == "rg") {
-            numbers(op == "g" ? 1 : 3); state.nonwhite = false;
-            for (auto v : args) {
-                double c = v.getNumericValue(); Need(c >= 0 && c <= 1, "stale-appearance");
-                state.nonwhite |= c < 1;
+            numbers(op == "g" ? 1 : 3);
+            for (size_t index = 0; index < state.colour.size(); ++index) {
+                double component = args[op == "g" ? 0 : index].getNumericValue();
+                Need(component >= 0 && component <= 1, "stale-appearance"); state.colour[index] = component;
             }
         } else if (op == "re") {
             Need(!inText && path == 0, "stale-appearance"); numbers(4);
@@ -542,33 +574,49 @@ class QPDF_DLL_CLASS StoredAppearanceText final : public H::ParserCallbacks {
             double width = args[2].getNumericValue(), height = args[3].getNumericValue();
             Need(width > 0 && height > 0, "stale-appearance");
             rectangle = {left, bottom, left + width, bottom + height}; path = 1;
+            rectangleFollowsColour = lastWasColour;
+            if (hasBackground() || rectangleFollowsColour) rectangleSyntax = syntaxFor(op);
+        } else if (op == "f") {
+            count(0);
+            Need(path == 1 && !inText && textObjects == 0 && !hasBackground() && !state.hasClip &&
+                 stack.size() <= 1 && rectangleFollowsColour &&
+                 rectangle[0] >= bbox[0] && rectangle[1] >= bbox[1] &&
+                 rectangle[2] <= bbox[2] && rectangle[3] <= bbox[3] &&
+                 rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1], "stale-appearance");
+            background = {state.colour, commands.back().syntax, rectangleSyntax, commands.size()};
+            commands.push_back({background.rectangleSyntax + "f\n", "", false}); path = 0;
         } else if (op == "W" || op == "W*") {
             count(0); Need(!inText && path == 1, "stale-appearance"); path = 2;
+            if (hasBackground()) clipOperator = op;
         } else if (op == "n") {
             count(0); Need(!inText && path == 2, "stale-appearance");
             state.clip = {std::max(state.clip[0], rectangle[0]), std::max(state.clip[1], rectangle[1]),
                           std::min(state.clip[2], rectangle[2]), std::min(state.clip[3], rectangle[3])};
             Need(state.clip[0] < state.clip[2] && state.clip[1] < state.clip[3], "stale-appearance"); path = 0;
+            state.hasClip = true;
+            if (hasBackground() && textObjects == 0)
+                clips.push_back({commands.size(), rectangleSyntax + clipOperator + "\nn\n"});
         } else {
-            // No path painting, cm, other colour operators/spaces, external
+            // No other path painting, cm, other colour operators/spaces, external
             // state, Do/images, text clipping, TJ/quotes or unknown operators.
             throw Refusal{5, "stale-appearance"};
         }
         if (op == "Tj") commands.push_back({"", args[0].getStringValue(), true});
-        else if (op != "re" && op != "W" && op != "W*" && op != "n") {
-            std::string syntax;
-            for (auto a : args) syntax += a.unparseBinary() + " ";
-            commands.push_back({syntax + op + "\n", "", false});
-        }
+        else if (op != "re" && op != "f" && op != "W" && op != "W*" && op != "n")
+            commands.push_back({syntaxFor(op), "", false});
         Need(commands.size() <= 4096 && glyphInk.size() <= 64, "stale-appearance");
+        lastWasColour = op == "g" || op == "rg";
         args.clear();
     }
-    void handleEOF() override { Need(args.empty() && !inText && stack.empty() && path == 0, "stale-appearance"); }
+    void handleEOF() override {
+        Need(args.empty() && !inText && stack.empty() && path == 0 &&
+             (!hasBackground() || textObjects == 1), "stale-appearance");
+    }
 };
 
 // Fixed measured meaning: 288 PPI = four samples/point = 1/4 pt per pixel.
 // Transparent RGBA8, AA on, font smoothing off. Exact entire-buffer equality;
-// each nonspace glyph also needs one fully opaque, nonwhite isolated sample.
+// each nonspace glyph also needs one fully opaque, contrasting isolated sample.
 // This is deliberately renderer-specific; native calibration is mandatory.
 H MeasuredNumber(double value) {
     Need(std::isfinite(value) && std::abs(value) <= 1e9, "stale-appearance");
@@ -632,8 +680,9 @@ std::vector<unsigned char> MeasuredRaster(CGPDFDocumentRef document, size_t page
     CGContextRelease(context); return pixels;
 }
 void ProveMeasuredVisibility(H normal, H widget, StoredAppearanceText const& text, size_t& pixelBudget) {
-    if (text.painted.empty()) return; // Existing empty-value/no-paint case.
-    Need(!text.glyphInk.empty(), "stale-appearance");
+    bool hasBackground = text.hasBackground();
+    if (text.painted.empty() && !hasBackground) return; // Existing empty-value/no-paint case.
+    if (!text.painted.empty()) Need(!text.glyphInk.empty(), "stale-appearance");
     H d = normal.getDict();
     auto m = d.hasKey("/Matrix") ? Numbers(d.getKey("/Matrix"), 6) : std::vector<double>{1, 0, 0, 1, 0, 0};
     Need(m[0] > 0 && m[3] > 0 && m[1] == 0 && m[2] == 0, "stale-appearance");
@@ -659,7 +708,10 @@ void ProveMeasuredVisibility(H normal, H widget, StoredAppearanceText const& tex
          r > l && t > b && r-l <= 4096 && t-b <= 4096, "stale-appearance");
     size_t width = static_cast<size_t>(r-l), height = static_cast<size_t>(t-b);
     Need(width <= MiB / height, "stale-appearance"); // <= 4 MiB per RGBA raster.
-    size_t pixels = width * height, count = 2 + text.glyphInk.size(), renders = 2 + 2 * text.glyphInk.size();
+    size_t glyphCount = text.glyphInk.size(), pagesPerGlyph = hasBackground ? 3 : 1;
+    bool measureColour = hasBackground && glyphCount != 0;
+    size_t pixels = width * height, count = 2 + pagesPerGlyph * glyphCount + measureColour;
+    size_t renders = 2 + (hasBackground ? 3 : 2) * glyphCount + measureColour;
     Need(pixels <= pixelBudget / renders, "stale-appearance"); pixelBudget -= pixels * renders;
     Need(text.glyphsFit, "stale-appearance");
     for (auto ink : text.glyphInk) {
@@ -667,7 +719,7 @@ void ProveMeasuredVisibility(H normal, H widget, StoredAppearanceText const& tex
         Need(device.size.width * 4 >= 1 && device.size.height * 4 >= 1, "stale-appearance");
     }
     // All caps precede foreign graph copying, writing, CGPDF decoding/rendering.
-    // Original AP is copied unchanged. Controls alone remove clipping and use
+    // Original AP is copied unchanged. Controls vary clipping and paint but use
     // the SAME copied Resources/font objects and ORIGINAL Matrix/placement.
     QPDF proof; proof.emptyPDF();
     H original = proof.copyForeignObject(normal);
@@ -680,15 +732,25 @@ void ProveMeasuredVisibility(H normal, H widget, StoredAppearanceText const& tex
         page.replaceKey("/Resources", pageResources); page.replaceKey("/Contents", proof.newStream(invocation));
         QPDFPageDocumentHelper(proof).addPage(QPDFPageObjectHelper(proof.makeIndirectObject(page)), false);
     };
-    auto control = [&](int glyph) {
-        H stream = proof.newStream(text.control(glyph)); H dictionary = stream.getDict();
+    auto control = [&](std::string const& syntax, bool clipToBBox = false) {
+        H stream = proof.newStream(syntax); H dictionary = stream.getDict();
         dictionary.replaceKey("/Type", H::newName("/XObject")); dictionary.replaceKey("/Subtype", H::newName("/Form"));
-        dictionary.replaceKey("/Resources", resources); dictionary.replaceKey("/BBox", MeasuredBox(bounds));
+        dictionary.replaceKey("/Resources", resources);
+        dictionary.replaceKey("/BBox", clipToBBox ? original.getDict().getKey("/BBox") : MeasuredBox(bounds));
         if (d.hasKey("/Matrix")) dictionary.replaceKey("/Matrix", original.getDict().getKey("/Matrix"));
         return stream;
     };
-    addPage(original); addPage(control(-1));
-    for (size_t i = 0; i < text.painted.size(); ++i) if (text.painted[i] != ' ') addPage(control(static_cast<int>(i)));
+    using Replay = StoredAppearanceText::Replay;
+    addPage(original); addPage(control(text.control()));
+    for (size_t i = 0; i < text.painted.size(); ++i) if (text.painted[i] != ' ') {
+        auto glyph = static_cast<int>(i);
+        addPage(control(text.control(glyph)));
+        if (hasBackground) {
+            addPage(control(text.control(glyph, Replay::clipped), true));
+            addPage(control(text.control(glyph, Replay::glyphOnly)));
+        }
+    }
+    if (measureColour) addPage(control(text.backgroundOnlySyntax(), true));
     NSData *data = Write(proof); // Existing bounded qpdf writer; memory only.
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     Need(provider != nullptr, "stale-appearance");
@@ -699,14 +761,26 @@ void ProveMeasuredVisibility(H normal, H widget, StoredAppearanceText const& tex
         auto current = MeasuredRaster(document.value, 2, width, height, l/4, b/4);
         Need(actual == current, "stale-appearance"); // Zero tolerance, every pixel/channel.
     }
-    for (size_t page = 3; page <= count; ++page) {
+    std::vector<unsigned char> backdrop;
+    if (measureColour) backdrop = MeasuredRaster(document.value, count, width, height, l/4, b/4);
+    for (size_t index = 0; index < glyphCount; ++index) {
+        size_t page = 3 + pagesPerGlyph * index;
         auto glyph = MeasuredRaster(document.value, page, width, height, l/4, b/4);
-        auto clip = CGRectApplyAffineTransform(text.glyphClips[page-3], combined);
-        auto clipped = MeasuredRaster(document.value, page, width, height, l/4, b/4, &clip);
-        Need(glyph == clipped, "stale-appearance"); // No neighbour may conceal this glyph's clipping.
         bool opaqueInk = false;
-        for (size_t at = 0; at < glyph.size(); at += 4)
-            opaqueInk |= glyph[at+3] == 255 && (glyph[at] < 255 || glyph[at+1] < 255 || glyph[at+2] < 255);
+        if (hasBackground) {
+            Need(glyph == MeasuredRaster(document.value, page + 1, width, height, l/4, b/4), "stale-appearance");
+            auto glyphOnly = MeasuredRaster(document.value, page + 2, width, height, l/4, b/4);
+            // Require contrast where the original rectangle actually supplies an opaque backdrop.
+            for (size_t at = 0; at < glyph.size(); at += 4)
+                opaqueInk |= glyphOnly[at+3] == 255 && glyph[at+3] == 255 && backdrop[at+3] == 255 &&
+                    !std::equal(backdrop.data() + at, backdrop.data() + at + 3, glyph.data() + at);
+        } else {
+            auto clip = CGRectApplyAffineTransform(text.glyphClips[index], combined);
+            auto clipped = MeasuredRaster(document.value, page, width, height, l/4, b/4, &clip);
+            Need(glyph == clipped, "stale-appearance"); // No neighbour may conceal this glyph's clipping.
+            for (size_t at = 0; at < glyph.size(); at += 4)
+                opaqueInk |= glyph[at+3] == 255 && (glyph[at] < 255 || glyph[at+1] < 255 || glyph[at+2] < 255);
+        }
         Need(opaqueInk, "stale-appearance");
     }
 }
@@ -823,8 +897,41 @@ struct FieldGraph {
     }
 };
 
-NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *ids) {
-    Need(data.length > 0 && data.length <= InputLimit && ids.count > 0 && ids.count <= 64, "input-limit", 2);
+struct SelectionPage {
+    std::vector<H> selected, survivors;
+    std::vector<std::vector<double>> rectangles;
+    H resources;
+    std::string content;
+};
+
+NSString *SelectionUUID(NSString *seed) {
+    NSData *bytes = [seed dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
+    return [[NSUUID alloc] initWithUUIDBytes:digest].UUIDString;
+}
+
+NSString *WidgetFieldName(H widget) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (auto field = widget; !field.isNull(); field = field.getKey("/Parent")) {
+        H title = field.getKey("/T");
+        if (title.isNull()) continue;
+        Need(title.isString(), "field-name");
+        auto value = title.getUTF8Value();
+        NSString *part = [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding];
+        Need(part.length && [part rangeOfString:@"."].location == NSNotFound, "field-name");
+        [parts insertObject:part atIndex:0];
+    }
+    return [parts componentsJoinedByString:@"."];
+}
+
+NSDictionary *Prepare(NSData *data, NSInteger debugPage, NSArray<NSString *> *ids, NSDictionary *typed = nil) {
+    NSArray<NSDictionary *> *targets = typed[@"selection"];
+    BOOL (^poll)(void) = typed[@"poll"];
+    auto check = [&]() { if (poll) Need(poll(), "cancelled", 4); };
+    const auto count = typed ? targets.count : ids.count;
+    Need(data.length > 0 && data.length <= InputLimit && count > 0 && count <= 64, "input-limit", 2);
+    check();
     RefuseKnownEncryptedSource(data);
     std::set<std::string> names;
     for (id value in ids) {
@@ -833,14 +940,32 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
              [value rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location == NSNotFound, "selection-id");
         Need(names.insert([value UTF8String]).second, "duplicate-selection");
     }
-    QPDF pdf; Read(pdf, data);
+    QPDF pdf; Read(pdf, data, typed != nil);
     QPDFPageDocumentHelper pagesHelper(pdf); pagesHelper.validate(false);
     auto pages = pagesHelper.getAllPages();
     Need(!pages.empty() && pages.size() <= 1000, "page-limit", 2);
-    Need(pageIndex >= 0 && static_cast<size_t>(pageIndex) < pages.size(), "selection-page");
+    std::map<size_t, SelectionPage> plans;
+    NSMutableDictionary<NSString *, NSDictionary *> *lookup = [NSMutableDictionary dictionary];
+    for (NSDictionary *target in targets) {
+        NSString *key = target[@"key"];
+        NSInteger index = [target[@"page"] integerValue];
+        Need(index >= 0 && static_cast<size_t>(index) < pages.size() && !lookup[key], "selection-target");
+        plans.try_emplace(index);
+        lookup[key] = target;
+    }
+    if (typed) Need([typed[@"pageCount"] unsignedIntegerValue] == pages.size(), "manifest-page-count");
+    else {
+        Need(debugPage >= 0 && static_cast<size_t>(debugPage) < pages.size(), "selection-page");
+        plans.try_emplace(debugPage);
+    }
+    std::map<size_t, std::vector<double>> pageMedia;
+    for (auto const& entry : plans) {
+    check();
+    auto pageIndex = entry.first;
     H page = pages[pageIndex].getObjectHandle();
     auto media = Rect(pages[pageIndex].getMediaBox()), crop = Rect(pages[pageIndex].getCropBox());
     Need(media == crop && media[0] == 0 && media[1] == 0, "page-box");
+    pageMedia.emplace(pageIndex, media);
     H rotation = pages[pageIndex].getAttribute("/Rotate", false);
     Need(rotation.isNull() || (rotation.isInteger() && rotation.getIntValue() == 0), "page-rotation");
     H unit = page.getKey("/UserUnit");
@@ -857,29 +982,70 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
         const unsigned char newline = '\n'; pageBytes.write(&newline, 1);
     }
     BalancedContent balanced; ParseBoundedContents(pageBytes.bytes, &balanced);
+    }
     FieldGraph fields(pdf.getRoot());
-    std::vector<H> selected, survivors;
+    if (typed && !fields.form.isNull()) {
+        H need = fields.form.getKey("/NeedAppearances");
+        Need(need.isNull() || (need.isBool() && !need.getBoolValue()), "appearance-regeneration");
+    }
     std::set<QPDFObjGen> annotationObjects, chosen;
     std::set<std::string> matched;
-    std::vector<std::vector<double>> rectangles;
+    NSMutableSet<NSString *> *matchedTargets = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSNumber *> *ordinals = [NSMutableDictionary dictionary];
+    NSUInteger scanned = 0;
     size_t visibilityPixelBudget = 32 * MiB; // Samples across the ENTIRE operation, not per selected field.
     for (size_t p = 0; p < pages.size(); ++p) {
+        check();
         H owner = pages[p].getObjectHandle();
         auto annots = owner.hasKey("/Annots") ? Array(owner.getKey("/Annots")) : std::vector<H>{};
-        for (auto a : annots) {
+        auto plan = plans.find(p);
+        for (size_t ordinal = 0; ordinal < annots.size(); ++ordinal) {
+            check();
+            if (typed) Need(++scanned <= 4096, "annotation-limit", 2);
+            auto a = annots[ordinal];
             Need(a.isDictionary() && a.isIndirect() && annotationObjects.insert(a.getObjGen()).second, "annotation-identity");
             if (a.hasKey("/P")) Need(a.getKey("/P").isSameObjectAs(owner), "annotation-page");
             auto name = Text(a, "/NM");
-            if (Name(a, "/Subtype") == "/Widget")
+            auto subtype = Name(a, "/Subtype");
+            if (subtype == "/Widget")
                 Need(fields.nodes.count(a.getObjGen()) == 1, "unregistered-page-field");
-            if (!names.count(name)) { if (p == static_cast<size_t>(pageIndex)) survivors.push_back(a); continue; }
-            Need(p == static_cast<size_t>(pageIndex) && matched.insert(name).second, "ambiguous-selection");
+            bool picked = false;
+            if (typed) {
+                NSString *key;
+                if (subtype == "/Widget") {
+                    auto reference = a.getObjGen();
+                    NSString *seed = [NSString stringWithFormat:@"%@:%@:widget:%d:%d", typed[@"revision"],
+                        typed[@"hash"], reference.getObj(), reference.getGen()];
+                    key = [@"widget:" stringByAppendingString:SelectionUUID(seed)];
+                } else {
+                    H rawName = a.getKey("/NM");
+                    Need(rawName.isNull() || rawName.isString(), "annotation-name");
+                    auto utf8 = rawName.isNull() ? std::string{} : rawName.getUTF8Value();
+                    NSString *storedName = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
+                    NSString *identity = [[NSUUID alloc] initWithUUIDString:storedName ?: @""].UUIDString;
+                    if (!identity) identity = SelectionUUID([NSString stringWithFormat:@"%@:%zu:%zu", typed[@"hash"], p, ordinal]);
+                    key = [@"annotation:" stringByAppendingString:identity];
+                }
+                if (NSDictionary *target = lookup[key]) {
+                    Need(p == [target[@"page"] unsignedIntegerValue] && ![matchedTargets containsObject:key], "ambiguous-selection");
+                    if (subtype == "/Widget")
+                        Need([WidgetFieldName(a) isEqualToString:target[@"field"]], "selection-field");
+                    [matchedTargets addObject:key];
+                    ordinals[key] = @(ordinal);
+                    picked = true;
+                }
+            } else if (names.count(name)) {
+                Need(p == static_cast<size_t>(debugPage) && matched.insert(name).second, "ambiguous-selection");
+                picked = true;
+            }
+            if (!picked) { if (plan != plans.end()) plan->second.survivors.push_back(a); continue; }
+            Need(plan != plans.end(), "selection-page");
+            auto const& media = pageMedia.at(p);
             Absent(a, {"/A", "/AA", "/IRT", "/Popup", "/OC", "/StructParent"}, "selected-relationship");
             Need(!a.hasKey("/Type") || Name(a, "/Type") == "/Annot", "annotation-type");
             H opacity = a.getKey("/CA");
             Need(opacity.isNull() || (opacity.isNumber() && opacity.getNumericValue() == 1), "annotation-opacity");
             Need(!a.hasKey("/BM") || Name(a, "/BM") == "/Normal", "annotation-blend");
-            auto subtype = Name(a, "/Subtype");
             Need(subtype == "/Square" || subtype == "/Widget", "selected-subtype");
             if (subtype == "/Widget") {
                 Need(fields.nodes.count(a.getObjGen()) == 1, "unregistered-selected-field");
@@ -897,6 +1063,8 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
             Need(flags.isInteger() && flags.getIntValue() == an_print, "selected-flags");
             auto rect = Rect(a.getKey("/Rect"));
             Need(rect[0] >= media[0] && rect[1] >= media[1] && rect[2] <= media[2] && rect[3] <= media[3], "selected-bounds");
+            if (typed) for (auto const& existing : plan->second.rectangles)
+                Need(!Intersects(rect, existing), "selected-overlap");
             H ap = a.getKey("/AP"); Need(ap.isDictionary(), "missing-appearance");
             H normal = subtype == "/Widget" ? ProveCurrentWidgetAppearance(a, fields.form, visibilityPixelBudget) : ap.getKey("/N");
             // Existing stored appearances only. New field authoring is deferred.
@@ -912,19 +1080,19 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
             }
             Need(!StreamBytes(normal, true).empty(), "empty-appearance");
             ValidateAppearanceGraph(normal);
-            chosen.insert(a.getObjGen()); selected.push_back(a); rectangles.push_back(rect);
+            chosen.insert(a.getObjGen()); plan->second.selected.push_back(a); plan->second.rectangles.push_back(rect);
         }
     }
-    Need(matched == names, "missing-selection");
+    Need(typed ? matchedTargets.count == lookup.count : matched == names, "missing-selection");
     for (auto const& entry : fields.nodes)
         if (Name(entry.second.object, "/Subtype") == "/Widget")
             Need(annotationObjects.count(entry.first) == 1, "field-without-page-widget");
-    for (auto survivor : survivors) {
+    for (auto const& entry : plans) for (auto survivor : entry.second.survivors) {
         H f = survivor.getKey("/F"); Need(f.isNull() || f.isInteger(), "survivor-flags");
         auto flags = f.isNull() ? 0 : f.getIntValue();
         if (flags & (an_hidden | an_invisible)) continue;
         auto rect = Rect(survivor.getKey("/Rect"));
-        for (auto const& selectedRect : rectangles) Need(!Intersects(rect, selectedRect), "survivor-stacking");
+        for (auto const& selectedRect : entry.second.rectangles) Need(!Intersects(rect, selectedRect), "survivor-stacking");
     }
     std::vector<std::pair<H,H>> edits;
     std::vector<H> roots;
@@ -934,8 +1102,10 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
     }
     // Only the exact owner/key edges in the detach plan disappear. An alias
     // to an indirect replacement array must refuse even when reached first.
-    std::vector<std::pair<H,std::string>> replacedEdges = {{page, "/Annots"}};
-    if (!fields.form.isNull()) replacedEdges.emplace_back(fields.form, "/Fields");
+    std::vector<std::pair<H,std::string>> replacedEdges;
+    for (auto const& entry : plans) replacedEdges.emplace_back(pages[entry.first].getObjectHandle(), "/Annots");
+    bool replaceFields = !fields.form.isNull() && (!typed || roots.size() != fields.roots.size());
+    if (replaceFields) replacedEdges.emplace_back(fields.form, "/Fields");
     for (auto const& edit : edits) replacedEdges.emplace_back(edit.first, "/Kids");
     std::set<QPDFObjGen> replacedArrays;
     for (auto const& edge : replacedEdges) {
@@ -962,6 +1132,7 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
     };
     dictionaryEdges(pdf.getTrailer(), 0);
     for (auto const& entry : pdf.getXRefTable()) {
+        check();
         if (entry.second.getType() == 0 || removed.count(entry.first) || replacedArrays.count(entry.first)) continue;
         H owner = pdf.getObject(entry.first);
         if (owner.isDictionary() || owner.isStream()) dictionaryEdges(owner.isStream() ? owner.getDict() : owner, 0);
@@ -971,8 +1142,15 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
 
     // Build selected-only content with the public AP -> Rect/BBox/Matrix helper.
     // No draw(), generateAppearance(), font substitution or page-wide flatten.
-    H xobjects = H::newDictionary(); std::string content;
     NSMutableArray<NSString *> *fieldNames = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *proofs = [NSMutableArray array];
+    NSData *debugOverlay = nil;
+    size_t overlayBytesTotal = 0;
+    for (auto& [pageIndex, plan] : plans) {
+    check();
+    H xobjects = H::newDictionary();
+    auto& content = plan.content;
+    auto const& selected = plan.selected;
     for (size_t i = 0; i < selected.size(); ++i) {
         auto a = selected[i]; QPDFAnnotationObjectHelper helper(a);
         std::string resource = "/LDUPdfSelected" + std::to_string(i);
@@ -1019,29 +1197,54 @@ NSDictionary *Prepare(NSData *data, NSInteger pageIndex, NSArray<NSString *> *id
     overlayPage.replaceKey("/Contents", overlay.newStream(content));
     QPDFPageDocumentHelper(overlay).addPage(QPDFPageObjectHelper(overlayPage), false);
     NSData *overlayBytes = Write(overlay);
+    Need(!overlay.anyWarnings(), "overlay-warning", 4);
+    if (typed) {
+        overlayBytesTotal += overlayBytes.length;
+        Need(overlayBytesTotal <= OutputLimit, "overlay-limit", 2);
+        NSMutableArray *rectangles = [NSMutableArray array];
+        for (auto const& rect : plan.rectangles)
+            [rectangles addObject:@[@(rect[0]), @(rect[1]), @(rect[2]), @(rect[3])]];
+        [proofs addObject:@{@"page":@(pageIndex), @"overlayPDF":overlayBytes, @"rectangles":rectangles}];
+    } else debugOverlay = overlayBytes;
+    local.replaceKey("/XObject", pageX);
+    plan.resources = local;
+    }
 
     // Inputs are immutable NSData. The complete detach/resource plan is now
     // validated; mutate only this private graph. Serialization/readback can
     // still refuse, in which case no prepared bytes escape this function.
     for (auto const& edit : edits) { H f = edit.first; f.replaceKey("/Kids", edit.second); }
-    if (!fields.form.isNull()) fields.form.replaceKey("/Fields", H::newArray(roots));
-    page.replaceKey("/Annots", H::newArray(survivors));
-    NSData *base = Write(pdf);
+    if (replaceFields) fields.form.replaceKey("/Fields", H::newArray(roots));
+    for (auto const& entry : plans)
+        pages[entry.first].getObjectHandle().replaceKey("/Annots", H::newArray(entry.second.survivors));
+    NSData *base = typed ? nil : Write(pdf);
 
-    local.replaceKey("/XObject", pageX); page.replaceKey("/Resources", local);
+    for (auto const& [pageIndex, plan] : plans) {
+    check();
+    pages[pageIndex].getObjectHandle().replaceKey("/Resources", plan.resources);
     // q/Q encloses existing base streams without decoding/coalescing/redrawing.
-    pages[pageIndex].addPageContents(pdf.newStream("q\n"), true);
-    pages[pageIndex].addPageContents(pdf.newStream("\nQ\n" + content), false);
-    NSData *candidate = Write(pdf);
-    Need(!pdf.anyWarnings() && !overlay.anyWarnings(), "final-warning", 4);
-    return @{@"basePDF":base, @"overlayPDF":overlayBytes, @"candidatePDF":candidate,
+    if (typed) {
+        H contents = pages[pageIndex].getObjectHandle().getKey("/Contents");
+        auto streams = contents.isArray() ? Array(contents, 16384) :
+            contents.isNull() ? std::vector<H>{} : std::vector<H>{contents};
+        streams.insert(streams.begin(), pdf.newStream("q\n"));
+        streams.push_back(pdf.newStream("\nQ\n" + plan.content));
+        pages[pageIndex].getObjectHandle().replaceKey("/Contents", H::newArray(streams));
+    } else {
+        pages[pageIndex].addPageContents(pdf.newStream("q\n"), true);
+        pages[pageIndex].addPageContents(pdf.newStream("\nQ\n" + plan.content), false);
+    }
+    }
+    NSData *candidate = Write(pdf, typed != nil);
+    check();
+    Need(!pdf.anyWarnings(), "final-warning", 4);
+    if (typed) return @{@"candidatePDF":candidate, @"proofs":proofs, @"ordinals":ordinals};
+    return @{@"basePDF":base, @"overlayPDF":debugOverlay, @"candidatePDF":candidate,
              @"removedFieldNames":fieldNames};
 }
-}
-
-NSDictionary<NSString *, id> *LDUPdfPrepareSelectedStructural(NSData *data, NSInteger pageIndex,
-    NSArray<NSString *> *annotationIDs, NSError **error) {
-    @try { try { return Prepare(data, pageIndex, annotationIDs); }
+NSDictionary *Prepared(NSData *data, NSInteger pageIndex, NSArray<NSString *> *annotationIDs,
+                       NSDictionary *typed, NSError **error) {
+    @try { try { return Prepare(data, pageIndex, annotationIDs, typed); }
         catch (Refusal const& refusal) {
             NSLog(@"T017_STRUCTURAL_GATE %s code=%ld", refusal.gate, (long)refusal.code);
             if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:refusal.code
@@ -1070,7 +1273,26 @@ NSDictionary<NSString *, id> *LDUPdfPrepareSelectedStructural(NSData *data, NSIn
         return nil;
     }
 }
+}
+
+#if DEBUG
+NSDictionary<NSString *, id> *LDUPdfPrepareSelectedStructural(NSData *data, NSInteger pageIndex,
+    NSArray<NSString *> *annotationIDs, NSError **error) {
+    return Prepared(data, pageIndex, annotationIDs, nil, error);
+}
 #endif
+
+@interface LDUPdfTypedFlatten : NSObject
++ (NSDictionary *)prepare:(NSDictionary *)request;
+@end
+
+@implementation LDUPdfTypedFlatten
++ (NSDictionary *)prepare:(NSDictionary *)request {
+    NSError *error = nil;
+    NSDictionary *result = Prepared(request[@"bytes"], -1, nil, request, &error);
+    return result ?: @{@"error":@(error.code)};
+}
+@end
 
 
 // T027 is a separate operation from the unchanged DEBUG T017 adapter above.
@@ -1089,6 +1311,8 @@ NSDictionary<NSString *, id> *LDUPdfPrepareSelectedStructural(NSData *data, NSIn
 #include <new>
 #include <set>
 #include <vector>
+#include <qpdf/BufferInputSource.hh>
+#include <qpdf/QPDFTokenizer.hh>
 namespace OutlineLinks {
 using Object = QPDFObjectHandle;
 constexpr size_t Limit = 32u * 1024u * 1024u;
@@ -2185,6 +2409,293 @@ NSDictionary *Prepare(NSData *source, NSInteger ordinal) {
 } // namespace ReaderDisplayOnly
 NSDictionary<NSString *, id> *LDUPdfReaderDisplayOverlay(NSData *source, NSInteger pageIndex, NSError **error) {
     @try { try { return ReaderDisplayOnly::Prepare(source, pageIndex); }
+        catch (OutlineLinks::Refused const& failure) {
+            if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:failure.code userInfo:nil];
+        } catch (std::bad_alloc const&) {
+            if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:2 userInfo:nil];
+        } catch (...) {
+            if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:5 userInfo:nil];
+        }
+    } @catch (NSException *exception) {
+        if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:4 userInfo:nil];
+    }
+    return nil;
+}
+
+// T043 is original-graph authoring only. It never consumes a PDFKit resave and
+// does not change any older operation's parser, serializer or proof policy.
+namespace CommentMutation {
+using H = QPDFObjectHandle;
+using OutlineLinks::Require;
+constexpr size_t Limit = 32u * 1024u * 1024u;
+void Safe(BOOL (^point)(void)) { Require(point && point(), 3); }
+class QPDF_DLL_CLASS Bytes final : public Pipeline {
+public:
+    std::string value;
+    BOOL (^point)(void);
+    explicit Bytes(BOOL (^checkpoint)(void)) : Pipeline("comment-private-memory", nullptr), point(checkpoint) {}
+    void write(unsigned char const *data, size_t count) override {
+        Safe(point); Require(count <= Limit - value.size(), 2);
+        value.append(reinterpret_cast<char const *>(data), count);
+    }
+    void finish() override { Safe(point); }
+};
+std::string Stream(H stream, bool decoded, BOOL (^point)(void)) {
+    Bytes sink(point); bool attempted = false;
+    Require(stream.pipeStreamData(&sink, &attempted, 0,
+        decoded ? qpdf_dl_generalized : qpdf_dl_none, false, false), 9);
+    if (decoded) Require(!stream.getDict().hasKey("/Filter") || attempted, 9);
+    return std::move(sink.value);
+}
+struct Exact {
+    BOOL (^point)(void);
+    std::map<QPDFObjGen, QPDFObjGen> forward, reverse;
+    size_t nodes = 0, streamBudget = 64u * 1024u * 1024u;
+    explicit Exact(BOOL (^checkpoint)(void)) : point(checkpoint) {}
+    void compare(H a, H b, unsigned depth = 0) {
+        Safe(point); Require(++nodes <= 200000 && depth <= 64, 2);
+        Require(a.isIndirect() == b.isIndirect(), 9);
+        if (a.isIndirect()) {
+            auto found = forward.find(a.getObjGen());
+            if (found != forward.end()) { Require(found->second == b.getObjGen(), 9); return; }
+            Require(!reverse.count(b.getObjGen()), 9);
+            forward[a.getObjGen()] = b.getObjGen(); reverse[b.getObjGen()] = a.getObjGen();
+        }
+        Require(a.getTypeCode() == b.getTypeCode(), 9);
+        if (a.isStream()) {
+            for (bool decoded : {false, true}) {
+                auto left = Stream(a, decoded, point), right = Stream(b, decoded, point);
+                Require(left.size() <= streamBudget, 2); streamBudget -= left.size();
+                Require(right.size() <= streamBudget, 2); streamBudget -= right.size();
+                Require(left == right, 9);
+            }
+            dict(a.getDict(), b.getDict(), depth + 1);
+        } else if (a.isDictionary()) dict(a, b, depth + 1);
+        else if (a.isArray()) {
+            Require(a.getArrayNItems() == b.getArrayNItems(), 9);
+            for (int i = 0; i < a.getArrayNItems(); ++i) compare(a.getArrayItem(i), b.getArrayItem(i), depth + 1);
+        } else Require(a.unparseBinary() == b.unparseBinary(), 9);
+    }
+    void dict(H a, H b, unsigned depth, bool trailer = false) {
+        auto keys = a.getKeys(), other = b.getKeys();
+        if (trailer) { keys.erase("/Size"); other.erase("/Size"); }
+        Require(keys == other, 9);
+        for (auto const& key : keys) compare(a.getKey(key), b.getKey(key), depth + 1);
+    }
+};
+int Integer(id value, int low, int high) {
+    Require([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID());
+    double n = [value doubleValue];
+    Require(std::isfinite(n) && n == std::floor(n) && n >= low && n <= high);
+    return static_cast<int>(n);
+}
+NSString *Identity(H annotation) {
+    H name = annotation.getKey("/NM");
+    if (!annotation.hasKey("/NM")) return nil;
+    Require(name.isString()); auto utf8 = name.getUTF8Value();
+    NSString *text = [[NSString alloc] initWithBytes:utf8.data() length:utf8.size() encoding:NSUTF8StringEncoding];
+    Require(text != nil);
+    return [[NSUUID alloc] initWithUUIDString:text].UUIDString;
+}
+struct Occurrence { H object, page; int pageIndex, index, flags; };
+
+// Rebind all observed selection fields using actual QPDFObjGen and actual page
+// occurrences. A caller ordinal/UUID alone never chooses an object to change.
+NSData *Apply(NSData *source, NSArray<NSArray *> *selection, NSNumber *visible, BOOL (^point)(void)) {
+    Safe(point); Require(source.length > 0 && source.length <= 16u * 1024u * 1024u, 2);
+    Require([selection isKindOfClass:NSArray.class] && selection.count > 0 && selection.count <= 4096);
+    if (visible) Require(CFGetTypeID((__bridge CFTypeRef)visible) == CFBooleanGetTypeID());
+    QPDF pdf; OutlineLinks::Read(pdf, source); Safe(point);
+    H trailer = pdf.getTrailer();
+    // No incremental/hybrid/object-stream trailer adaptation here.
+    for (auto key : {"/Prev", "/XRefStm", "/Encrypt", "/Type"}) Require(!trailer.hasKey(key));
+    auto pages = QPDFPageDocumentHelper(pdf).getAllPages();
+    Require(!pages.empty() && pages.size() <= 1000, 2);
+    std::map<QPDFObjGen, Occurrence> inventory;
+    std::map<QPDFObjGen, QPDFObjGen> annotationArrays;
+    std::set<QPDFObjGen> pageRefs;
+    std::set<std::string> ids;
+    for (size_t p = 0; p < pages.size(); ++p) {
+        Safe(point); H page = pages[p].getObjectHandle();
+        Require(page.isIndirect() && pageRefs.insert(page.getObjGen()).second);
+        H annots = page.getKey("/Annots"); if (!page.hasKey("/Annots")) continue;
+        Require(annots.isArray() && annots.getArrayNItems() <= 1000, 2);
+        if (annots.isIndirect()) Require(annotationArrays.emplace(annots.getObjGen(), page.getObjGen()).second);
+        for (int i = 0; i < annots.getArrayNItems(); ++i) {
+            Safe(point); H object = annots.getArrayItem(i);
+            Require(object.isIndirect() && object.isDictionary());
+            H f = object.getKey("/F"); int flags = 0;
+            if (object.hasKey("/F")) { Require(f.isInteger() && f.getIntValue() >= 0 && f.getIntValue() <= 1023); flags = int(f.getIntValue()); }
+            if (object.hasKey("/P")) {
+                H owner = object.getKey("/P"); Require(owner.isIndirect() && owner.getObjGen() == page.getObjGen());
+            }
+            Require(inventory.emplace(object.getObjGen(), Occurrence{object, page, int(p), i, flags}).second);
+            Require(inventory.size() <= 4096, 2);
+            NSString *uuid = Identity(object);
+            if (uuid) Require(ids.insert(uuid.UTF8String).second);
+        }
+    }
+    std::set<QPDFObjGen> selected, affectedPages, affectedArrays;
+    bool changed = false;
+    for (NSArray *row in selection) {
+        Safe(point); Require([row isKindOfClass:NSArray.class] && row.count == 8);
+        QPDFObjGen ref(Integer(row[0], 1, 20000), Integer(row[1], 0, 65535));
+        QPDFObjGen pageRef(Integer(row[2], 1, 20000), Integer(row[3], 0, 65535));
+        auto found = inventory.find(ref); Require(found != inventory.end() && selected.insert(ref).second);
+        auto& item = found->second;
+        Require(item.page.getObjGen() == pageRef && item.pageIndex == Integer(row[4], 0, 999) &&
+            item.index == Integer(row[5], 0, 999) && item.flags == Integer(row[7], 0, 1023));
+        Require([row[6] isKindOfClass:NSString.class] && [Identity(item.object) isEqual:row[6]]);
+        H subtype = item.object.getKey("/Subtype"); Require(subtype.isName());
+        static const std::set<std::string> types{"/Text", "/FreeText", "/Highlight", "/Underline", "/Squiggly",
+            "/StrikeOut", "/Ink", "/Line", "/Square", "/Circle", "/Polygon", "/PolyLine", "/Stamp"};
+        Require(types.count(subtype.getName()) && (item.flags & (1 | 64 | 128 | 256 | 512)) == 0);
+        for (auto key : {"/Popup", "/Parent", "/A", "/AA", "/Dest", "/FS", "/OC", "/State", "/StateModel"})
+            Require(!item.object.hasKey(key));
+        int next = visible ? (visible.boolValue ? item.flags & ~(2 | 32) : item.flags | 2) : item.flags;
+        changed = changed || !visible || next != item.flags;
+        affectedPages.insert(pageRef);
+        H annots = item.page.getKey("/Annots"); if (annots.isIndirect()) affectedArrays.insert(annots.getObjGen());
+    }
+    Require(changed);
+    // Independently close ordinary reply relationships, including cycles and
+    // explicit multi-selection. A surviving child may never target a removal.
+    std::map<QPDFObjGen, QPDFObjGen> parents;
+    for (auto const& entry : inventory) {
+        Safe(point); H object = entry.second.object;
+        if (!object.hasKey("/IRT")) { Require(!object.hasKey("/RT")); continue; }
+        H parent = object.getKey("/IRT"); Require(parent.isIndirect());
+        auto target = inventory.find(parent.getObjGen());
+        Require(target != inventory.end() && target->first != entry.first &&
+            target->second.page.getObjGen() == entry.second.page.getObjGen());
+        Require(!object.hasKey("/RT") || object.getKey("/RT").isNameAndEquals("/R"));
+        if (!visible && !selected.count(entry.first)) Require(!selected.count(target->first));
+        parents.emplace(entry.first, target->first);
+    }
+    for (auto const& entry : inventory) {
+        std::set<QPDFObjGen> seen; auto ref = entry.first;
+        while (true) {
+            Safe(point); Require(seen.insert(ref).second && seen.size() <= 4096);
+            auto next = parents.find(ref); if (next == parents.end()) break; ref = next->second;
+        }
+    }
+    // Scan each live object's direct body, not only the catalog. Indirect
+    // bodies are visited once through xref, so aliases cannot hide incoming
+    // links or turn an unrelated array into a selected Annots exemption.
+    size_t nodes = 0;
+    std::function<void(H,QPDFObjGen,unsigned,bool,bool)> walk;
+    walk = [&](H value, QPDFObjGen owner, unsigned depth, bool annotsItems, bool reply) {
+        Safe(point); Require(++nodes <= 200000 && depth <= 64, 2);
+        if (value.isIndirect()) {
+            auto ref = value.getObjGen();
+            if (selected.count(ref)) {
+                Require(annotsItems || (reply && (visible || selected.count(owner))));
+            }
+            if (affectedArrays.count(ref)) {
+                Require(pageRefs.count(owner) && value.isArray() && annotationArrays.at(ref) == owner && annotsItems);
+            }
+            return;
+        }
+        if (value.isDictionary()) {
+            for (auto const& key : value.getKeys()) {
+                bool annotationRole = depth == 0 && pageRefs.count(owner) && key == "/Annots";
+                bool replyRole = depth == 0 && inventory.count(owner) && key == "/IRT";
+                walk(value.getKey(key), owner, depth + 1, annotationRole, replyRole);
+            }
+        } else if (value.isArray()) {
+            Require(value.getArrayNItems() <= 16384, 2);
+            for (auto child : value.getArrayAsVector()) walk(child, owner, depth + 1, annotsItems, false);
+        }
+    };
+    auto xref = pdf.getXRefTable();
+    for (auto const& entry : xref) if (entry.second.getType() != 0) {
+        Safe(point); H object = pdf.getObject(entry.first);
+        // A direct shallow copy exposes the body without treating its own
+        // identity as an incoming reference; descendants retain actual refs.
+        if (object.isStream()) walk(object.getDict(), entry.first, 0, false, false);
+        else if (object.isDictionary() || object.isArray())
+            walk(object.unsafeShallowCopy(), entry.first, 0, affectedArrays.count(entry.first), false);
+    }
+    walk(trailer, QPDFObjGen(), 0, false, false);
+    auto applyDelta = [&](QPDF& target) {
+        for (auto ref : selected) {
+            Safe(point); auto const& item = inventory.at(ref);
+            if (visible) {
+                int flags = visible.boolValue ? item.flags & ~(2 | 32) : item.flags | 2;
+                if (flags != item.flags) target.getObject(ref).replaceKey("/F", H::newInteger(flags));
+            }
+        }
+        if (!visible) for (auto pageRef : affectedPages) {
+            Safe(point); H page = target.getObject(pageRef), annots = page.getKey("/Annots");
+            std::vector<H> kept;
+            for (auto object : annots.getArrayAsVector()) if (!selected.count(object.getObjGen())) kept.push_back(object);
+            annots.setArrayFromVector(kept); // retain the original direct/indirect role
+        }
+    };
+    // Keep a separately parsed original-derived expected graph, never handed
+    // to QPDFWriter. Writer mutations cannot become their own expected values,
+    // including for original objects outside the reachable catalog graph.
+    QPDF expected; OutlineLinks::Read(expected, source); Safe(point);
+    applyDelta(expected); applyDelta(pdf);
+
+    // Reuse the repository's bounded qpdf classic-xref trailer technique.
+    // Only this writer's own suffix is touched, never original/SDK payloads.
+    H oldID = expected.getTrailer().getKey("/ID"); bool hasID = expected.getTrailer().hasKey("/ID");
+    if (hasID) {
+        Require(!oldID.isIndirect() && oldID.isArray() && oldID.getArrayNItems() == 2);
+        for (H id : oldID.getArrayAsVector()) Require(!id.isIndirect() && id.isString());
+    }
+    const std::string originalID = hasID ? oldID.unparseResolved() : "";
+    Safe(point); Bytes output(point); std::map<QPDFObjGen,QPDFObjGen> mapping;
+    {
+        QPDFWriter writer(pdf); writer.setOutputPipeline(&output); writer.setObjectStreamMode(qpdf_o_disable);
+        writer.setStreamDataMode(qpdf_s_preserve); writer.setDecodeLevel(qpdf_dl_none);
+        writer.setCompressStreams(false); writer.setContentNormalization(false); writer.setPreserveUnreferencedObjects(true);
+        writer.write();
+        for (auto const& entry : xref) if (entry.second.getType() != 0)
+            mapping.emplace(entry.first, writer.getRenumberedObjGen(entry.first));
+    }
+    Safe(point); Require(!pdf.anyWarnings());
+    std::string& bytes = output.value; const std::string marker = "\nstartxref\n";
+    auto pos = bytes.rfind(marker); Require(pos != std::string::npos && bytes.size() - pos < 128, 9);
+    auto number = pos + marker.size(), end = bytes.find('\n', number); Require(end != std::string::npos && end > number, 9);
+    size_t offset = 0;
+    for (size_t i = number; i < end; ++i) { Require(bytes[i] >= '0' && bytes[i] <= '9' && offset <= Limit / 10, 9); offset = offset * 10 + size_t(bytes[i] - '0'); }
+    Require(offset < pos && bytes.compare(offset, 5, "xref\n") == 0 && bytes.substr(end) == "\n%%EOF\n", 9);
+    BufferInputSource table("comment-writer-xref", bytes.substr(offset)); QPDFTokenizer lexer; size_t tokens = 0, trailerOffset = 0;
+    auto next = [&]() { Safe(point); Require(++tokens <= 100000, 2); return lexer.readToken(table, "comment-writer-xref", false, 128); };
+    Require(next().isWord("xref"), 9);
+    while (true) {
+        auto first = next(); if (first.isWord("trailer")) { trailerOffset = offset + size_t(table.getLastOffset()); break; }
+        Require(first.isInteger(), 9); auto countToken = next(); Require(countToken.isInteger(), 9);
+        auto text = countToken.getValue(); Require(!text.empty() && text.size() <= 5, 9); size_t count = 0;
+        for (char c : text) { Require(c >= '0' && c <= '9', 9); count = count * 10 + size_t(c - '0'); }
+        Require(count > 0 && count <= 20000, 2);
+        for (size_t i = 0; i < count; ++i) { Require(next().isInteger() && next().isInteger(), 9); auto flag = next(); Require(flag.isWord("n") || flag.isWord("f"), 9); }
+    }
+    Require(trailerOffset > 0 && trailerOffset < pos, 9);
+    NSData *raw = [NSData dataWithBytes:bytes.data() length:bytes.size()]; QPDF written; OutlineLinks::Read(written, raw);
+    H finalTrailer = written.getTrailer(); Require(!finalTrailer.hasKey("/Prev") && !finalTrailer.hasKey("/XRefStm"), 9);
+    if (hasID) finalTrailer.replaceKey("/ID", H::parse(originalID)); else finalTrailer.removeKey("/ID");
+    auto suffix = "trailer\n" + finalTrailer.unparseResolved() + bytes.substr(pos);
+    Require(trailerOffset + suffix.size() <= Limit, 2); bytes.replace(trailerOffset, bytes.size() - trailerOffset, suffix);
+    NSData *result = [NSData dataWithBytes:bytes.data() length:bytes.size()]; QPDF checked; OutlineLinks::Read(checked, result);
+    Exact proof(point); proof.dict(expected.getTrailer(), checked.getTrailer(), 0, true);
+    auto checkedXref = checked.getXRefTable(); size_t live = 0;
+    for (auto const& entry : checkedXref) if (entry.second.getType() != 0) ++live;
+    Require(live == mapping.size(), 9);
+    for (auto const& entry : mapping) {
+        Safe(point); auto found = checkedXref.find(entry.second);
+        Require(entry.second.isIndirect() && found != checkedXref.end() && found->second.getType() != 0, 9);
+        proof.compare(expected.getObject(entry.first), checked.getObject(entry.second));
+    }
+    Safe(point); Require(!expected.anyWarnings() && !pdf.anyWarnings() && !checked.anyWarnings(), 9);
+    return result;
+}
+} // namespace CommentMutation
+NSData *LDUPdfMutateSelectedComments(NSData *source, NSArray<NSArray *> *selection, NSNumber *visible,
+    BOOL (NS_NOESCAPE ^point)(void), NSError **error) {
+    @try { try { return CommentMutation::Apply(source, selection, visible, point); }
         catch (OutlineLinks::Refused const& failure) {
             if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:failure.code userInfo:nil];
         } catch (std::bad_alloc const&) {

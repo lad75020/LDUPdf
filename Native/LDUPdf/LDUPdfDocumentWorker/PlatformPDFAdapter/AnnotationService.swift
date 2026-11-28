@@ -147,6 +147,11 @@ nonisolated enum AnnotationService {
             let metadata:LDUPdfSDKReviewMetadata?
             if let practical=annotation as? any ReviewPracticalTextProducer {
                 guard let producerAuthor else {throw unsupported()};metadata=practical.plan.metadata(author:producerAuthor)
+            } else if case .addComment(_,_,let kind,_,let contents,let author,let callout)=command, kind != .note {
+                let ordinaryKind = kind == .textBox ? "textBox" : (kind == .callout ? "callout" : "freeText")
+                metadata=try ReviewStageVerifier.ordinaryMetadata(kind:ordinaryKind,text:contents,author:author,
+                    bounds:storedBounds,callout:callout?.flatMap{[$0.x,$0.y]} ?? [],safePoint:safePoint)
+                if kind == .callout, metadata == nil { throw unsupported() }
             } else if case .addShape(_,_,let kind,let points,let color,let width)=command,
                kind == .rectangle || kind == .ellipse || ((kind == .line || kind == .arrow) && points.count == 2) {
                 guard let producerAuthor else {throw unsupported()}
@@ -162,8 +167,13 @@ nonisolated enum AnnotationService {
             guard let subtype = annotation.type else { throw unsupported() }
             let final = try ReviewStageVerifier.importAdded(raw, original: bytes, facts: prepared.facts, page: pageIndex,
                 index: index, id: id, subtype: subtype, bounds: storedBounds, metadata: metadata, capture: captureImportedCandidate, safePoint: safePoint)
+            let verifiedCallout = try metadata.flatMap { try ReviewStageVerifier.calloutGeometry($0) }
+            if let geometry = verifiedCallout {
+                annotation.bounds = geometry.bounds
+                guard annotation.setValue(geometry.insets, forAnnotationKey: PDFAnnotationKey(rawValue: "RD")) else { throw unsupported() }
+            }
             try ReviewAssetService.verifySaved(final, pageIndex: pageIndex, index: index, expected: annotation,
-                annotationID: id, expectedInk: expectedInk, safePoint: safePoint)
+                annotationID: id, expectedInk: expectedInk, verifiedCalloutIntent: verifiedCallout != nil, safePoint: safePoint)
             if case .addMarkup(_,_,.squiggle,let quads,let color,_)=command {
                 try ReviewStageVerifier.authoredSRGB(final,page:pageIndex,index:index,color:color,expectedAssignments:quads.count,safePoint:safePoint)
                 try ReviewStageVerifier.squigglyAppearance(final,page:pageIndex,id:id,bounds:storedBounds,quads:quads,color:color,safePoint:safePoint)
