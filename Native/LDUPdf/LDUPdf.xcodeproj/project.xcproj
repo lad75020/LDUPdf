@@ -70,6 +70,7 @@
             "Domain/ReviewStageValues.swift",
             "Domain/ReviewValueDecoding.swift",
             "Domain/ReviewValues.swift",
+            "Domain/SecurityValues.swift",
             "Domain/TextEditingValues.swift",
             "Domain/VisualSignatureValue.swift",
             "Resources/ReviewAssets",

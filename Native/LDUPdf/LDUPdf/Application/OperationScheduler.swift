@@ -75,6 +75,7 @@ actor OperationScheduler<Output: Sendable> {
     }
 
     func submit(_ request: OperationRequest) throws(OperationError) {
+        try request.command.requireImplementedSecurityExecution()
         guard !closed else { throw OperationError(code: .cancelled) }
         guard !blocked, !recovering else { throw OperationError(code: .recoveryRequired) }
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }

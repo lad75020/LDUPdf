@@ -4,7 +4,7 @@ import Foundation
 // existing value-only Codable shape; no unknown execution semantics are ignored.
 extension DocumentCommand {
     nonisolated init(from decoder: any Decoder) throws {
-        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content", "review", "pages", "compare", "create", "convert", "ocr", "forms", "flatten"])
+        let container = try FoundationValueAdmission.container(decoder, keys: ["extractPages", "inspectSelection", "foundationRoundTrip", "reader", "content", "review", "pages", "compare", "create", "convert", "ocr", "forms", "flatten", "protect", "redact", "sanitize"])
         guard container.allKeys.count == 1, let key = container.allKeys.first else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                 debugDescription: "Expected exactly one supported document command."))
@@ -14,10 +14,16 @@ extension DocumentCommand {
         case "convert": self = .convert(try container.value(ConvertCommand.self, "convert")); return
         case "ocr": self = .ocr(try container.value(OCRConfig.self, "ocr")); return
         case "flatten": self = .flatten(try container.value(FlattenSelectionCommand.self, "flatten")); return
+        case "protect": self = .protect(try container.value(ProtectCommand.self, "protect")); return
+        case "sanitize": self = .sanitize(try container.value(SanitizeCommand.self, "sanitize")); return
         default: break
         }
         let payload = try container.nestedContainer(keyedBy: FoundationValueKey.self, forKey: key)
         switch key.stringValue {
+        case "redact":
+            try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
+            try WorkerTransportCodec.refuseNulls(payload)
+            self = .redact(command: try payload.value(RedactCommand.self, "command"))
         case "forms":
             try FoundationValueAdmission.refuseUnknownKeys(payload, allowed: ["command"])
             try WorkerTransportCodec.refuseNulls(payload)
@@ -112,6 +118,11 @@ extension DocumentCommand {
         case .convert(let value): try c.encode(value, forKey: FoundationValueKey("convert"))
         case .ocr(let value): try c.encode(value, forKey: FoundationValueKey("ocr"))
         case .flatten(let value): try c.encode(value, forKey: FoundationValueKey("flatten"))
+        case .protect(let value): try c.encode(value, forKey: FoundationValueKey("protect"))
+        case .sanitize(let value): try c.encode(value, forKey: FoundationValueKey("sanitize"))
+        case .redact(let command):
+            var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("redact"))
+            try p.encode(command, forKey: FoundationValueKey("command"))
         case .forms(let command):
             var p = c.nestedContainer(keyedBy: FoundationValueKey.self, forKey: FoundationValueKey("forms"))
             try p.encode(command, forKey: FoundationValueKey("command"))

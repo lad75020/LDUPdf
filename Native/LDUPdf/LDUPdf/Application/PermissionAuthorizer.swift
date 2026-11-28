@@ -34,6 +34,7 @@ nonisolated enum PermissionAuthorizer {
         for action: PermissionAction, request: OperationRequest,
         source: WorkerSourceDescriptor, inspection: PermissionInspection?
     ) throws(OperationError) -> SignatureInvalidationWarning? {
+        try request.command.requireImplementedSecurityExecution()
         guard let inspection else { throw OperationError(code: .verificationFailed) }
         // Canonical role/lock/flags always precede warning/consent decisions.
         try inspection.permissions.authorize(action)

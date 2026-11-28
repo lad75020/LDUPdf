@@ -35,8 +35,16 @@ final class FormsWorkflowTests: XCTestCase {
         try await click(app.buttons["Apply Form Values"])
         try await value(app.staticTexts["forms.status"], "Form values applied")
         let output = files.url("T068-filled-copy.pdf")
-        try await saveAndReopen(output, app)
-        try T068UIOracle.filled(output, original: try files.input("T068-plain.pdf"))
+        let original = try files.input("T068-plain.pdf")
+        try await saveAndReopen(output, app) {
+            for (name, bytes) in [("T074-fill-source", original), ("T074-fill-saved", try Data(contentsOf: output))] {
+                let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: "com.adobe.pdf")
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+        try T068UIOracle.filled(output, original: original)
     }
 
     func testTypedVisualSignatureIsNotCertifiedAfterNativeReopen() async throws {
@@ -611,7 +619,7 @@ final class FormsWorkflowTests: XCTestCase {
         try await open(url, app); try await forms(app)
     }
 
-    private func saveAndReopen(_ url: URL, _ app: XCUIApplication) async throws {
+    private func saveAndReopen(_ url: URL, _ app: XCUIApplication, afterSave: () throws -> Void = {}) async throws {
         try gate(!FileManager.default.fileExists(atPath: url.path), "Save As destination must be unused")
         app.typeKey("s", modifierFlags: [.command, .shift])
         let nativePanel = try panel(app)
@@ -620,6 +628,7 @@ final class FormsWorkflowTests: XCTestCase {
         try await click(nativePanel.buttons["Save"], "Native Save confirmation")
         try await value(app.staticTexts["reader.saveStatus"], "Saved copy")
         try gate(FileManager.default.fileExists(atPath: url.path), "Saved copy must exist at the selected destination")
+        try afterSave()
         app.terminate()
         app.launch(); app.activate()
         try await open(url, app)

@@ -65,6 +65,16 @@ nonisolated enum DocumentCommand: Codable, Sendable, Equatable {
     case compare(left: OperationSourceBinding, right: OperationSourceBinding, alignment: CompareAlignment)
     case forms(command: FormCommand)
     case flatten(FlattenSelectionCommand)
+    case protect(ProtectCommand)
+    case redact(command: RedactCommand)
+    case sanitize(SanitizeCommand)
+
+    nonisolated func requireImplementedSecurityExecution() throws(OperationError) {
+        switch self {
+        case .protect, .redact, .sanitize: throw OperationError(code: .unsupportedContent)
+        default: break
+        }
+    }
 
     func requireImplementedFormsExecution(allowsSelectiveFlatten: Bool = false) throws(OperationError) {
         switch self {
@@ -84,6 +94,10 @@ nonisolated struct OperationSourceBinding: Codable, Sendable, Hashable {
 /// Versioned foundation envelope; feature-specific commands extend its typed payload.
 nonisolated struct OperationRequest: Codable, Sendable, Equatable {
     static let currentSchemaVersion = 1
+
+    nonisolated static func decodeStrict(from data: Data) throws -> OperationRequest {
+        try WorkerTransportCodec.decode(OperationRequest.self, data)
+    }
 
     let schemaVersion: Int
     let operationID: UUID
@@ -127,7 +141,7 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         guard schemaVersion == Self.currentSchemaVersion else { throw OperationError(code: .unsupportedFormat) }
         switch command {
         case .pages, .compare: try validatePageSources()
-        case .forms, .flatten: try validateSingleSourceEnvelope()
+        case .forms, .flatten, .protect, .redact, .sanitize: try validateSingleSourceEnvelope()
         default: break
         }
         var bindings: Set<OperationSourceBinding> = [OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)]
@@ -167,6 +181,15 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
             try validateSingleSourceEnvelope(); try config.validate()
             try config.selection.validate(primary: OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID))
         case .forms: break
+        case .protect(let protect):
+            try protect.validate()
+            guard protect.revisionID == expectedRevisionID else { throw OperationError(code: .revisionConflict) }
+        case .redact(let redact):
+            try redact.validate()
+            guard redact.revisionID == expectedRevisionID else { throw OperationError(code: .revisionConflict) }
+        case .sanitize(let sanitize):
+            try sanitize.validate()
+            guard sanitize.revisionID == expectedRevisionID else { throw OperationError(code: .revisionConflict) }
         case .flatten(let flatten):
             guard flatten.consent.revisionID == expectedRevisionID else { throw OperationError(code: .revisionConflict) }
         case .pages(let pages):
@@ -233,7 +256,8 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
         self.command = decodedCommand
         switch decodedCommand {
-        case .pages, .compare, .create, .convert, .ocr, .forms, .flatten: try WorkerTransportCodec.refuseNulls(admitted)
+        case .pages, .compare, .create, .convert, .ocr, .forms, .flatten, .protect, .redact, .sanitize:
+            try WorkerTransportCodec.refuseNulls(admitted)
         default: break
         }
         self.idempotencyKey = try container.decode(UUID.self, forKey: .idempotencyKey)
@@ -315,9 +339,13 @@ nonisolated enum WorkerTransportCodec {
         }
         return value
     }
-    static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
+    nonisolated static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         guard data.count <= maximumWireBytes else { throw OperationError(code: .resourceLimit) }
-        do { return try JSONDecoder().decode(type, from: data) }
+        do {
+            let decoded = try JSONDecoder().decode(type, from: data)
+            try SecurityWireJSON.rejectDuplicateObjectKeys(data)
+            return decoded
+        }
         catch let error as OperationError { throw error }
         catch { throw OperationError(code: .unsupportedContent) }
     }
@@ -330,6 +358,7 @@ nonisolated enum WorkerTransportCodec {
                          allowsSelectiveFlatten: Bool = false, forSigningPreparationModel: Bool = false) throws {
         try FoundationValueAdmission.version(request.schemaVersion, current: 1)
         try request.operation.validate(allowPDFCreationBindings: allowsPDFCreation)
+        try request.operation.command.requireImplementedSecurityExecution()
         if forSigningPreparationModel {
             guard case .forms(.prepareCertificateSigning) = request.operation.command,
                   request.stage == .readOnlyCorrelation(request.stage.stageID) else {

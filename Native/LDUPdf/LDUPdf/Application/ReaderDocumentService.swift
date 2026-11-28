@@ -391,6 +391,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
     }
 
     func perform(_ request: OperationRequest, input: Input) async throws -> ResultValue {
+        try request.command.requireImplementedSecurityExecution()
         try request.command.requireImplementedExecution()
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         guard !cleanupUncertain else { throw OperationError(code: .recoveryRequired) }
@@ -419,6 +420,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
 
     private func execute(_ request: OperationRequest, reporter: SchedulerReporter) async -> SchedulerCompletion<ResultValue> {
         do {
+            try request.command.requireImplementedSecurityExecution()
             try request.validate()
             try request.command.requireImplementedExecution()
             guard let input = inputs[request.operationID] else { throw OperationError(code: .revisionConflict) }
@@ -580,6 +582,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
     }
 
     func current(_ request: OperationRequest) async throws -> DocumentSession {
+        try request.command.requireImplementedSecurityExecution()
         let session = try await snapshot(session: request.sessionID)
         guard session.currentRevisionID == request.expectedRevisionID else { throw OperationError(code: .revisionConflict) }
         try request.command.requireImplementedFormsExecution(allowsSelectiveFlatten: true)
