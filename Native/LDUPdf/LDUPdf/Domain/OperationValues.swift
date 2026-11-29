@@ -78,10 +78,15 @@ nonisolated enum DocumentCommand: Codable, Sendable, Equatable {
     case protect(ProtectCommand)
     case redact(command: RedactCommand)
     case sanitize(SanitizeCommand)
+    case batch(BatchRequest)
+    case compress(CompressionRequest)
+    case print(PrintRequest)
 
+    /// Shared early refusal at legacy dispatch boundaries, including T083 intents.
     nonisolated func requireImplementedSecurityExecution() throws(OperationError) {
         switch self {
-        case .protect, .redact, .sanitize: throw OperationError(code: .unsupportedContent)
+        case .protect, .redact, .sanitize, .batch, .compress, .print:
+            throw OperationError(code: .unsupportedContent)
         default: break
         }
     }
@@ -190,6 +195,12 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         case .ocr(let config):
             try validateSingleSourceEnvelope(); try config.validate()
             try config.selection.validate(primary: OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID))
+        case .batch(let batch):
+            try validateBatchSources(batch.sourceBindings)
+        case .compress(let compression):
+            try validateBatchSources([OperationSourceBinding(sessionID: sessionID, revisionID: compression.revisionID)])
+        case .print(let print):
+            try validateBatchSources(print.selections.map(\.source))
         case .forms: break
         case .protect(let protect):
             try protect.validate()
@@ -263,6 +274,16 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
     }
 
+    private func validateBatchSources(_ sources: [OperationSourceBinding]) throws(OperationError) {
+        guard outputIntent == nil, consentReceipt == nil, additionalSources?.isEmpty != true else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        let primary = OperationSourceBinding(sessionID: sessionID, revisionID: expectedRevisionID)
+        guard sources.first == primary, Array(sources.dropFirst()) == (additionalSources ?? []) else {
+            throw OperationError(code: .revisionConflict)
+        }
+    }
+
     /// T047-only source admission keeps older command validation unchanged.
     private func validatePageSources() throws(OperationError) {
         guard (additionalSources?.count ?? 0) < PageOperationLimits.maximumSources else {
@@ -303,7 +324,7 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
         self.command = decodedCommand
         switch decodedCommand {
-        case .pages, .compare, .create, .convert, .ocr, .forms, .flatten, .protect, .redact, .sanitize:
+        case .pages, .compare, .create, .convert, .ocr, .forms, .flatten, .protect, .redact, .sanitize, .batch, .compress, .print:
             try WorkerTransportCodec.refuseNulls(admitted)
         default: break
         }

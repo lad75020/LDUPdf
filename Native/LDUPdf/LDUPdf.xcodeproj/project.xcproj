@@ -52,6 +52,7 @@
           "target": "LDUPdfDocumentWorker",
           "inclusions": [
             "Application/PermissionAuthorizer.swift",
+            "Domain/BatchValues.swift",
             "Domain/ContentElement.swift",
             "Domain/ConversionValues.swift",
             "Domain/DocumentValues.swift",
