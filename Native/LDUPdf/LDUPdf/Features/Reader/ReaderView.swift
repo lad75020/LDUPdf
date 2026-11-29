@@ -6,13 +6,16 @@ import SwiftUI
     @Bindable var state: ReaderDocumentState
     private let managesDisplayLifetime: Bool
     private let commandError: String?
+    private let security: SecurityViewModel?
 
     /// The native capture harness supplies already-owned live state and disables
     /// lifecycle loading; ordinary product construction uses the default.
-    init(state: ReaderDocumentState, managesDisplayLifetime: Bool = true, commandError: String? = nil) {
+    init(state: ReaderDocumentState, managesDisplayLifetime: Bool = true, commandError: String? = nil,
+         security: SecurityViewModel? = nil) {
         self.state = state
         self.managesDisplayLifetime = managesDisplayLifetime
         self.commandError = commandError
+        self.security = security
     }
     @State private var pageInput = ""
     @State private var zoomInput = ""
@@ -115,6 +118,9 @@ import SwiftUI
     @ViewBuilder private var content: some View {
         if let payload = state.displayPayload, state.canRead {
             let displayID = state.presentationID
+            let source = SecurityViewModel.Source(state)
+            let visibleMarks = source == security?.source ? (security?.marks ?? []) : []
+            let captureMark = source != nil && source == security?.source && security?.marking == true && !state.commandsBlocked
             PDFSnapshotView(snapshot: payload, viewState: state.model.viewState,
                 selectedPageID: state.selectedPageID, selectedMatch: state.selectedMatch,
                 renderPage: { try await state.renderPage($0) },
@@ -130,6 +136,12 @@ import SwiftUI
                         state.observedPage(page)
                         Task { await state.editor.hit(reader: state, page: page, point: point) }
                     }
+                } : nil,
+                redactionMarks: visibleMarks,
+                onRedactionMark: captureMark ? { page, bounds in
+                    guard state.presentationID == displayID, !state.commandsBlocked,
+                          let source, SecurityViewModel.Source(state) == source else { return }
+                    security?.add(bounds, page: page, source: source)
                 } : nil)
                 .id(displayID)
                 .focusable().focused($focus, equals: .document)

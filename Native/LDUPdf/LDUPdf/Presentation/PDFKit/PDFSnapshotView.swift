@@ -13,10 +13,15 @@ import SwiftUI
     var onError: (any Error) -> Void
     var editorSelection: SelectionToken? = nil
     var onEditorHit: ((PageID, PDFPoint) -> Void)? = nil
+    var redactionMarks: [RedactionMark] = []
+    var onRedactionMark: ((PageID, PDFRect) -> Void)? = nil
 
     func makeNSView(context: Context) -> ReaderTileScrollView { ReaderTileScrollView(frame: .zero) }
     func updateNSView(_ view: ReaderTileScrollView, context: Context) {
         view.renderPage = renderPage
+        let markCallback: ((PageID, PDFRect) -> Void)? = onRedactionMark.map { callback in
+            { page, bounds in Task { @MainActor in callback(page, bounds) } }
+        }
         view.onEditorHit = onEditorHit.map { callback in { page, point in Task { @MainActor in callback(page, point) } } }
         // SwiftUI state publication happens beyond its update/draw stack. Only
         // immutable callback values cross this boundary; never a CG/PDF owner.
@@ -30,6 +35,7 @@ import SwiftUI
             if view.requestedPageID != selectedPageID, let selectedPageID { try view.show(pageID: selectedPageID) }
             if view.requestedMatch != selectedMatch { try view.highlight(selectedMatch) }
             try view.selectEditorElement(editorSelection)
+            view.showRedactionMarks(redactionMarks, onMark: markCallback)
             view.requestVisibleTiles()
         } catch { Task { @MainActor in onError(error) } }
     }
@@ -96,6 +102,13 @@ nonisolated enum ReaderPageTransform {
     var onError: ((any Error) -> Void)?
     var onEditorHit: ((PageID, PDFPoint) -> Void)?
     private let canvas = ReaderTileCanvas(frame: .zero)
+
+    func showRedactionMarks(_ marks: [RedactionMark], onMark: ((PageID, PDFRect) -> Void)?) {
+        canvas.setRedactionCapture(onMark)
+        guard canvas.redactionMarks != marks else { return }
+        canvas.redactionMarks = marks
+        canvas.needsDisplay = true
+    }
     private var state = ReaderViewState(display: .singlePage, zoom: 1, fit: .page, appearance: .system)
     private var generation = UUID()
     private var pending: Task<Void, Never>?
@@ -417,6 +430,16 @@ nonisolated enum ReaderPageTransform {
     var pageRects: [PageID: CGRect] = [:]
     var match: SelectionToken?
     var editorSelection: SelectionToken?
+    var redactionMarks: [RedactionMark] = []
+    private var onRedactionMark: ((PageID, PDFRect) -> Void)?
+    private struct Drag {
+        let pageID: PageID
+        let pageRect: CGRect
+        let geometry: PageGeometry
+        let start: CGPoint
+        var bounds: PDFRect?
+    }
+    private var redactionDrag: Drag?
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     func adopt(_ value: ReaderRenderPage) throws {
@@ -474,15 +497,74 @@ nonisolated enum ReaderPageTransform {
                 }
                 context.restoreGState()
             }
+            drawRedactionMarks(on: id, geometry: tile.result.geometry, in: rect, context: context)
             owner?.emit(.pageDraw, since: start)
             // Count only this actual AppKit dirty/clip region, never assignment.
             let drawn = rect.intersection(dirtyRect).intersection(context.boundingBoxOfClipPath)
             owner?.didDraw(pageID: id, rect: drawn)
         }
     }
+    func setRedactionCapture(_ callback: ((PageID, PDFRect) -> Void)?) {
+        if (callback == nil) != (onRedactionMark == nil) {
+            setAccessibilityHelp(callback == nil
+                ? "Read-only pages. Use the page and search controls to navigate. Copy selection is unavailable."
+                : "Drag a rectangle within a displayed PDF page to add a reversible redaction mark.")
+        }
+        onRedactionMark = callback
+        if callback == nil, redactionDrag != nil {
+            redactionDrag = nil
+            needsDisplay = true
+        }
+    }
+
+    private func drawRedactionMarks(on pageID: PageID, geometry: PageGeometry, in pageRect: CGRect, context: CGContext) {
+        guard !redactionMarks.isEmpty || redactionDrag != nil else { return }
+        context.saveGState()
+        context.clip(to: pageRect)
+        context.setStrokeColor(NSColor.systemRed.cgColor)
+        context.setLineWidth(2)
+        context.setLineDash(phase: 0, lengths: [5, 3])
+        for mark in redactionMarks where mark.pageID == pageID {
+            if case .region(let bounds) = mark.target {
+                context.stroke(RedactionRegion.outline(bounds, geometry: geometry, displayedIn: pageRect))
+            }
+        }
+        if let drag = redactionDrag, drag.pageID == pageID, drag.pageRect == pageRect,
+           drag.geometry == geometry, let bounds = drag.bounds {
+            context.stroke(RedactionRegion.outline(bounds, geometry: geometry, displayedIn: pageRect))
+        }
+        context.restoreGState()
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        owner?.clickedEditorPoint(convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        guard onRedactionMark != nil else { owner?.clickedEditorPoint(point); return }
+        redactionDrag = nil
+        if let (pageID, rect) = pageRects.first(where: { $0.value.contains(point) }), let tile = tiles[pageID],
+           owner?.snapshot?.pages.first(where: { $0.pageID == pageID })?.geometry == tile.result.geometry {
+            redactionDrag = Drag(pageID: pageID, pageRect: rect, geometry: tile.result.geometry, start: point, bounds: nil)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var drag = redactionDrag else { return }
+        drag.bounds = redactionBounds(for: event, drag: drag)
+        redactionDrag = drag
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let drag = redactionDrag else { return }
+        redactionDrag = nil
+        needsDisplay = true
+        if let bounds = redactionBounds(for: event, drag: drag) { onRedactionMark?(drag.pageID, bounds) }
+    }
+
+    private func redactionBounds(for event: NSEvent, drag: Drag) -> PDFRect? {
+        guard pageRects[drag.pageID] == drag.pageRect, tiles[drag.pageID]?.result.geometry == drag.geometry else { return nil }
+        return RedactionRegion.make(from: drag.start, to: convert(event.locationInWindow, from: nil),
+                                    geometry: drag.geometry, displayedIn: drag.pageRect)
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 48 {

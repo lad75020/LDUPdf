@@ -47,7 +47,12 @@ import SwiftUI
                         // Tab switching never retires display state. The window's
                         // open/mutation/close paths explicitly own its lifecycle.
                         HStack(spacing: 0) {
-                            ReaderView(state: document, managesDisplayLifetime: false, commandError: window.errorMessage)
+                            VStack(spacing: 0) {
+                                SecurityView(window: window, reader: document, model: window.security)
+                                Divider()
+                                ReaderView(state: document, managesDisplayLifetime: false,
+                                           commandError: window.errorMessage, security: window.security)
+                            }
                             if document.forms.visible {
                                 Divider()
                                 FormsView(reader: document)

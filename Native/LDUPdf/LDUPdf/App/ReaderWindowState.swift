@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
     let id = UUID()
     let application: ReaderApplicationState
     let pages = PagesViewModel()
+    let security = SecurityViewModel()
     let comparison = ComparisonViewModel()
     let creation = PDFCreationViewModel()
     let conversion = ExportViewModel()
