@@ -1,5 +1,7 @@
-#if DEBUG
+import Dispatch
 import Foundation
+
+#if DEBUG
 
 /// Candidate SDK calls share the existing worker lane, including direct E2
 /// prepare() calls from a detached test task. No second native queue or graph.

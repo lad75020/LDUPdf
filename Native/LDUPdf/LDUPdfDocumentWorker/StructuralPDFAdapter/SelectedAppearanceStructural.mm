@@ -1829,9 +1829,16 @@ NSData *LDUPdfApplyGeneratedOutlineEdits(NSData *source, NSData *candidate,
 }
 
 #if DEBUG
+namespace {
+NSData *TrialMetadataOnlyFullRewrite(NSData *source, NSError **error);
+}
+
 NSData *LDUPdfPerturbReaderOutlineQualification(NSData *data, NSString *mode, NSError **error) {
     using namespace OutlineLinks;
     @try { try {
+        if ([mode isEqualToString:@"t079MetadataOnlyFullRewrite"]) {
+            return TrialMetadataOnlyFullRewrite(data, error);
+        }
         bool color = [mode isEqualToString:@"readerColorTokenLoss"];
         bool flags = [mode isEqualToString:@"readerOutlineFlagsLoss"];
         bool privateValue = [mode isEqualToString:@"readerOutlinePrivateLoss"];
@@ -2483,6 +2490,37 @@ struct Exact {
         for (auto const& key : keys) compare(a.getKey(key), b.getKey(key), depth + 1);
     }
 };
+struct ClassicTrailerLocation { size_t xref, trailer, startxref; };
+
+ClassicTrailerLocation LocateClassicTrailer(const std::string& bytes, BOOL (^point)(void)) {
+    const std::string marker = "\nstartxref\n";
+    auto pos = bytes.rfind(marker); Require(pos != std::string::npos && bytes.size() - pos < 128, 9);
+    auto number = pos + marker.size(), end = bytes.find('\n', number); Require(end != std::string::npos && end > number, 9);
+    size_t offset = 0;
+    for (size_t i = number; i < end; ++i) { Require(bytes[i] >= '0' && bytes[i] <= '9' && offset <= Limit / 10, 9); offset = offset * 10 + size_t(bytes[i] - '0'); }
+    Require(offset < pos && bytes.compare(offset, 5, "xref\n") == 0 && bytes.substr(end) == "\n%%EOF\n", 9);
+    BufferInputSource table("comment-writer-xref", bytes.substr(offset)); QPDFTokenizer lexer; size_t tokens = 0, trailerOffset = 0;
+    auto next = [&]() { Safe(point); Require(++tokens <= 100000, 2); return lexer.readToken(table, "comment-writer-xref", false, 128); };
+    Require(next().isWord("xref"), 9);
+    while (true) {
+        auto first = next(); if (first.isWord("trailer")) { trailerOffset = offset + size_t(table.getLastOffset()); break; }
+        Require(first.isInteger(), 9); auto countToken = next(); Require(countToken.isInteger(), 9);
+        auto text = countToken.getValue(); Require(!text.empty() && text.size() <= 5, 9); size_t count = 0;
+        for (char c : text) { Require(c >= '0' && c <= '9', 9); count = count * 10 + size_t(c - '0'); }
+        Require(count > 0 && count <= 20000, 2);
+        for (size_t i = 0; i < count; ++i) { Require(next().isInteger() && next().isInteger(), 9); auto flag = next(); Require(flag.isWord("n") || flag.isWord("f"), 9); }
+    }
+    Require(trailerOffset > 0 && trailerOffset < pos, 9);
+    return {offset, trailerOffset, pos};
+}
+
+void RestoreID(std::string& bytes, ClassicTrailerLocation location, H finalTrailer,
+    bool hasID, const std::string& originalID) {
+    Require(!finalTrailer.hasKey("/Prev") && !finalTrailer.hasKey("/XRefStm"), 9);
+    if (hasID) finalTrailer.replaceKey("/ID", H::parse(originalID)); else finalTrailer.removeKey("/ID");
+    auto suffix = "trailer\n" + finalTrailer.unparseResolved() + bytes.substr(location.startxref);
+    Require(location.trailer + suffix.size() <= Limit, 2); bytes.replace(location.trailer, bytes.size() - location.trailer, suffix);
+}
 int Integer(id value, int low, int high) {
     Require([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID());
     double n = [value doubleValue];
@@ -2656,29 +2694,10 @@ NSData *Apply(NSData *source, NSArray<NSArray *> *selection, NSNumber *visible, 
             mapping.emplace(entry.first, writer.getRenumberedObjGen(entry.first));
     }
     Safe(point); Require(!pdf.anyWarnings());
-    std::string& bytes = output.value; const std::string marker = "\nstartxref\n";
-    auto pos = bytes.rfind(marker); Require(pos != std::string::npos && bytes.size() - pos < 128, 9);
-    auto number = pos + marker.size(), end = bytes.find('\n', number); Require(end != std::string::npos && end > number, 9);
-    size_t offset = 0;
-    for (size_t i = number; i < end; ++i) { Require(bytes[i] >= '0' && bytes[i] <= '9' && offset <= Limit / 10, 9); offset = offset * 10 + size_t(bytes[i] - '0'); }
-    Require(offset < pos && bytes.compare(offset, 5, "xref\n") == 0 && bytes.substr(end) == "\n%%EOF\n", 9);
-    BufferInputSource table("comment-writer-xref", bytes.substr(offset)); QPDFTokenizer lexer; size_t tokens = 0, trailerOffset = 0;
-    auto next = [&]() { Safe(point); Require(++tokens <= 100000, 2); return lexer.readToken(table, "comment-writer-xref", false, 128); };
-    Require(next().isWord("xref"), 9);
-    while (true) {
-        auto first = next(); if (first.isWord("trailer")) { trailerOffset = offset + size_t(table.getLastOffset()); break; }
-        Require(first.isInteger(), 9); auto countToken = next(); Require(countToken.isInteger(), 9);
-        auto text = countToken.getValue(); Require(!text.empty() && text.size() <= 5, 9); size_t count = 0;
-        for (char c : text) { Require(c >= '0' && c <= '9', 9); count = count * 10 + size_t(c - '0'); }
-        Require(count > 0 && count <= 20000, 2);
-        for (size_t i = 0; i < count; ++i) { Require(next().isInteger() && next().isInteger(), 9); auto flag = next(); Require(flag.isWord("n") || flag.isWord("f"), 9); }
-    }
-    Require(trailerOffset > 0 && trailerOffset < pos, 9);
+    std::string& bytes = output.value;
+    const auto location = LocateClassicTrailer(bytes, point);
     NSData *raw = [NSData dataWithBytes:bytes.data() length:bytes.size()]; QPDF written; OutlineLinks::Read(written, raw);
-    H finalTrailer = written.getTrailer(); Require(!finalTrailer.hasKey("/Prev") && !finalTrailer.hasKey("/XRefStm"), 9);
-    if (hasID) finalTrailer.replaceKey("/ID", H::parse(originalID)); else finalTrailer.removeKey("/ID");
-    auto suffix = "trailer\n" + finalTrailer.unparseResolved() + bytes.substr(pos);
-    Require(trailerOffset + suffix.size() <= Limit, 2); bytes.replace(trailerOffset, bytes.size() - trailerOffset, suffix);
+    RestoreID(bytes, location, written.getTrailer(), hasID, originalID);
     NSData *result = [NSData dataWithBytes:bytes.data() length:bytes.size()]; QPDF checked; OutlineLinks::Read(checked, result);
     Exact proof(point); proof.dict(expected.getTrailer(), checked.getTrailer(), 0, true);
     auto checkedXref = checked.getXRefTable(); size_t live = 0;
@@ -2705,6 +2724,475 @@ NSData *LDUPdfMutateSelectedComments(NSData *source, NSArray<NSArray *> *selecti
         }
     } @catch (NSException *exception) {
         if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:4 userInfo:nil];
+    }
+    return nil;
+}
+
+namespace {
+using OutlineLinks::Require;
+constexpr size_t T079ByteLimit = 4096;
+using PhysicalObjects = std::set<QPDFObjGen>;
+struct T079SharedInfo {};
+struct T079UnreachedObject {};
+
+bool OnlyKeys(H dictionary, const std::set<std::string>& allowed) {
+    if (!dictionary.isDictionary()) return false;
+    for (const auto& field : dictionary.getDictAsMap()) {
+        if (!allowed.count(field.first) || field.second.isNull()) return false;
+    }
+    return true;
+}
+
+bool PDFSpaceOnly(const std::string& text) {
+    return text.find_first_not_of(" \t\r\n\f") == std::string::npos;
+}
+
+// Tokenize the exact physical extent before consulting the resolved graph.
+// A dictionary cannot hide a second payload, duplicate name or null entry
+// behind a qpdf normalization or an object lookup.
+void T079RequireDictionaryExtent(const std::string& text) {
+    using Tokenizer = QPDFTokenizer;
+    BufferInputSource source("t079-dictionary-extent", text);
+    Tokenizer lexer;
+    lexer.allowEOF();
+    std::vector<Tokenizer::Token> tokens;
+    while (true) {
+        auto token = lexer.readToken(source, "t079-dictionary-extent", false, T079ByteLimit);
+        if (token.getType() == Tokenizer::tt_eof) break;
+        Require(token.getType() != Tokenizer::tt_bad && tokens.size() < T079ByteLimit);
+        tokens.push_back(std::move(token));
+    }
+    size_t index = 0;
+    auto type = [&]() {
+        return index < tokens.size() ? tokens[index].getType() : Tokenizer::tt_eof;
+    };
+    std::function<void(unsigned)> value = [&](unsigned depth) {
+        Require(depth <= 8);
+        auto kind = type();
+        if (kind == Tokenizer::tt_dict_open) {
+            ++index;
+            std::set<std::string> keys;
+            while (type() != Tokenizer::tt_dict_close) {
+                Require(type() == Tokenizer::tt_name && keys.insert(tokens[index].getValue()).second);
+                ++index;
+                value(depth + 1);
+            }
+        } else if (kind == Tokenizer::tt_array_open) {
+            ++index;
+            while (type() != Tokenizer::tt_array_close) value(depth + 1);
+        } else {
+            Require(kind == Tokenizer::tt_integer || kind == Tokenizer::tt_real ||
+                kind == Tokenizer::tt_name || kind == Tokenizer::tt_string);
+            if (kind == Tokenizer::tt_integer && index + 2 < tokens.size() &&
+                tokens[index + 1].isInteger() && tokens[index + 2].isWord("R")) index += 2;
+        }
+        ++index;
+    };
+    Require(type() == Tokenizer::tt_dict_open);
+    value(0);
+    Require(index == tokens.size());
+}
+
+// Reconcile the one classic table with qpdf and account for each physical byte
+// range. No free slots other than object zero, comments, gaps with payloads,
+// unindexed objects, or prior revisions enter this evaluation.
+PhysicalObjects T079PhysicalInventory(QPDF& pdf, const std::string& bytes,
+    CommentMutation::ClassicTrailerLocation location) {
+    Require(bytes.size() > 9 && bytes.size() <= T079ByteLimit);
+    Require(location.xref < location.trailer && location.trailer + 7 < location.startxref);
+    Require(bytes.compare(0, 7, "%PDF-1.") == 0 && bytes[7] >= '0' && bytes[7] <= '7' && bytes[8] == '\n');
+    size_t prefix = 9;
+    if (bytes[prefix] == '%') {
+        Require(bytes.find('\n', prefix) == prefix + 5);
+        for (size_t i = prefix + 1; i < prefix + 5; ++i) {
+            Require(static_cast<unsigned char>(bytes[i]) >= 128);
+        }
+        prefix += 6;
+    }
+    Require(bytes.find('%', prefix) == bytes.size() - 6);
+
+    auto trailer = pdf.getTrailer();
+    Require(OnlyKeys(trailer, {"/Root", "/Size", "/Info", "/ID"}));
+    if (trailer.hasKey("/ID")) {
+        auto id = trailer.getKey("/ID");
+        Require(!id.isIndirect() && id.isArray() && id.getArrayNItems() == 2);
+        for (auto value : id.getArrayAsVector()) Require(!value.isIndirect() && value.isString());
+    }
+    auto size = trailer.getKey("/Size");
+    Require(!size.isIndirect() && size.isInteger() && size.getIntValue() >= 2 && size.getIntValue() <= 16);
+    const int count = int(size.getIntValue());
+    auto xref = pdf.getXRefTable();
+    auto free = xref.find(QPDFObjGen(0, 65535));
+    if (free != xref.end()) {
+        Require(free->second.getType() == 0);
+        xref.erase(free);
+    }
+    Require(xref.size() == size_t(count - 1));
+
+    std::string table = "xref\n0 " + std::to_string(count) + "\n0000000000 65535 f \n";
+    std::map<size_t, QPDFObjGen> offsets;
+    PhysicalObjects physical;
+    for (int number = 1; number < count; ++number) {
+        QPDFObjGen ref(number, 0);
+        auto entry = xref.find(ref);
+        Require(entry != xref.end() && entry->second.getType() == 1);
+        auto offset = entry->second.getOffset();
+        Require(offset >= qpdf_offset_t(prefix) && offset < qpdf_offset_t(location.xref));
+        Require(offsets.emplace(size_t(offset), ref).second);
+        physical.insert(ref);
+        auto digits = std::to_string(offset);
+        table += std::string(10 - digits.size(), '0') + digits + " 00000 n \n";
+    }
+    Require(bytes.substr(location.xref, location.trailer - location.xref) == table);
+    const auto authoredTrailerBytes = bytes.substr(location.trailer + 7, location.startxref - location.trailer - 7);
+    T079RequireDictionaryExtent(authoredTrailerBytes);
+    auto authoredTrailer = H::parse(&pdf, authoredTrailerBytes);
+    Require(!authoredTrailer.isIndirect() && authoredTrailer.isDictionary()
+        && authoredTrailer.unparseResolved() == trailer.unparseResolved());
+    Require(PDFSpaceOnly(bytes.substr(prefix, offsets.begin()->first - prefix)));
+
+    for (auto current = offsets.begin(); current != offsets.end(); ++current) {
+        auto nextObject = current;
+        ++nextObject;
+        const size_t limit = nextObject == offsets.end() ? location.xref : nextObject->first;
+        const auto ref = current->second;
+        const auto header = std::to_string(ref.getObj()) + " 0 obj\n";
+        const auto extent = bytes.substr(current->first, limit - current->first);
+        Require(extent.compare(0, header.size(), header) == 0);
+        BufferInputSource body("t079-object-extent", extent);
+        body.seek(header.size(), SEEK_SET);
+        QPDFTokenizer lexer;
+        auto object = pdf.getObject(ref);
+        auto dictionary = object.isStream() ? object.getDict() : object;
+        Require(dictionary.isDictionary());
+        const auto closing = object.isStream() ? "stream" : "endobj";
+        size_t boundary = 0;
+        for (size_t i = 0; i < extent.size(); ++i) {
+            auto token = lexer.readToken(body, "t079-object-extent", false, T079ByteLimit);
+            if (token.isWord(closing)) { boundary = size_t(body.getLastOffset()); break; }
+            Require(token.getType() != QPDFTokenizer::tt_bad);
+        }
+        Require(boundary > header.size());
+        const auto dictionaryBytes = extent.substr(header.size(), boundary - header.size());
+        T079RequireDictionaryExtent(dictionaryBytes);
+        auto parsed = H::parse(&pdf, dictionaryBytes);
+        Require(!parsed.isIndirect() && parsed.isDictionary()
+            && parsed.unparseResolved() == dictionary.unparseResolved());
+        if (object.isStream()) {
+            auto length = parsed.getKey("/Length");
+            Require(!length.isIndirect() && length.isInteger());
+            const auto raw = OutlineLinks::Raw(object);
+            auto payloadStart = boundary + 7;
+            Require(extent.compare(boundary, 7, "stream\n") == 0 && length.getIntValue() == qpdf_offset_t(raw.size()));
+            Require(extent.compare(payloadStart, raw.size(), raw) == 0);
+            boundary = payloadStart + raw.size();
+            if (boundary < extent.size() && extent[boundary] == '\n') ++boundary;
+            Require(extent.compare(boundary, 10, "endstream\n") == 0);
+            boundary += 10;
+            Require(extent.compare(boundary, 6, "endobj") == 0);
+        }
+        Require(boundary + 6 < extent.size() && PDFSpaceOnly(extent.substr(boundary + 6)));
+    }
+    Require(!pdf.anyWarnings());
+    return physical;
+}
+
+void T079ProveExclusiveInfo(QPDF& pdf, const PhysicalObjects& physical, QPDFObjGen info) {
+    size_t nodes = 0;
+    std::function<void(H, unsigned)> walk = [&](H value, unsigned depth) {
+        Require(++nodes <= 4096 && depth <= 16);
+        if (value.isIndirect()) {
+            // The only allowed incoming edge is skipped explicitly below.
+            if (value.getObjGen() == info) throw T079SharedInfo{};
+            Require(physical.count(value.getObjGen()));
+        } else if (value.isDictionary()) {
+            for (const auto& field : value.getDictAsMap()) walk(field.second, depth + 1);
+        } else if (value.isArray()) {
+            for (auto child : value.getArrayAsVector()) walk(child, depth + 1);
+        }
+    };
+    for (const auto& field : pdf.getTrailer().getDictAsMap()) {
+        if (field.first != "/Info") walk(field.second, 0);
+    }
+    // Inspect every physical object body, including Info and any object not
+    // reached by Root. In each body, inspect all direct containers and check
+    // every indirect edge against the same xref inventory.
+    for (auto ref : physical) {
+        auto object = pdf.getObject(ref);
+        walk(object.isStream() ? object.getDict() : object.unsafeShallowCopy(), 0);
+    }
+}
+
+bool DirectNumber(H value) { return !value.isIndirect() && value.isNumber(); }
+
+class T079PageContent final : public H::ParserCallbacks {
+public:
+    explicit T079PageContent(std::set<std::string> fontNames) : fonts(std::move(fontNames)) {}
+
+private:
+    std::set<std::string> fonts;
+    std::vector<H> operands;
+    unsigned saveDepth = 0;
+    bool text = false, fontSet = false, path = false;
+
+    void numbers(size_t count) {
+        Require(operands.size() == count);
+        for (auto value : operands) Require(DirectNumber(value) && std::isfinite(value.getNumericValue()));
+    }
+
+    void handleObject(H object) override {
+        Require(!object.isIndirect());
+        if (!object.isOperator()) {
+            Require(operands.size() < 4 && (object.isNumber() || object.isName() || object.isString()));
+            operands.push_back(object);
+            return;
+        }
+        const auto op = object.getOperatorValue();
+        if (op == "q" || op == "Q") {
+            Require(!text && !path);
+            numbers(0);
+            if (op == "q") { Require(saveDepth < 8); ++saveDepth; }
+            else { Require(saveDepth > 0); --saveDepth; }
+        } else if (op == "rg" || op == "RG") {
+            numbers(3);
+        } else if (op == "g" || op == "G") {
+            numbers(1);
+        } else if (op == "re") {
+            Require(!text);
+            numbers(4);
+            path = true;
+        } else if (op == "f" || op == "S") {
+            Require(!text && path);
+            numbers(0);
+            path = false;
+        } else if (op == "BT" || op == "ET") {
+            Require(!path && text == (op == "ET"));
+            numbers(0);
+            text = op == "BT";
+            fontSet = false;
+        } else if (op == "Tf") {
+            Require(text && operands.size() == 2 && operands[0].isName() && fonts.count(operands[0].getName())
+                && DirectNumber(operands[1]) && std::isfinite(operands[1].getNumericValue())
+                && operands[1].getNumericValue() > 0);
+            fontSet = true;
+        } else if (op == "Td") {
+            Require(text);
+            numbers(2);
+        } else {
+            Require(op == "Tj" && text && fontSet && operands.size() == 1 && operands[0].isString());
+        }
+        operands.clear();
+    }
+
+    void handleEOF() override {
+        Require(operands.empty() && saveDepth == 0 && !text && !path);
+    }
+};
+
+// Bound the carrier class by PDF roles, never metadata text, object numbers,
+// page coordinates, font resource names or ID bytes from the fixtures.
+PhysicalObjects T079ProvePassiveGraph(H trailer, const PhysicalObjects& physical, QPDFObjGen info) {
+    auto retainedPhysical = physical;
+    Require(retainedPhysical.erase(info) == 1);
+    PhysicalObjects reached;
+    auto role = [&](H value, const char* type, const std::set<std::string>& keys) {
+        Require(value.isIndirect() && retainedPhysical.count(value.getObjGen())
+            && reached.insert(value.getObjGen()).second && OnlyKeys(value, keys));
+        auto typeValue = value.getKey("/Type");
+        Require(!typeValue.isIndirect() && typeValue.isNameAndEquals(type));
+    };
+    auto root = trailer.getKey("/Root");
+    role(root, "/Catalog", {"/Type", "/Pages"});
+    auto pages = root.getKey("/Pages");
+    role(pages, "/Pages", {"/Type", "/Count", "/Kids"});
+    auto count = pages.getKey("/Count");
+    auto kids = pages.getKey("/Kids");
+    Require(!count.isIndirect() && count.isInteger() && count.getIntValue() == 1
+        && !kids.isIndirect() && kids.isArray() && kids.getArrayNItems() == 1);
+    auto page = kids.getArrayItem(0);
+    role(page, "/Page", {"/Type", "/Parent", "/MediaBox", "/CropBox", "/Resources", "/Contents"});
+    auto parent = page.getKey("/Parent");
+    Require(parent.isIndirect() && parent.getObjGen() == pages.getObjGen());
+    for (auto key : {"/MediaBox", "/CropBox"}) {
+        if (!page.hasKey(key) && std::string(key) == "/CropBox") continue;
+        auto box = page.getKey(key);
+        Require(!box.isIndirect() && box.isArray() && box.getArrayNItems() == 4);
+        for (auto number : box.getArrayAsVector())
+            Require(DirectNumber(number) && std::isfinite(number.getNumericValue()));
+        Require(box.getArrayItem(0).getNumericValue() < box.getArrayItem(2).getNumericValue() &&
+            box.getArrayItem(1).getNumericValue() < box.getArrayItem(3).getNumericValue());
+    }
+    auto resources = page.getKey("/Resources");
+    Require(!resources.isIndirect() && OnlyKeys(resources, {"/Font"}));
+    auto fonts = resources.getKey("/Font");
+    Require(!fonts.isIndirect() && fonts.isDictionary() && !fonts.getDictAsMap().empty());
+    std::set<std::string> fontNames;
+    for (const auto& entry : fonts.getDictAsMap()) {
+        fontNames.insert(entry.first);
+        auto font = entry.second;
+        role(font, "/Font", {"/Type", "/Subtype", "/BaseFont", "/Encoding"});
+        auto subtype = font.getKey("/Subtype"), baseFont = font.getKey("/BaseFont"), encoding = font.getKey("/Encoding");
+        static const std::set<std::string> baseFonts{
+            "/Courier", "/Courier-Bold", "/Courier-Oblique", "/Courier-BoldOblique",
+            "/Helvetica", "/Helvetica-Bold", "/Helvetica-Oblique", "/Helvetica-BoldOblique",
+            "/Times-Roman", "/Times-Bold", "/Times-Italic", "/Times-BoldItalic"
+        };
+        Require(!subtype.isIndirect() && subtype.isNameAndEquals("/Type1")
+            && !baseFont.isIndirect() && baseFont.isName() && baseFonts.count(baseFont.getName())
+            && !encoding.isIndirect() && encoding.isNameAndEquals("/WinAnsiEncoding"));
+    }
+    auto content = page.getKey("/Contents");
+    Require(content.isIndirect() && content.isStream() && retainedPhysical.count(content.getObjGen())
+        && reached.insert(content.getObjGen()).second && OnlyKeys(content.getDict(), {"/Length"}));
+    T079PageContent tokens(std::move(fontNames));
+    H::parseContentStream(content, &tokens);
+    // Every reached member came through a typed edge from trailer Root.
+    // Any other physical member would be at risk of loss with retention off.
+    if (reached != retainedPhysical) throw T079UnreachedObject{};
+    return reached;
+}
+
+void T079ProveRetained(QPDF& expected, QPDF& candidate, const PhysicalObjects& physical,
+    const std::map<QPDFObjGen, QPDFObjGen>& mapping, bool ignoreID) {
+    auto before = expected.getTrailer(), after = candidate.getTrailer();
+    auto beforeFields = before.getDictAsMap(), afterFields = after.getDictAsMap();
+    // Size is proved against each complete physical xref; Root is a mapped edge.
+    beforeFields.erase("/Size");
+    beforeFields.erase("/Info");
+    afterFields.erase("/Size");
+    if (ignoreID) {
+        beforeFields.erase("/ID");
+        afterFields.erase("/ID");
+    }
+    Require(beforeFields.size() == afterFields.size() && physical.size() == mapping.size());
+    OutlineLinks::Exact proof;
+    for (const auto& field : beforeFields) {
+        auto corresponding = afterFields.find(field.first);
+        Require(corresponding != afterFields.end());
+        proof.compare(field.second, corresponding->second);
+    }
+    for (const auto& pair : mapping) {
+        Require(physical.count(pair.second));
+        proof.compare(expected.getObject(pair.first), candidate.getObject(pair.second));
+    }
+    Require(proof.forward == mapping && proof.reverse.size() == physical.size()
+        && !expected.anyWarnings() && !candidate.anyWarnings());
+}
+
+NSData *T079Rewrite(NSData *source, BOOL (^checkpoint)(void), NSData **rawEvidence, NSError **error) {
+    Require(source.length > 0 && source.length <= T079ByteLimit, 2);
+    CommentMutation::Safe(checkpoint);
+    const std::string sourceBytes(static_cast<const char *>(source.bytes), source.length);
+    QPDF pdf;
+    OutlineLinks::Read(pdf, source);
+    auto physical = T079PhysicalInventory(pdf, sourceBytes, CommentMutation::LocateClassicTrailer(sourceBytes, checkpoint));
+    auto trailer = pdf.getTrailer(), info = trailer.getKey("/Info");
+    Require(info.isIndirect() && physical.count(info.getObjGen()) && OnlyKeys(info,
+        {"/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer", "/CreationDate", "/ModDate"}));
+    Require(!info.getDictAsMap().empty());
+    for (const auto& field : info.getDictAsMap()) Require(!field.second.isIndirect() && field.second.isString());
+    const auto infoRef = info.getObjGen();
+    PhysicalObjects retained;
+    try {
+        T079ProveExclusiveInfo(pdf, physical, infoRef);
+        retained = T079ProvePassiveGraph(trailer, physical, infoRef);
+    } catch (T079SharedInfo const&) {
+        if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:5
+            userInfo:@{NSLocalizedDescriptionKey: @"T079 Info object has another incoming reference"}];
+        return nil;
+    } catch (T079UnreachedObject const&) {
+        if (error) *error = [NSError errorWithDomain:@"LDUPdf.Stage" code:5
+            userInfo:@{NSLocalizedDescriptionKey: @"T079 non-Info physical object is outside the retained role graph"}];
+        return nil;
+    }
+
+    QPDF expected;
+    OutlineLinks::Read(expected, source);
+    auto oldID = expected.getTrailer().getKey("/ID");
+    const bool hasID = expected.getTrailer().hasKey("/ID");
+    const auto originalID = hasID ? oldID.unparseResolved() : "";
+    Require(!pdf.anyWarnings() && !expected.anyWarnings());
+
+    CommentMutation::Safe(checkpoint);
+    trailer.removeKey("/Info");
+    // With every retained object reached from Root, the only admissible
+    // omission is the independently accounted and exclusively owned Info.
+    pdf.replaceObject(infoRef, H::newNull());
+    CommentMutation::Bytes output(checkpoint);
+    QPDFWriter writer(pdf);
+    writer.setOutputPipeline(&output);
+    writer.setStreamDataMode(qpdf_s_preserve);
+    writer.setContentNormalization(false);
+    writer.setPreserveUnreferencedObjects(false);
+    writer.write();
+
+    NSData *raw = [NSData dataWithBytes:output.value.data() length:output.value.size()];
+    if (rawEvidence) *rawEvidence = raw;
+    Require(!pdf.anyWarnings());
+    auto& bytes = output.value;
+    auto location = CommentMutation::LocateClassicTrailer(bytes, checkpoint);
+    QPDF written;
+    OutlineLinks::Read(written, raw);
+    std::map<QPDFObjGen, QPDFObjGen> mapping;
+    PhysicalObjects retainedSlots;
+    for (auto ref : retained) {
+        auto writtenRef = writer.getRenumberedObjGen(ref);
+        Require(writtenRef.isIndirect() && retainedSlots.insert(writtenRef).second);
+        mapping.emplace(ref, writtenRef);
+    }
+    auto rawObjects = T079PhysicalInventory(written, bytes, location);
+    Require(rawObjects == retainedSlots);
+    T079ProveRetained(expected, written, rawObjects, mapping, true);
+
+    CommentMutation::RestoreID(bytes, location, written.getTrailer(), hasID, originalID);
+    NSData *candidate = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+    QPDF checked;
+    OutlineLinks::Read(checked, candidate);
+    auto finalLocation = CommentMutation::LocateClassicTrailer(bytes, checkpoint);
+    Require(finalLocation.xref == location.xref && finalLocation.trailer == location.trailer);
+    Require(bytes.compare(0, location.trailer, static_cast<const char *>(raw.bytes), location.trailer) == 0);
+    Require(bytes.substr(finalLocation.startxref) ==
+        std::string(static_cast<const char *>(raw.bytes) + location.startxref, raw.length - location.startxref));
+    auto finalObjects = T079PhysicalInventory(checked, bytes, finalLocation);
+    T079ProveRetained(expected, checked, finalObjects, mapping, false);
+    CommentMutation::Safe(checkpoint);
+    return candidate;
+}
+
+#if DEBUG
+NSData *TrialMetadataOnlyFullRewrite(NSData *source, NSError **error) {
+    Require(NSClassFromString(@"XCTestCase") != Nil);
+    NSData *raw = nil;
+    NSMutableDictionary<NSString *, id> *evidence = [NSMutableDictionary dictionary];
+    try {
+        NSData *candidate = T079Rewrite(source, ^BOOL{ return YES; }, &raw, error);
+        if (!candidate) return nil;
+        evidence[@"candidate"] = candidate;
+    } catch (OutlineLinks::Refused const& failure) {
+        if (!raw) throw;
+        evidence[@"failure"] = [NSString stringWithFormat:@"T079 final proof (stage code %ld)", (long)failure.code];
+    }
+    if (raw) evidence[@"raw"] = raw;
+    return [NSPropertyListSerialization dataWithPropertyList:evidence format:NSPropertyListBinaryFormat_v1_0
+        options:0 error:nullptr];
+}
+#endif
+} // namespace
+
+NSData *LDUPdfRewriteBoundedMetadata(NSData *source, BOOL (NS_NOESCAPE ^safePoint)(void), NSInteger *status) {
+    @try {
+        try {
+            NSError *error = nil;
+            NSData *result = T079Rewrite(source, safePoint, nullptr, &error);
+            *status = result ? 0 : error ? error.code : 5;
+            return result;
+        } catch (OutlineLinks::Refused const& failure) {
+            *status = failure.code;
+        } catch (...) {
+            *status = 5;
+        }
+    } @catch (NSException *exception) {
+        *status = 5;
     }
     return nil;
 }

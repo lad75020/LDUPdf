@@ -117,6 +117,23 @@ nonisolated enum PermissionAuthorizer {
         }
     }
 
+    static func authorizeMetadataSanitization(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
+        try request.requireMetadataSanitization()
+        try requireBoundInspection(request: request, source: source, inspection: inspection)
+        guard !inspection.permissions.encrypted, !inspection.permissions.locked else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try inspection.permissions.authorize(.edit)
+        try inspection.permissions.authorize(.copy)
+        switch inspection.certificateSignatures {
+        case .unknown: throw OperationError(code: .verificationFailed)
+        case .present: throw OperationError(code: .fidelityRequiresReview)
+        case .absent: break
+        }
+    }
+
     private static func requireBoundInspection(
         request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
     ) throws(OperationError) {

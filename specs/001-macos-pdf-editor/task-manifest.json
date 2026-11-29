@@ -1495,7 +1495,7 @@
     {
       "id": "T079",
       "key": "u7Sanitize",
-      "text": "Implement verified class-specific hidden-information/metadata removal with explicit scope report; evaluate the existing in-worker structural writer for bounded metadata-only full rewrite with absent `/Info`, exact original trailer `/ID` state and independent retained-graph and no-residue verification; unsupported/unprovable removal requires separately consented raster reconstruction or failure; disclose original/recovery copies remain unsanitized in `LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift`.",
+      "text": "Implement verified class-specific hidden-information/metadata removal with explicit scope report; evaluate the existing in-worker structural writer for bounded metadata-only full rewrite with absent `/Info`, exact original trailer `/ID` state and independent retained-graph and no-residue verification; the bounded evaluation may remove only the proved metadata object and reuse the existing trailer-restoration approach to recover original `/ID` presence and values; unsupported/unprovable removal requires separately consented raster reconstruction or failure; disclose original/recovery copies remain unsanitized in `LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift`.",
       "paths": [
         "LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift"
       ],

@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "../StructuralPDFAdapter/SelectedAppearanceStructural.h"
 #import "../EngineAdapter/TextEditingSupport/T033TextNative.h"
 #import "../EngineAdapter/PageTransformNative.h"
 

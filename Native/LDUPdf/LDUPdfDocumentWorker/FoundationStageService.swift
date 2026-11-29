@@ -29,6 +29,11 @@ nonisolated final class FoundationStageService: Sendable {
                 guard sources.count == 1, stages.isEmpty else { throw OperationError(code: .verificationFailed) }
             } else if request.phase == .protection {
                 _ = try request.protectionApplyRestrictions()
+            } else if request.phase == .metadataSanitization {
+                guard credential == nil, sources.count == 1, stages.count == 1 else {
+                    throw OperationError(code: .unsupportedContent)
+                }
+                try request.validateMetadataSanitization()
             } else if request.phase == .rasterRedaction {
                 guard credential == nil else { throw OperationError(code: .unsupportedContent) }
                 try request.validateRasterRedaction()
@@ -262,6 +267,10 @@ private nonisolated final class FoundationStageJob: Sendable {
             let applyRestrictions: ProtectionUsageRestrictions?
             if request.phase == .protection {
                 applyRestrictions = try request.protectionApplyRestrictions()
+            } else if request.phase == .metadataSanitization {
+                guard credential == nil else { throw OperationError(code: .unsupportedContent) }
+                try request.validateMetadataSanitization()
+                applyRestrictions = nil
             } else if request.phase == .rasterRedaction {
                 try request.validateRasterRedaction()
                 applyRestrictions = nil
@@ -309,6 +318,11 @@ private nonisolated final class FoundationStageJob: Sendable {
                 if let applyRestrictions {
                     let (output, inspection) = try ProtectionService.apply(capturedInputs[0], request: request,
                         restrictions: applyRestrictions, credential: credential, safePoint: safePoint)
+                    return FoundationStageProduct(bytes: output, inspection: inspection)
+                }
+                if request.phase == .metadataSanitization {
+                    let (output, inspection) = try SanitizationService.rewrite(capturedInputs[0],
+                        request: request, safePoint: safePoint)
                     return FoundationStageProduct(bytes: output, inspection: inspection)
                 }
                 if request.phase == .rasterRedaction {
@@ -832,6 +846,23 @@ private nonisolated final class FoundationStageJob: Sendable {
             #if DEBUG
             if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
             #endif
+            let metadataResult: FoundationMetadataResult?
+            if request.phase == .metadataSanitization {
+                guard let receipt, let output = product.bytes, receipt.byteCount == output.count,
+                      receipt.contentHash == ReceiverCapabilities.hash(output) else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                let result = FoundationMetadataResult(request: request, receipt: receipt)
+                let operation = request.transport.operation
+                var reply = FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
+                    revision: request.replyCorrelation, stageID: request.transport.stage.stageID,
+                    inspection: product.inspection, stage: receipt, error: nil, cleanup: nil)
+                reply.metadataSanitization = result
+                try reply.validateMetadataSanitizationPayload(for: request)
+                metadataResult = result
+            } else {
+                metadataResult = nil
+            }
             if request.phase == .rasterRedaction {
                 let operation = request.transport.operation
                 var reply = FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
@@ -864,7 +895,7 @@ private nonisolated final class FoundationStageJob: Sendable {
                 try ReviewReadAdmission.validate(reply, for: request)
             }
             try safePoint()
-            finish(inspection: product.inspection, stage: receipt, error: nil, cleanRollback: true, product: product)
+            finish(inspection: product.inspection, stage: receipt, error: nil, cleanRollback: true, product: product, metadataResult: metadataResult)
         } catch {
             #if DEBUG
             if let mode = probe?.mode, mode.rawValue.hasPrefix("ocr") {
@@ -990,7 +1021,8 @@ private nonisolated final class FoundationStageJob: Sendable {
         #endif
         try result.validateEditingPayload(for: request)
     }
-    private func finish(inspection: FoundationStageInspection?, stage: WorkerStageReceipt?, error: OperationError?, cleanRollback: Bool, product: FoundationStageProduct? = nil, comparison: CompareResult? = nil, comparisonStamps: [ReceiverCapabilities.Stamp] = []) {
+    private func finish(inspection: FoundationStageInspection?, stage: WorkerStageReceipt?, error: OperationError?, cleanRollback: Bool, product: FoundationStageProduct? = nil, comparison: CompareResult? = nil, comparisonStamps: [ReceiverCapabilities.Stamp] = [],
+                        metadataResult: FoundationMetadataResult? = nil) {
         #if DEBUG
         probe?.beforeClose()
         #endif
@@ -1043,6 +1075,7 @@ private nonisolated final class FoundationStageJob: Sendable {
             error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #endif
         if clean, finalError == nil {
+            result.metadataSanitization = metadataResult
             result.redactionManifest = product?.redactionManifest
             result.redactionEvidence = product?.redactionEvidence
             result.reviewComments = product?.reviewComments

@@ -141,6 +141,156 @@ import XCTest
         }
     }
 
+    func testT079RejectsStageBytesThatNoLongerMatchSignedReceipt() async throws {
+        try await withOpenedSource { fixture in
+            let request = makeRequest(fixture)
+            let baseline = try privateNames(fixture)
+            var changed = false
+            fixture.reader.client.alterNextFoundationReplyForQualification { data in
+                let (stage, bytes, _) = try self.verifiedStage(data, fixture: fixture, request: request)
+                // Retain inode, length, PDF structure, and signed reply; change only visible text.
+                var altered = bytes
+                let text = try XCTUnwrap(bytes.range(of: Data(self.visibleText.utf8)))
+                altered[text.lowerBound] = 0x55
+                try altered.write(to: stage)
+                XCTAssertEqual(try Data(contentsOf: stage), altered)
+                changed = true
+                return data
+            }
+            try await assertRefusal(fixture, request, expected: [.sourceChanged])
+            XCTAssertTrue(changed)
+            XCTAssertTrue(fixture.reader.client.foundationDrained)
+            XCTAssertEqual(try privateNames(fixture), baseline)
+        }
+    }
+
+    func testT079RetainsUnacknowledgedStageUntilSignedIdleRecovery() async throws {
+        try await withOpenedSource { fixture in
+            let request = makeRequest(fixture)
+            let reader = fixture.reader
+            let baseline = try privateNames(fixture)
+            let submitted = try reader.client.qualificationSnapshot().submittedJobs
+            let queries = reader.client.recoveryQueryCountForQualification()
+            var retained: (URL, Data)?
+            reader.client.alterNextFoundationReplyForQualification { data in
+                let (stage, bytes, _) = try self.verifiedStage(data, fixture: fixture, request: request)
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                _ = try XCTUnwrap(json.removeValue(forKey: "cleanup"))
+                retained = (stage, bytes)
+                return try JSONSerialization.data(withJSONObject: json)
+            }
+            do {
+                _ = try await reader.sanitizeAndSaveCopy(request, destination: fixture.selection)
+                XCTFail("A missing cleanup acknowledgement must prevent publication")
+            } catch let error as OperationError {
+                XCTAssertEqual(error.code, .recoveryRequired)
+            }
+            let (stage, bytes) = try XCTUnwrap(retained)
+            XCTAssertFalse(reader.client.foundationDrained)
+            XCTAssertEqual(try Data(contentsOf: stage), bytes)
+            XCTAssertEqual(try privateNames(fixture), (baseline + [stage.lastPathComponent]).sorted())
+            XCTAssertEqual(try outputNames(fixture), [])
+            // Prove the latch blocks a fresh operation without submitting or implicitly recovering.
+            do {
+                _ = try await reader.sanitizeAndSaveCopy(makeRequest(fixture), destination: fixture.selection)
+                XCTFail("A fresh request must not bypass the recovery latch")
+            } catch let error as OperationError {
+                XCTAssertEqual(error.code, .recoveryRequired)
+            }
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, submitted + 1)
+            XCTAssertEqual(reader.client.recoveryQueryCountForQualification(), queries)
+            XCTAssertEqual(try Data(contentsOf: stage), bytes)
+            XCTAssertEqual(try Data(contentsOf: fixture.source), fixture.bytes)
+            let current = try await reader.snapshot(session: fixture.session.sessionID)
+            XCTAssertEqual(current, fixture.session)
+            try await reader.recover(operationID: UUID())
+            XCTAssertEqual(reader.client.recoveryQueryCountForQualification(), queries + 1)
+            XCTAssertTrue(reader.client.foundationDrained)
+            XCTAssertEqual(try privateNames(fixture), baseline)
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, submitted + 1)
+            XCTAssertEqual(try outputNames(fixture), [])
+            try await assertUnchanged(fixture)
+        }
+    }
+
+    func testT079CancellationBeforeCommitLeavesNoCopy() async throws {
+        let observer = T079PublicationCancellation()
+        try await withOpenedSource(observer: observer) { fixture in
+            let request = makeRequest(fixture)
+            let baseline = try privateNames(fixture)
+            await observer.arm(.beforeAtomicPublish, request.operationID, fixture.reader)
+            try await assertRefusal(fixture, request, expected: [.cancelled])
+            let hit = await observer.didCancel
+            XCTAssertTrue(hit)
+            XCTAssertTrue(fixture.reader.client.foundationDrained)
+            XCTAssertEqual(try privateNames(fixture), baseline)
+        }
+    }
+
+    func testT079CancellationAfterCommitReturnsVerifiedCopy() async throws {
+        let observer = T079PublicationCancellation()
+        try await withOpenedSource(observer: observer) { fixture in
+            let request = makeRequest(fixture)
+            let baseline = try privateNames(fixture)
+            await observer.arm(.afterAtomicPublishBeforeReceipt, request.operationID, fixture.reader)
+            let (receipt, scope) = try await fixture.reader.sanitizeAndSaveCopy(request, destination: fixture.selection)
+            let hit = await observer.didCancel
+            XCTAssertTrue(hit)
+            let bytes = try Data(contentsOf: fixture.destination)
+            XCTAssertEqual(receipt.transactionID, request.operationID)
+            XCTAssertEqual(receipt.outputSHA256, hash(bytes))
+            XCTAssertEqual(receipt.byteCount, Int64(bytes.count))
+            XCTAssertEqual(scope.verifiedRemovedClasses, [.metadata])
+            try await MetadataSanitizationReadback.verify(source: fixture.bytes, candidate: bytes)
+            XCTAssertEqual(try outputNames(fixture), [fixture.destination.lastPathComponent])
+            XCTAssertTrue(fixture.reader.client.foundationDrained)
+            XCTAssertEqual(try privateNames(fixture), baseline)
+            try await assertUnchanged(fixture)
+        }
+    }
+
+    private func privateNames(_ fixture: OpenedSource) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: fixture.reader.workspaceURL.path).sorted()
+    }
+
+    private func verifiedStage(_ data: Data, fixture: OpenedSource, request: OperationRequest) throws
+        -> (URL, Data, WorkerStageReceipt) {
+        let reply = try WorkerTransportCodec.decode(FoundationStageReply.self, data)
+        XCTAssertNil(reply.error)
+        XCTAssertEqual(reply.operationID, request.operationID)
+        XCTAssertEqual(reply.sessionID, fixture.session.sessionID)
+        XCTAssertEqual(reply.revision, .init(revisionID: fixture.revision, contentHash: hash(fixture.bytes)))
+        XCTAssertEqual(reply.cleanup, .init(operationID: request.operationID, stageID: reply.stageID,
+                                            received: 2, closed: 2))
+        _ = try XCTUnwrap(reply.metadataSanitization)
+        let receipt = try XCTUnwrap(reply.stage)
+        let names = try privateNames(fixture).filter { $0.hasPrefix("reader-stage-") }
+        XCTAssertEqual(names.count, 1)
+        let url = fixture.reader.workspaceURL.appendingPathComponent(try XCTUnwrap(names.first))
+        let bytes = try Data(contentsOf: url)
+        XCTAssertEqual(hash(bytes), receipt.contentHash)
+        XCTAssertEqual(Int64(bytes.count), receipt.byteCount)
+        return (url, bytes, receipt)
+    }
+
+    private actor T079PublicationCancellation: FileAccessIOObserver {
+        private var target: (FileAccessIOCheckpoint, UUID)?
+        private weak var reader: ReaderDocumentService?
+        private(set) var didCancel = false
+
+        func arm(_ checkpoint: FileAccessIOCheckpoint, _ id: UUID, _ reader: ReaderDocumentService) {
+            target = (checkpoint, id)
+            self.reader = reader
+        }
+
+        func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
+            guard let (expected, id) = target, expected == checkpoint, id == operationID, let reader else { return }
+            target = nil
+            didCancel = true
+            await reader.cancel(id)
+        }
+    }
+
     private struct OpenedSource {
         let reader: ReaderDocumentService
         let session: DocumentSession
@@ -152,6 +302,7 @@ import XCTest
     }
 
     private func withOpenedSource(includeHiddenText: Bool = false,
+                                  observer: any FileAccessIOObserver = FileAccessNoopIOObserver(),
                                   _ body: @MainActor (OpenedSource) async throws -> Void) async throws {
         let root = try physicalTestTemporaryDirectory()
             .appendingPathComponent("T079-hosted-" + UUID().uuidString, isDirectory: true)
@@ -169,7 +320,7 @@ import XCTest
         let destination = outputDirectory.appendingPathComponent("sanitized.pdf")
         let workspace = root.appendingPathComponent("private", isDirectory: true)
         let reader = try ReaderDocumentService(store: SessionStore(rootURL: workspace), workspaceURL: workspace,
-                                               client: DocumentWorkerClient())
+                                               client: DocumentWorkerClient(), ioObserver: observer)
         safeToRemove = false
         do {
             let session = try await reader.open(.init(id: UUID(), selectedURL: source, role: .sourceRead))
@@ -518,6 +669,17 @@ import XCTest
         if CGPDFDictionaryGetStream(dictionary, "Metadata", &stream), stream != nil { return "stream" }
         var object: CGPDFObjectRef?
         return CGPDFDictionaryGetObject(dictionary, "Metadata", &object) ? "presentNonStream" : "absent"
+    }
+}
+#endif
+
+#if DEBUG
+extension SanitizationHostedTests {
+    func testT079MetadataOnlyRefusesHiddenTextCarrier() async throws {
+        try await withOpenedSource(includeHiddenText: true) { fixture in
+            try assertHiddenTextFixture(fixture.bytes)
+            try await assertRefusal(fixture, makeRequest(fixture), expected: [.unsupportedContent, .verificationFailed])
+        }
     }
 }
 #endif

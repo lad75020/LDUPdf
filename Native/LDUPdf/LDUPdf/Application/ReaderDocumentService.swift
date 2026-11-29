@@ -20,6 +20,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case reviewCommitted(ReviewCommitResult)
         case forms(FormsResult)
         case protectionCopy(OutputPublicationReceipt)
+        case sanitizedCopy(OutputPublicationReceipt, SanitizationScopeReport)
         case redactionReview(SanitizedRasterManifest), redactionCopy(OutputPublicationReceipt)
         case moved(MultiDocumentMoveResult)
         case pages(PagesHostResult), comparison(CompareResult)
@@ -34,6 +35,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case forms(FormsAction)
         case protectionApply(ProtectionApplyInput)
         case rasterRedaction(RasterRedactionInput)
+        case metadataSanitization(MetadataSanitizationInput)
         case reviewRead(ReviewCommand, FileAccessSelection?)
         case move(MultiDocumentMoveRequest)
         case pages(FileAccessSelection?), comparison
@@ -73,6 +75,22 @@ nonisolated struct ReaderMoveReservation: Sendable {
         fileprivate init(request: OperationRequest, apply: Apply? = nil) {
             self.request = request
             self.apply = apply
+        }
+
+        var reservation: OperationRequest {
+            OperationRequest(operationID: request.operationID, sessionID: request.sessionID,
+                expectedRevisionID: request.expectedRevisionID, command: .reader(command: .describe),
+                idempotencyKey: request.idempotencyKey)
+        }
+    }
+
+    nonisolated struct MetadataSanitizationInput: Sendable {
+        let request: OperationRequest
+        let destination: FileAccessSelection
+
+        fileprivate init(request: OperationRequest, destination: FileAccessSelection) {
+            self.request = request
+            self.destination = destination
         }
 
         var reservation: OperationRequest {
@@ -361,7 +379,16 @@ nonisolated struct ReaderMoveReservation: Sendable {
     func sanitizeAndSaveCopy(_ request: OperationRequest,
                              destination: FileAccessSelection) async throws
         -> (receipt: OutputPublicationReceipt, scope: SanitizationScopeReport) {
-        throw OperationError(code: .unsupportedContent)
+        try request.requireMetadataSanitization()
+        guard destination.role == .outputWrite, destination.bookmark.isEmpty, destination.selectedURL != nil else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let input = MetadataSanitizationInput(request: request, destination: destination)
+        guard case .sanitizedCopy(let receipt, let scope) = try await perform(input.reservation,
+            input: .metadataSanitization(input)) else {
+            throw OperationError(code: .verificationFailed)
+        }
+        return (receipt, scope)
     }
 
     func applyProtectionAndSaveCopy(_ request: OperationRequest, user: EphemeralPDFCredential,
@@ -513,7 +540,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
             return try await scheduler.takeEphemeralPagesValue(for: request).get()
         case .move:
             return try await scheduler.takeEphemeralMoveValue(for: request).get()
-        case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .protectionApply, .rasterRedaction, .review, .reviewRead,
+        case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .protectionApply, .rasterRedaction, .metadataSanitization, .review, .reviewRead,
              .t101Export, .t101Capabilities, .t101OCR:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
@@ -587,6 +614,9 @@ nonisolated struct ReaderMoveReservation: Sendable {
             case .rasterRedaction(let redaction):
                 guard redaction.reservation == request else { throw OperationError(code: .revisionConflict) }
                 result = try await executeRasterRedaction(request, input: redaction, reporter: reporter)
+            case .metadataSanitization(let input):
+                guard input.reservation == request else { throw OperationError(code: .revisionConflict) }
+                result = try await executeMetadataSanitization(request, input: input, reporter: reporter)
             case .review(let command, let resources): result = .reviewCommitted(try await executeReview(request, command: command, resources: resources, reporter: reporter))
             case .reviewRead(let command, let selection): result = try await executeReviewRead(request, command: command, selection: selection, reporter: reporter)
             case .move(let move):
@@ -1047,6 +1077,109 @@ nonisolated struct ReaderMoveReservation: Sendable {
         do {
             guard cleaned else { throw OperationError(code: .recoveryRequired) }
             return try result.get()
+        } catch {
+            if let publication {
+                recordEditorPublicationForInspection(session: session.sessionID,
+                    revision: source.source.revision, receipt: publication)
+                throw OperationError(code: .recoveryRequired)
+            }
+            throw error
+        }
+    }
+
+    private func executeMetadataSanitization(_ reservation: OperationRequest, input: MetadataSanitizationInput,
+                                             reporter: SchedulerReporter) async throws -> ResultValue {
+        let session = try await current(reservation)
+        let request = input.request
+        guard session.sourceState == .source, session.importedRevisionID == request.expectedRevisionID,
+              !session.permissionSnapshot.encrypted, !session.permissionSnapshot.locked else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try session.permissionSnapshot.authorize(.edit)
+        try session.permissionSnapshot.authorize(.copy)
+        guard let selected = selections[session.sessionID] else { throw OperationError(code: .accessRevoked) }
+        guard selected.1.byteCount <= FoundationMetadataResult.byteLimit else { throw OperationError(code: .resourceLimit) }
+        let original = try await grants.readSnapshot(for: selected.0, operationID: request.operationID)
+        guard original.fingerprint == selected.1, try original.sourceIdentity == session.sourceIdentity else {
+            throw OperationError(code: .sourceChanged)
+        }
+        let destination = try await PlainLocalFileAccessProvider().resolve(input.destination)
+        guard destination.selectionID == input.destination.id, destination.selectionID != selected.0.id,
+              destination.url == input.destination.selectedURL, !destination.isStale else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let source = try await store.openCommittedSnapshot(sessionID: session.sessionID,
+            expectedBase: request.expectedRevisionID, operationID: request.operationID)
+        var stage: ReaderRevisionIO.Stage?
+        var publication: OutputPublicationReceipt?
+        let outcome: Result<ResultValue, any Error>
+        do {
+            guard source.revision.verificationState == .verified,
+                  source.revision.pageManifest.pageIDs.count == 1,
+                  metadata(session.sessionID, binding: source.source.revision)?.description.manifest == source.revision.pageManifest else {
+                throw OperationError(code: .verificationFailed)
+            }
+            guard source.source.revision.contentHash == original.fingerprint.sha256,
+                  source.source.byteCount == original.fingerprint.byteCount else {
+                throw OperationError(code: .sourceChanged)
+            }
+            try await MetadataSanitizationReadback.admit(original.bytes)
+            let made = try await allocatePageStage()
+            stage = made
+            let descriptor = WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: made.identity,
+                byteLimit: FoundationMetadataResult.byteLimit)
+            let wire = FoundationStageRequest(transport: WorkerTransportRequest(schemaVersion: 1,
+                operation: request, sources: [source.source], stage: descriptor),
+                manifest: source.revision.pageManifest, phase: .metadataSanitization)
+            _ = await reporter.report(.phaseStarted(.worker))
+            let reply = try await client.executeMetadataSanitization(wire, source: source.handle, stage: made.handle) {
+                await Self.retireProtectionApplyResources(source: source.handle, stage: made)
+            }
+            if let error = reply.error { throw error }
+            guard let result = reply.metadataSanitization, let receipt = reply.stage else {
+                throw OperationError(code: .verificationFailed)
+            }
+            _ = await reporter.report(.phaseStarted(.validation))
+            let bytes = try await ReaderRevisionIO.metadataBytes(source, selected: original.bytes,
+                stage: made, descriptor: descriptor, receipt: receipt)
+            try await MetadataSanitizationReadback.verify(source: original.bytes, candidate: bytes)
+
+            _ = await reporter.report(.phaseStarted(.publication))
+            let selectedNow = try await grants.readSnapshot(for: selected.0, operationID: request.operationID)
+            guard selectedNow.fingerprint == original.fingerprint, selectedNow.bytes == original.bytes else {
+                throw OperationError(code: .sourceChanged)
+            }
+            guard try await current(reservation) == session else { throw OperationError(code: .revisionConflict) }
+            try Task.checkCancellation()
+            try made.file.validate(made.handle)
+            let published = try await exporter.publish(OutputPublicationRequest(transactionID: request.operationID,
+                source: selected.0, expectedSource: selected.1, destination: input.destination,
+                artifact: OutputVerifiedFileArtifact(url: made.url, sha256: receipt.contentHash,
+                    byteCount: receipt.byteCount, verificationID: request.operationID), intent: .newCopy))
+            publication = published
+            guard published.transactionID == request.operationID, published.outputSHA256 == receipt.contentHash,
+                  published.byteCount == receipt.byteCount, published.backupURL == nil, published.cleanupWarning == nil else {
+                throw OperationError(code: .recoveryRequired)
+            }
+            try await Task.detached { [grants] in
+                try ReaderRevisionIO.verifyPublishedBytes(destination.url, expected: bytes, receipt: published,
+                    openFlags: O_NOFOLLOW_ANY | O_NONBLOCK) { _ in }
+                let selectedAfter = try await grants.readSnapshot(for: selected.0, operationID: request.operationID)
+                guard selectedAfter.fingerprint == original.fingerprint, selectedAfter.bytes == original.bytes else {
+                    throw OperationError(code: .sourceChanged)
+                }
+            }.value
+            outcome = .success(.sanitizedCopy(published, result.scope))
+        } catch is DocumentWorkerClient.UnconfirmedProtectionApplyDrain {
+            throw OperationError(code: .recoveryRequired)
+        } catch {
+            outcome = .failure(error)
+        }
+        let cleaned = await Self.retireProtectionApplyResources(source: source.handle, stage: stage)
+        if !cleaned { cleanupUncertain = true }
+        do {
+            guard cleaned else { throw OperationError(code: .recoveryRequired) }
+            return try outcome.get()
         } catch {
             if let publication {
                 recordEditorPublicationForInspection(session: session.sessionID,
@@ -1543,6 +1676,21 @@ nonisolated enum ReaderRevisionIO {
         return PresentationRead(bytes: bytes, measurement: ReaderPresentationMeasurement(phase: .privateReadHash,
             duration: start.duration(to: .now), onMainActor: false, onMainThread: Thread.isMainThread))
     }
+    @concurrent static func metadataBytes(_ source: CommittedWorkerSnapshot, selected: Data, stage: Stage,
+                                          descriptor: WorkerStageDescriptor, receipt: WorkerStageReceipt) async throws -> Data {
+        try Task.checkCancellation()
+        guard stage.identity == descriptor.resourceIdentifier, receipt.byteCount <= descriptor.byteLimit else {
+            throw OperationError(code: .verificationFailed)
+        }
+        var info = stat()
+        guard fstat(source.handle.fileDescriptor, &info) == 0,
+              FoundationStageHostIO.identity(info) == source.source.identity.resourceIdentifier,
+              try FoundationStageHostIO.read(source.handle, limit: source.source.byteCount) == selected else {
+            throw OperationError(code: .sourceChanged)
+        }
+        return try rasterBytesSynchronously(source, stage: stage, receipt: receipt).bytes
+    }
+
     struct Stage: Sendable {
         let handle: FileHandle
         let url: URL

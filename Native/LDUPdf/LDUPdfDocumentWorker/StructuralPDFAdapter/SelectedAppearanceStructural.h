@@ -36,7 +36,8 @@ NS_ASSUME_NONNULL_END
 
 #if DEBUG
 NS_ASSUME_NONNULL_BEGIN
-/// Fixed final-candidate loss controls only; caller holds the existing Process mutex.
+/// Fixed final-candidate loss controls and hosted T079 diagnostic; caller holds
+/// the existing Process mutex. T079 returns private raw/final evidence in a plist.
 /// Missing fixture/profile or unsuccessful mutation returns verificationFailed (5).
 FOUNDATION_EXPORT NSData * _Nullable LDUPdfPerturbReaderOutlineQualification(
     NSData *data, NSString *mode, NSError **error);
@@ -61,4 +62,11 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSData * _Nullable LDUPdfMutateSelectedComments(
     NSData *source, NSArray<NSArray *> *selection, NSNumber * _Nullable visible,
     BOOL (NS_NOESCAPE ^safePoint)(void), NSError **error);
+NS_ASSUME_NONNULL_END
+
+NS_ASSUME_NONNULL_BEGIN
+/// T079 only, on the serialized native worker lane. Original plaintext bytes
+/// in, verified private candidate out. No PDFium ownership or filesystem access.
+FOUNDATION_EXPORT NSData * _Nullable LDUPdfRewriteBoundedMetadata(
+    NSData *source, BOOL (NS_NOESCAPE ^safePoint)(void), NSInteger *status);
 NS_ASSUME_NONNULL_END

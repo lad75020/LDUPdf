@@ -1342,3 +1342,34 @@ nonisolated extension SanitizationScopeReport {
         try validate()
     }
 }
+
+nonisolated struct FoundationMetadataResult: Codable, Sendable, Equatable {
+    static let byteLimit: Int64 = 4_096
+    let scope: SanitizationScopeReport
+    let descriptor: WorkerStageDescriptor
+    let receipt: WorkerStageReceipt
+
+    init(request: FoundationStageRequest, receipt: WorkerStageReceipt) {
+        scope = .init(operationID: request.transport.operation.operationID, baseRevision: request.replyCorrelation,
+            requestedClasses: [.metadata], verifiedRemovedClasses: [.metadata], unprovableClasses: [],
+            mode: .verifiedClassRemoval, originalsAndBackupsRemainUnsanitized: true)
+        descriptor = request.transport.stage
+        self.receipt = receipt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try FoundationValueAdmission.container(decoder, keys: ["scope", "descriptor", "receipt"])
+        try WorkerTransportCodec.refuseNulls(c)
+        scope = try c.value(SanitizationScopeReport.self, "scope")
+        descriptor = try c.value(WorkerStageDescriptor.self, "descriptor")
+        receipt = try c.value(WorkerStageReceipt.self, "receipt")
+    }
+
+    func validate(for request: FoundationStageRequest, stage: WorkerStageReceipt) throws {
+        try SecurityAdmission.canonicalHash(receipt.contentHash)
+        guard stage.byteCount > 0, stage.byteCount <= Self.byteLimit,
+              self == Self(request: request, receipt: stage) else {
+            throw OperationError(code: .verificationFailed)
+        }
+    }
+}

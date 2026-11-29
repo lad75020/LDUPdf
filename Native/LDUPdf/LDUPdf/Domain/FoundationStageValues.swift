@@ -228,7 +228,7 @@ nonisolated enum FoundationStagePhase: String, Codable, Sendable {
     case textInspect, textPreview, textEdit, imageInspect, imageEdit, imageExtract
     case contentInspect, contentEdit, presentationInspect, presentationEdit, pageTransform
     case reviewList, reviewExport, pdfCreation, conversionExport, ocrCapabilities, ocrApply
-    case formInventory, formSigningPreparation, formSetValue, selectiveFlatten, protection, rasterRedaction
+    case formInventory, formSigningPreparation, formSetValue, selectiveFlatten, protection, rasterRedaction, metadataSanitization
     #if DEBUG
     case redactionPrepare, redactionApply
     #endif
@@ -359,12 +359,12 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
 
     var usesT101Cancellation: Bool {
         phase == .formInventory || phase == .formSigningPreparation || phase.isConversionStage ||
-            phase == .protection || phase == .rasterRedaction ||
+            phase == .protection || phase == .rasterRedaction || phase == .metadataSanitization ||
             (t101OCRReaderPass == true && (phase == .readerInspect || phase == .readerRender))
     }
 
     func requireImplementedPhase() throws {
-        guard phase != .formSigningPreparation, phase != .protection, phase != .rasterRedaction else { throw OperationError(code: .unsupportedContent) }
+        guard phase != .formSigningPreparation, phase != .protection, phase != .rasterRedaction, phase != .metadataSanitization else { throw OperationError(code: .unsupportedContent) }
     }
 
     func validateForExecution() throws {
@@ -381,7 +381,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     func validate() throws {
         guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
         // Direct native callers use this validator too.
-        guard phase != .protection, phase != .rasterRedaction, redactionManifest == nil else { throw OperationError(code: .unsupportedContent) }
+        guard phase != .protection, phase != .rasterRedaction, phase != .metadataSanitization, redactionManifest == nil else { throw OperationError(code: .unsupportedContent) }
         try WorkerTransportCodec.validate(transport, allowsPDFCreation: phase == .pdfCreation,
             allowsSelectiveFlatten: phase == .selectiveFlatten, forSigningPreparationModel: phase == .formSigningPreparation)
         _ = try manifest.validated()
@@ -459,6 +459,21 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
             }
         }
     }
+    func validateMetadataSanitization() throws {
+        guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
+        guard phase == .metadataSanitization, consent == nil, readerBookmarks == nil, readerRender == nil,
+              comparisonManifests == nil, pdfCreation == nil, conversion == nil, t101OCRReaderPass == nil,
+              redactionManifest == nil, manifest.pageIDs.count == 1 else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try validateEditingSidebands()
+        #if DEBUG
+        guard redaction == nil else { throw OperationError(code: .unsupportedContent) }
+        #endif
+        _ = try manifest.validated()
+        try validateMetadataSanitizationTransport()
+    }
+
     func validateRasterRedaction() throws {
         guard schemaVersion == 2 else { throw OperationError(code: .unsupportedFormat) }
         guard phase == .rasterRedaction, consent == nil, readerBookmarks == nil, readerRender == nil,
@@ -561,6 +576,9 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         if phase == .protection {
             try FoundationValueAdmission.refuseUnknownKeys(c, allowed: ["schemaVersion", "transport", "manifest", "phase"])
             transport = try Self.decodeProtectionTransport(from: transportDecoder)
+        } else if phase == .metadataSanitization {
+            try FoundationValueAdmission.refuseUnknownKeys(c, allowed: ["schemaVersion", "transport", "manifest", "phase"])
+            transport = try Self.decodeMetadataSanitizationTransport(from: transportDecoder)
         } else if phase == .rasterRedaction {
             try FoundationValueAdmission.refuseUnknownKeys(c,
                 allowed: ["schemaVersion", "transport", "manifest", "phase", "redactionManifest"])
@@ -593,6 +611,8 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
         #endif
         if phase == .protection {
             try validateProtectionModel()
+        } else if phase == .metadataSanitization {
+            try validateMetadataSanitization()
         } else if phase == .rasterRedaction {
             try validateRasterRedaction()
         } else {
@@ -704,6 +724,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
     let error: OperationError?
     /// Absent on unclean teardown; a returned RPC is never a drain receipt.
     let cleanup: FoundationStageCleanup?
+    var metadataSanitization: FoundationMetadataResult? = nil
     var redactionManifest: SanitizedRasterManifest? = nil
     var redactionEvidence: TrustedSanitizedRasterVerifierEvidence? = nil
     var reviewComments: ReviewCommentListResult? = nil
@@ -731,6 +752,8 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         if request.phase == .protection {
             let restrictions = try request.protectionApplyRestrictions()
             if error == nil { try restrictions.requireRepresentableApplyRights() }
+        } else if request.phase == .metadataSanitization {
+            try request.validateMetadataSanitization()
         } else if request.phase == .rasterRedaction {
             try request.validateRasterRedaction()
         } else {
@@ -740,6 +763,11 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
               sessionID == request.transport.operation.sessionID, revision == request.replyCorrelation,
               stageID == request.transport.stage.stageID, let cleanup else { throw OperationError(code: .verificationFailed) }
         try cleanup.validate(for: request)
+        if request.phase == .metadataSanitization {
+            try validateMetadataSanitizationPayload(for: request)
+            return
+        }
+        guard metadataSanitization == nil else { throw OperationError(code: .verificationFailed) }
         if request.phase == .rasterRedaction {
             try validateRasterRedactionPayload(for: request)
             return
@@ -874,7 +902,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             }
         }
     }
-    func validateRasterRedactionPayload(for request: FoundationStageRequest) throws {
+    private func refuseUnrelatedSecurityPayloads() throws {
         guard reviewComments == nil, formInventory == nil, signingEligibility == nil, comparison == nil,
               readerQuery == nil, readerBookmarks == nil, readerDescription == nil, readerRender == nil,
               textEditing == nil, imageElement == nil, imageExtraction == nil, contentElements == nil,
@@ -884,6 +912,28 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         #if DEBUG
         guard redactionReview == nil, redactionVerification == nil else { throw OperationError(code: .verificationFailed) }
         #endif
+    }
+
+    func validateMetadataSanitizationPayload(for request: FoundationStageRequest) throws {
+        try refuseUnrelatedSecurityPayloads()
+        guard redactionManifest == nil, redactionEvidence == nil else { throw OperationError(code: .verificationFailed) }
+        if error != nil {
+            guard inspection == nil, stage == nil, metadataSanitization == nil else {
+                throw OperationError(code: .verificationFailed)
+            }
+            return
+        }
+        guard let inspection, let source = request.transport.sources.first, let stage, let metadataSanitization else {
+            throw OperationError(code: .verificationFailed)
+        }
+        try inspection.validate(for: request)
+        try PermissionAuthorizer.authorizeMetadataSanitization(
+            request: request.transport.operation, source: source, inspection: inspection.policy)
+        try metadataSanitization.validate(for: request, stage: stage)
+    }
+
+    func validateRasterRedactionPayload(for request: FoundationStageRequest) throws {
+        try refuseUnrelatedSecurityPayloads()
         if error != nil {
             guard inspection == nil, stage == nil, redactionManifest == nil, redactionEvidence == nil else {
                 throw OperationError(code: .verificationFailed)
@@ -938,7 +988,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
         #else
         let keys: Set<String> = ["schemaVersion", "operationID", "sessionID", "revision", "stageID", "inspection", "stage", "error", "cleanup", "readerQuery", "readerBookmarks", "readerDescription", "readerRender", "textEditing", "imageElement", "imageExtraction", "contentElements", "importedPresentations", "pageTransform", "comparison", "reviewComments", "pdfCreation"]
         #endif
-        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "formInventory", "signingEligibility", "redactionManifest", "redactionEvidence"]))
+        let c = try FoundationValueAdmission.container(decoder, keys: keys.union(["conversion", "formInventory", "signingEligibility", "redactionManifest", "redactionEvidence", "metadataSanitization"]))
         try WorkerTransportCodec.refuseNulls(c)
         schemaVersion = try c.value(Int.self, "schemaVersion"); operationID = try c.value(UUID.self, "operationID")
         sessionID = SessionID(rawValue: try c.value(FoundationUUIDPayload.self, "sessionID").rawValue)
@@ -949,6 +999,7 @@ nonisolated struct FoundationStageReply: Codable, Sendable, Equatable {
             try FoundationValueAdmission.refuseUnknownKeys(e, allowed: ["code"])
             error = OperationError(code: try e.value(OperationErrorCode.self, "code"))
         } else { error = nil }
+        metadataSanitization = try c.optional(FoundationMetadataResult.self, "metadataSanitization")
         redactionManifest = try c.optional(SanitizedRasterManifest.self, "redactionManifest")
         redactionEvidence = try c.optional(TrustedSanitizedRasterVerifierEvidence.self, "redactionEvidence")
         reviewComments = try c.optional(ReviewCommentListResult.self, "reviewComments")

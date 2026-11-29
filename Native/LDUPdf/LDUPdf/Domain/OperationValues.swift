@@ -230,6 +230,15 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         return restrictions
     }
 
+    func requireMetadataSanitization() throws(OperationError) {
+        guard case .sanitize(let command) = command, additionalSources == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try validate()
+        guard command.rasterFallback == nil else { throw OperationError(code: .fidelityRequiresReview) }
+        guard command.classes == [.metadata] else { throw OperationError(code: .unsupportedContent) }
+    }
+
     func requireRedactPrepare() throws(OperationError) -> RedactionPrepareCommand {
         guard case .redact(.prepare(let prepare)) = command else { throw OperationError(code: .unsupportedContent) }
         try validateRedactionEnvelope()
@@ -502,6 +511,28 @@ extension WorkerTransportRequest {
 
 // Model-only admission. The generic transport decoder and validator keep their execution gates.
 nonisolated extension FoundationStageRequest {
+    static func decodeMetadataSanitizationTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
+        try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
+    }
+
+    func validateMetadataSanitizationTransport() throws {
+        try FoundationValueAdmission.version(transport.schemaVersion, current: 1)
+        try transport.operation.requireMetadataSanitization()
+        guard transport.sources.count == 1 else { throw OperationError(code: .unsupportedContent) }
+        try WorkerTransportCodec.validateDescriptorBindings(transport, allowsPDFCreation: false, requiresWritableStage: true)
+        let source = transport.sources[0]
+        guard transport.stage.resourceIdentifier != source.identity.resourceIdentifier else {
+            throw OperationError(code: .nameCollision)
+        }
+        guard source.byteCount <= FoundationMetadataResult.byteLimit,
+              transport.stage.byteLimit == FoundationMetadataResult.byteLimit else {
+            throw OperationError(code: .resourceLimit)
+        }
+        guard source.revision.contentHash == source.revision.contentHash.lowercased() else {
+            throw OperationError(code: .unsupportedContent)
+        }
+    }
+
     static func decodeRasterRedactionTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
         try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
     }

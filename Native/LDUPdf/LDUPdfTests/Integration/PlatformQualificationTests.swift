@@ -3843,3 +3843,527 @@ private nonisolated struct E2PlatformFiles: Sendable {
     }
 }
 #endif
+
+#if DEBUG
+extension PlatformQualificationTests {
+    func testT079ExistingStructuralWriterWithAbsentID() async throws {
+        try await trialT079ExistingStructuralWriter(authoredIDs: nil)
+    }
+
+    func testT079ExistingStructuralWriterWithAuthoredIDs() async throws {
+        try await trialT079ExistingStructuralWriter(authoredIDs: [
+            Data(repeating: 0xa1, count: 16), Data(repeating: 0xb2, count: 16)
+        ])
+    }
+
+    private func trialT079ExistingStructuralWriter(authoredIDs: [Data]?) async throws {
+        let label = authoredIDs == nil ? "absent-id" : "authored-ids"
+        let name = "T079-corrective-\(label)"
+        let source = T079StructuralTrial.source(ids: authoredIDs)
+        retain(source, name: "\(name)-before")
+        let sourceHash = E2PlatformPDF.hash(source)
+        let archivedHash = authoredIDs == nil
+            ? "6bb1c0e11d2d8b2d089ad6418f6123caca53df8e39c9a91caf865681d272d425"
+            : "4cdeb4dc5dc4f441264dfbccb2b49898c4576ec20a0c0183b6e96efd2833d62f"
+        XCTAssertEqual(sourceHash, archivedHash)
+
+        var report = ["Before: \(source.count) bytes, SHA-256 \(sourceHash)",
+                      "Source matches archived bytes: \(sourceHash == archivedHash)"]
+        defer {
+            retain(Data(report.joined(separator: "\n").utf8), name: "\(name)-report", type: "public.plain-text")
+        }
+        let output: Data
+        var rawPassed = false
+        var nativePassed = false
+        do {
+            let response = try await runT079CorrectiveWriter(source)
+            let decoded = try PropertyListSerialization.propertyList(from: response, options: [], format: nil)
+            let evidence = try XCTUnwrap(decoded as? [String: Any])
+            let raw = try XCTUnwrap(evidence["raw"] as? Data)
+            let candidate = evidence["candidate"] as? Data
+            report.append("Raw writer: \(raw.count) bytes, SHA-256 \(E2PlatformPDF.hash(raw))")
+            retain(raw, name: "\(name)-raw-writer")
+            if let candidate {
+                retain(candidate, name: "\(name)-after")
+                report.append("After: \(candidate.count) bytes, SHA-256 \(E2PlatformPDF.hash(candidate))")
+            }
+            do {
+                let rawInventory = try T079StructuralTrial.inventory(raw)
+                report += rawInventory.lines(prefix: "Raw writer")
+                rawPassed = rawInventory.hasCleanRetainedGraph && rawInventory.hasValidID
+                    && raw.range(of: source) == nil
+                report.append("Raw writer independently accounts for all retained objects and bytes: \(rawPassed)")
+                XCTAssertTrue(rawPassed, "Raw writer failed independent accounting before ID restoration.")
+            } catch {
+                report.append("Raw writer lexical inventory failed: \(error)")
+                XCTFail("T079 raw writer lexical inventory unavailable: \(error)")
+            }
+            if let failure = evidence["failure"] as? String {
+                report.append("Native refusal: \(failure)")
+                XCTFail("T079 corrective writer refused: \(failure)")
+            }
+            nativePassed = evidence["failure"] == nil
+            output = try XCTUnwrap(candidate, "No restored candidate. See the raw writer attachment when available.")
+        } catch {
+            report.append("Harness failed to obtain a final candidate (\(error))")
+            throw error
+        }
+
+        var sourceCalibrated = false
+        var lexicalProfilePassed = false
+        do {
+            let before = try T079StructuralTrial.inventory(source)
+            let expectedID = authoredIDs.map { T035PDFValue.array($0.map { .string($0) }) }
+            sourceCalibrated = before.id == expectedID && before.hasInfo && before.infoObjectCount == 1
+                && before.unaccountedObjects == 0 && before.infoMatches && before.graphMatches
+                && before.trailerMatches && before.commentsMatch && before.canariesPresent
+            report += before.lines(prefix: "Source")
+            let after = try T079StructuralTrial.inventory(output)
+            let idMatches = after.id == before.id
+            let containsOriginal = output.range(of: source) != nil
+            lexicalProfilePassed = after.qualifies(asRewriteOf: before) && !containsOriginal
+            report += after.lines(prefix: "Candidate")
+            report.append("Both ordered ID byte strings and ID presence match: \(idMatches)")
+            report.append("Candidate contains the entire original byte sequence: \(containsOriginal)")
+        } catch {
+            report.append("Lexical inventory failed: \(error)")
+            XCTFail("T079 bounded lexical inventory unavailable: \(error)")
+        }
+
+        var readbackPassed = false
+        do {
+            let before = try T079StructuralTrial.reopen(source)
+            let after = try T079StructuralTrial.reopen(output)
+            let geometryMatches = before.media == after.media && before.crop == after.crop
+                && before.rotation == after.rotation
+            let selectionMatches = before.selection == after.selection
+            let pixelsMatch = before.pixels == after.pixels
+            readbackPassed = before.hasAuthoredInfo && !after.hasInfo && geometryMatches
+                && selectionMatches && pixelsMatch
+            report += ["Core Graphics source Info calibrated: \(before.hasAuthoredInfo)",
+                       "Core Graphics candidate Info present: \(after.hasInfo)",
+                       "Geometry matches: \(geometryMatches)", "Selection bounds match: \(selectionMatches)",
+                       "Raster matches: \(pixelsMatch), SHA-256 \(E2PlatformPDF.hash(after.pixels))"]
+        } catch {
+            report.append("Native reopen/readback failed: \(error)")
+            XCTFail("T079 native readback unavailable: \(error)")
+        }
+
+        let strictProfilePassed = sourceHash == archivedHash && sourceCalibrated
+            && rawPassed && nativePassed && lexicalProfilePassed && readbackPassed
+        report += ["Harness: attached exact source, raw writer output, and final candidate",
+                   "Source lexical controls pass: \(sourceCalibrated)", "Strict profile passes: \(strictProfilePassed)"]
+        XCTAssertTrue(strictProfilePassed, "Corrective writer failed the strict metadata-only profile. See \(name) attachments.")
+    }
+
+    func testT079CorrectiveWriterRefusesSharedInfo() async throws {
+        let source = T079StructuralTrial.source(ids: nil, sharedInfo: true)
+        retain(source, name: "T079-corrective-shared-info-before")
+        let syntax = try T035PDFSyntax(source)
+        let key = syntax.key
+        let info = try XCTUnwrap(syntax.trailer[key("Info")])
+        let page = try syntax.object(.init(object: 3, generation: 0))
+        let pageFields = try syntax.dictionary(page)
+        let resources = try syntax.dictionary(try XCTUnwrap(pageFields[key("Resources")]))
+        let fonts = try syntax.dictionary(try XCTUnwrap(resources[key("Font")]))
+        XCTAssertEqual(fonts[key("Shared")], info)
+        do {
+            _ = try await runT079CorrectiveWriter(source)
+            XCTFail("The writer must refuse before detaching a shared Info object.")
+        } catch {
+            let refusal = error as NSError
+            XCTAssertEqual(refusal.domain, "LDUPdf.Stage")
+            XCTAssertEqual(refusal.code, 5)
+            XCTAssertEqual(refusal.localizedDescription, "T079 Info object has another incoming reference")
+        }
+    }
+
+    func testT079CorrectiveWriterRefusesUnreferencedNonInfoObject() async throws {
+        let source = T079StructuralTrial.source(ids: nil, extraUnreferencedObject: true)
+        retain(source, name: "T079-corrective-unreferenced-non-info-before")
+        let inventory = try T079StructuralTrial.inventory(source)
+        XCTAssertTrue(inventory.hasInfo && inventory.infoMatches && inventory.canariesPresent)
+        XCTAssertTrue(inventory.graphMatches && inventory.trailerMatches && inventory.commentsMatch)
+        XCTAssertEqual(inventory.infoObjectCount, 1)
+        XCTAssertEqual(inventory.unaccountedObjects, 1)
+
+        do {
+            _ = try await runT079CorrectiveWriter(source)
+            XCTFail("The writer must refuse at the source reachability check before writing.")
+        } catch {
+            let refusal = error as NSError
+            XCTAssertEqual(refusal.domain, "LDUPdf.Stage")
+            XCTAssertEqual(refusal.code, 5)
+            XCTAssertEqual(refusal.localizedDescription,
+                "T079 non-Info physical object is outside the retained role graph")
+        }
+    }
+
+    func testT079IndependentVerifierRejectsInfoResidueAndSecondIDDrift() throws {
+        let firstID = Data(repeating: 0xa1, count: 16)
+        let secondID = Data(repeating: 0xb2, count: 16)
+        let ids = [firstID, secondID]
+        let before = try T079StructuralTrial.inventory(T079StructuralTrial.source(ids: ids))
+        let clean = T079StructuralTrial.source(ids: ids, info: .absent)
+        let cleanInventory = try T079StructuralTrial.inventory(clean)
+        XCTAssertTrue(cleanInventory.qualifies(asRewriteOf: before))
+        retain(clean, name: "T079-verifier-clean-control")
+
+        for (label, mode) in [("resurrected-info", T079StructuralTrial.Info.referenced), ("orphan-info", .orphan)] {
+            let tampered = T079StructuralTrial.source(ids: ids, info: mode)
+            retain(tampered, name: "T079-verifier-\(label)")
+            let inventory = try T079StructuralTrial.inventory(tampered)
+            XCTAssertEqual(inventory.id, before.id)
+            XCTAssertTrue(inventory.graphMatches && inventory.trailerMatches && inventory.commentsMatch)
+            XCTAssertEqual(inventory.infoObjectCount, 1)
+            XCTAssertEqual(inventory.hasInfo, mode == .referenced)
+            XCTAssertEqual(inventory.unaccountedObjects, mode == .orphan ? 1 : 0)
+            XCTAssertFalse(inventory.qualifies(asRewriteOf: before))
+        }
+
+        var changedSecondID = secondID
+        changedSecondID[changedSecondID.startIndex] ^= 1
+        let tamperedID = T079StructuralTrial.source(ids: [firstID, changedSecondID], info: .absent)
+        retain(tamperedID, name: "T079-verifier-second-id-one-bit-drift")
+        let fingerprint = try T079StructuralTrial.inventory(tamperedID)
+        XCTAssertEqual(fingerprint.id, .array([.string(firstID), .string(changedSecondID)]))
+        XCTAssertNotEqual(fingerprint.id, before.id)
+        XCTAssertFalse(fingerprint.hasInfo || fingerprint.canariesPresent)
+        XCTAssertEqual(fingerprint.infoObjectCount, 0)
+        XCTAssertEqual(fingerprint.unaccountedObjects, 0)
+        XCTAssertTrue(fingerprint.graphMatches && fingerprint.trailerMatches && fingerprint.commentsMatch)
+        XCTAssertFalse(fingerprint.qualifies(asRewriteOf: cleanInventory))
+    }
+
+    private func runT079CorrectiveWriter(_ source: Data) async throws -> Data {
+        try await work {
+            try NativeExecutionLane.queue.sync {
+                try LDUPdfNativeStage.perturbReaderOutlineQualification(source, mode: "t079MetadataOnlyFullRewrite")
+            }
+        }
+    }
+}
+
+/// Authored classic-xref controls and a complete inventory of their five retained
+/// objects. Only object numbering and xref bookkeeping may change.
+@MainActor private enum T079StructuralTrial {
+    private static let title = "T079DetachedTitleCanary"
+    private static let producer = "T079DetachedProducerCanary"
+    private static let visibleText = "T079 retained text"
+    private static let content = "q 0.2 0.4 0.8 rg 22 20 31 12 re f Q\nBT /F1 14 Tf 0 g 20 58 Td (\(visibleText)) Tj ET"
+    private static let media = CGRect(x: 0, y: 0, width: 200, height: 100)
+    private static let crop = CGRect(x: 4, y: 6, width: 192, height: 88)
+
+    enum Info { case referenced, orphan, absent }
+
+    static func source(ids: [Data]?, info: Info = .referenced, sharedInfo: Bool = false,
+                       extraUnreferencedObject: Bool = false) -> Data {
+        let shared = sharedInfo ? " /Shared 6 0 R" : ""
+        var objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /CropBox [4 6 196 94] " +
+                "/Resources << /Font << /F1 5 0 R\(shared) >> >> /Contents 4 0 R >>",
+            "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+        ]
+        if info != .absent {
+            objects.append("<< /Title (\(title)) /Producer (\(producer)) >>")
+        }
+        if extraUnreferencedObject {
+            objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+        }
+        let size = objects.count + 1
+        var bytes = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = []
+        for (index, object) in objects.enumerated() {
+            offsets.append(bytes.count)
+            bytes.append(contentsOf: "\(index + 1) 0 obj\n\(object)\nendobj\n".utf8)
+        }
+        let start = bytes.count
+        bytes.append(contentsOf: "xref\n0 \(size)\n0000000000 65535 f \n".utf8)
+        for offset in offsets {
+            bytes.append(contentsOf: "\(String(format: "%010d", offset)) 00000 n \n".utf8)
+        }
+        let idEntry = ids.map { " /ID [\($0.map { "<\(hex($0))>" }.joined(separator: " "))]" } ?? ""
+        let infoEntry = info == .referenced ? " /Info 6 0 R" : ""
+        bytes.append(contentsOf: "trailer\n<< /Size \(size) /Root 1 0 R\(infoEntry)\(idEntry) >>\nstartxref\n\(start)\n%%EOF\n".utf8)
+        return bytes
+    }
+
+    struct Inventory {
+        let id: T035PDFValue?
+        let hasInfo: Bool
+        let infoObjectCount: Int
+        let infoMatches: Bool
+        let unaccountedObjects: Int
+        let graphMatches: Bool
+        let trailerMatches: Bool
+        let commentsMatch: Bool
+        let canariesPresent: Bool
+
+        var hasCleanRetainedGraph: Bool {
+            !hasInfo && infoObjectCount == 0 && unaccountedObjects == 0
+                && graphMatches && trailerMatches && commentsMatch && !canariesPresent
+        }
+
+        var hasValidID: Bool {
+            guard let id else { return true }
+            guard case .array(let values) = id, values.count == 2 else { return false }
+            return values.allSatisfy {
+                if case .string = $0 { return true }
+                return false
+            }
+        }
+
+        func qualifies(asRewriteOf before: Inventory) -> Bool {
+            id == before.id && hasCleanRetainedGraph
+        }
+
+        func lines(prefix: String) -> [String] {
+            let idDescription: String
+            switch id {
+            case nil: idDescription = "absent"
+            case .some(.array(let values)):
+                idDescription = "[" + values.map {
+                    if case .string(let bytes) = $0 { return T079StructuralTrial.hex(bytes) }
+                    return "<non-string>"
+                }.joined(separator: ", ") + "]"
+            default: idDescription = "present, non-array"
+            }
+            return [
+                "\(prefix) trailer ID: \(idDescription); Info key present: \(hasInfo)",
+                "\(prefix) exact authored Info dictionaries in live xref: \(infoObjectCount)",
+                "\(prefix) objects outside retained graph and trailer Info: \(unaccountedObjects)",
+                "\(prefix) retained graph, other trailer keys, and comments match: \(graphMatches), \(trailerMatches), \(commentsMatch)",
+                "\(prefix) raw metadata canary present: \(canariesPresent)"
+            ]
+        }
+    }
+
+    static func inventory(_ bytes: Data) throws -> Inventory {
+        let pdf = try T035PDFSyntax(bytes)
+        let d = pdf.key
+        let sizeValue = try XCTUnwrap(pdf.trailer[d("Size")])
+        let size = try XCTUnwrap(pdf.integer(sizeValue))
+        // T035PDFSyntax accounts for all bytes outside comments and requires a
+        // contiguous classic table. Both fixtures and this writer use gen 0.
+        guard (2...16).contains(size) else { throw OperationError(code: .verificationFailed) }
+        var objects: [T035PDFReference: T035PDFValue] = [:]
+        for number in 1..<size {
+            let ref = T035PDFReference(object: number, generation: 0)
+            objects[ref] = try pdf.object(ref)
+        }
+        let info = pdf.trailer[d("Info")]
+        let expectedInfo = dict(["Title": .string(d(title)), "Producer": .string(d(producer))])
+        let infoRef = reference(info)
+        let (graphMatches, retained) = retainedGraph(root: pdf.root, objects: objects)
+        let accounted = retained.union(infoRef.map { [$0] } ?? [])
+        return Inventory(id: pdf.trailer[d("ID")], hasInfo: info != nil,
+            infoObjectCount: objects.values.filter { $0 == expectedInfo }.count,
+            infoMatches: infoRef.flatMap { objects[$0] } == expectedInfo,
+            unaccountedObjects: Set(objects.keys).subtracting(accounted).count,
+            graphMatches: graphMatches,
+            trailerMatches: Set(pdf.trailer.keys).isSubset(of: Set(["Size", "Root", "Info", "ID"].map(d))),
+            commentsMatch: commentsMatch(bytes),
+            canariesPresent: [title, producer].contains { canary in
+                let encodings: [Data?] = [d(canary), canary.data(using: .utf16BigEndian),
+                                          canary.data(using: .utf16LittleEndian)]
+                return encodings.compactMap { $0 }.contains { bytes.range(of: $0) != nil }
+            })
+    }
+
+    private static func retainedGraph(root: T035PDFValue, objects: [T035PDFReference: T035PDFValue])
+        -> (Bool, Set<T035PDFReference>) {
+        func entries(_ ref: T035PDFReference) -> [Data: T035PDFValue]? {
+            if case .some(.dictionary(let values)) = objects[ref] { return values }
+            return nil
+        }
+        let key = { (s: String) in Data(s.utf8) }
+        guard let catalog = reference(root), let catalogEntries = entries(catalog),
+              let pages = reference(catalogEntries[key("Pages")]), let tree = entries(pages),
+              case .some(.array(let kids)) = tree[key("Kids")], kids.count == 1,
+              let page = reference(kids[0]), let fields = entries(page),
+              let stream = reference(fields[key("Contents")]),
+              case .some(.dictionary(let resources)) = fields[key("Resources")],
+              case .some(.dictionary(let fonts)) = resources[key("Font")],
+              let font = reference(fonts[key("F1")]) else { return (false, []) }
+
+        let retained: Set<T035PDFReference> = [catalog, pages, page, stream, font]
+        let expectedCatalog = dict(["Type": name("Catalog"), "Pages": .reference(pages)])
+        let expectedTree = dict(["Type": name("Pages"), "Count": .number("1"), "Kids": .array([.reference(page)])])
+        let expectedPage = dict(["Type": name("Page"), "Parent": .reference(pages),
+            "MediaBox": .array(["0", "0", "200", "100"].map(T035PDFValue.number)),
+            "CropBox": .array(["4", "6", "196", "94"].map(T035PDFValue.number)),
+            "Resources": dict(["Font": dict(["F1": .reference(font)])]), "Contents": .reference(stream)])
+        let expectedFont = dict(["Type": name("Font"), "Subtype": name("Type1"),
+            "BaseFont": name("Helvetica"), "Encoding": name("WinAnsiEncoding")])
+        let expectedStream = T035PDFValue.stream([key("Length"): .number(String(content.utf8.count))], key(content))
+        let matches = retained.count == 5
+            && objects[catalog] == expectedCatalog && objects[pages] == expectedTree
+            && objects[page] == expectedPage && objects[font] == expectedFont && objects[stream] == expectedStream
+        return (matches, retained)
+    }
+
+    private static func reference(_ value: T035PDFValue?) -> T035PDFReference? {
+        if case .some(.reference(let ref)) = value { return ref }
+        return nil
+    }
+
+    private static func dict(_ values: [String: T035PDFValue]) -> T035PDFValue {
+        .dictionary(Dictionary(uniqueKeysWithValues: values.map { (Data($0.key.utf8), $0.value) }))
+    }
+
+    private static func name(_ value: String) -> T035PDFValue { .name(Data(value.utf8)) }
+    private nonisolated static func hex(_ bytes: Data) -> String {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func commentsMatch(_ bytes: Data) -> Bool {
+        // The fixture grammar contains no percent bytes in retained objects.
+        // Allow only the PDF header, optional binary marker, and final EOF.
+        let lines = bytes.split(separator: 10, omittingEmptySubsequences: false)
+        guard lines.count > 2, lines[0] == Data("%PDF-1.4".utf8),
+              lines[lines.count - 2] == Data("%%EOF".utf8), lines.last?.isEmpty == true else { return false }
+        return lines.dropFirst().dropLast(2).enumerated().allSatisfy { index, line in
+            if index == 0, line.first == 37, line.count == 5 {
+                return line.dropFirst().allSatisfy { $0 >= 128 }
+            }
+            return !line.contains(37)
+        }
+    }
+
+    struct Readback {
+        let hasInfo: Bool
+        let hasAuthoredInfo: Bool
+        let media: CGRect
+        let crop: CGRect
+        let rotation: Int32
+        let selection: CGRect
+        let pixels: Data
+    }
+
+    static func reopen(_ bytes: Data) throws -> Readback {
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        let document = try XCTUnwrap(CGPDFDocument(provider))
+        let page = try XCTUnwrap(document.page(at: 1))
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+        let native = try XCTUnwrap(pdf.page(at: 0))
+        let selection = try XCTUnwrap(native.selection(for: NSRange(location: 0, length: visibleText.utf16.count)))
+        guard document.numberOfPages == 1, pdf.pageCount == 1, !document.isEncrypted,
+              page.getBoxRect(.mediaBox) == media, page.getBoxRect(.cropBox) == crop, page.rotationAngle == 0,
+              native.string?.trimmingCharacters(in: .newlines) == visibleText,
+              selection.string == visibleText, !selection.bounds(for: native).isEmpty else {
+            throw OperationError(code: .verificationFailed)
+        }
+        let info = document.info
+        let infoMatches = info.map { dictionary in
+            [("Title", title), ("Producer", producer)].allSatisfy { key, expected in
+                var value: CGPDFStringRef?
+                return CGPDFDictionaryGetString(dictionary, key, &value)
+                    && value.flatMap { CGPDFStringCopyTextString($0) }.map { $0 as String } == expected
+            }
+        } ?? false
+        let pixels = try E2PlatformPDF.raster { $0.drawPDFPage(page) }
+        let blank = try E2PlatformPDF.raster { _ in }
+        guard pixels != blank else { throw OperationError(code: .verificationFailed) }
+        return Readback(hasInfo: info != nil, hasAuthoredInfo: infoMatches,
+            media: page.getBoxRect(.mediaBox), crop: page.getBoxRect(.cropBox), rotation: page.rotationAngle,
+            selection: selection.bounds(for: native), pixels: pixels)
+    }
+}
+
+extension PlatformQualificationTests {
+    func testT079AuthoredIDsPublishThroughSignedWorker() async throws {
+        let ids = [Data(repeating: 0xa1, count: 16), Data(repeating: 0xb2, count: 16)]
+        let bytes = T079StructuralTrial.source(ids: ids)
+        let root = try physicalTestTemporaryDirectory()
+            .appendingPathComponent("T079-authored-id-hosted-" + UUID().uuidString, isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var canRemove = true
+        defer { if canRemove { try? files.removeItem(at: root) } }
+        let source = root.appendingPathComponent("source.pdf")
+        let output = root.appendingPathComponent("sanitized.pdf")
+        let workspace = root.appendingPathComponent("private", isDirectory: true)
+        try bytes.write(to: source, options: .withoutOverwriting)
+        let reader = try ReaderDocumentService(store: SessionStore(rootURL: workspace),
+            workspaceURL: workspace, client: DocumentWorkerClient())
+        canRemove = false
+        do {
+            let session = try await reader.open(.init(id: UUID(), selectedURL: source, role: .sourceRead))
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let operation = OperationRequest(operationID: UUID(), sessionID: session.sessionID, expectedRevisionID: revision,
+                command: .sanitize(.init(revisionID: revision, classes: [.metadata],
+                    consent: .init(revisionID: revision, classes: [.metadata], acknowledgesIrreversibility: true))),
+                idempotencyKey: UUID())
+            let result = try await reader.sanitizeAndSaveCopy(operation,
+                destination: .init(id: UUID(), selectedURL: output, role: .outputWrite))
+            let published = try Data(contentsOf: output)
+            try MetadataSanitizationReadback.compare(source: bytes, candidate: published)
+            let inventory = try T079StructuralTrial.inventory(published)
+            XCTAssertEqual(inventory.id, .array(ids.map { .string($0) }))
+            XCTAssertTrue(inventory.hasCleanRetainedGraph)
+            XCTAssertEqual(result.receipt.outputSHA256, E2PlatformPDF.hash(published))
+            XCTAssertEqual(result.scope.operationID, operation.operationID)
+            XCTAssertEqual(try Data(contentsOf: source), bytes)
+            let current = try await reader.snapshot(session: session.sessionID)
+            XCTAssertEqual(current, session)
+        } catch {
+            do {
+                try await reader.finish()
+                canRemove = true
+            } catch {
+                XCTFail("Authored ID fixture teardown failed: \(error)")
+            }
+            throw error
+        }
+        try await reader.finish()
+        canRemove = true
+    }
+
+    func testT079ProductionReadbackAcceptsBothQualifiedWriterOutputs() async throws {
+        let ids = [Data(repeating: 0xa1, count: 16), Data(repeating: 0xb2, count: 16)]
+        let cases: [[Data]?] = [nil, ids]
+        for originalIDs in cases {
+            let source = T079StructuralTrial.source(ids: originalIDs)
+            let evidence = try await runT079CorrectiveWriter(source)
+            let plist = try PropertyListSerialization.propertyList(from: evidence, options: [], format: nil)
+            let candidate = try XCTUnwrap((plist as? [String: Any])?["candidate"] as? Data)
+            XCTAssertNoThrow(try MetadataSanitizationReadback.compare(source: source, candidate: candidate))
+        }
+    }
+
+    func testT079ProductionReadbackRejectsResidueIDDriftHistoryAndRetainedChanges() throws {
+        let ids = [Data(repeating: 0xa1, count: 16), Data(repeating: 0xb2, count: 16)]
+        let source = T079StructuralTrial.source(ids: ids)
+        let candidate = T079StructuralTrial.source(ids: ids, info: .absent)
+        XCTAssertNoThrow(try MetadataSanitizationReadback.compare(source: source, candidate: candidate))
+        XCTAssertNoThrow(try MetadataSanitizationReadback.compare(
+            source: T079StructuralTrial.source(ids: nil), candidate: T079StructuralTrial.source(ids: nil, info: .absent)))
+        var changedSecond = ids[1]
+        changedSecond[0] ^= 1
+        var streamChange = candidate
+        let color = try XCTUnwrap(streamChange.range(of: Data("0.2 0.4 0.8 rg".utf8)))
+        streamChange[color.lowerBound + 2] = 0x33
+        let replacedKey = try XCTUnwrap(candidate.range(of: Data("/CropBox".utf8)))
+        var unknownCarrier = candidate
+        unknownCarrier.replaceSubrange(replacedKey, with: Data("/Unknown".utf8))
+        let residue = [
+            T079StructuralTrial.source(ids: ids),
+            T079StructuralTrial.source(ids: ids, info: .orphan),
+            T079StructuralTrial.source(ids: ids, info: .absent, extraUnreferencedObject: true),
+            T079StructuralTrial.source(ids: Array(ids.reversed()), info: .absent),
+            T079StructuralTrial.source(ids: [ids[0], changedSecond], info: .absent),
+            T079StructuralTrial.source(ids: nil, info: .absent),
+            candidate + source,
+            streamChange,
+            unknownCarrier
+        ]
+        for (index, output) in residue.enumerated() {
+            XCTAssertThrowsError(try MetadataSanitizationReadback.compare(source: source, candidate: output),
+                                 "T079 tamper control \(index) was admitted.")
+        }
+    }
+}
+#endif

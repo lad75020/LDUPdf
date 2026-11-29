@@ -145,6 +145,17 @@ import Foundation
         return reply
     }
 
+    func executeMetadataSanitization(_ request: FoundationStageRequest, source: FileHandle, stage: FileHandle,
+                                     retireAfterRecovery: @escaping ProtectionApplyCleanup) async throws -> FoundationStageReply {
+        try request.validateMetadataSanitization()
+        let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: [source],
+            stages: [stage], qualification: false, foundation: request, protectionApplyCleanup: retireAfterRecovery)
+        let reply = try FoundationStageReply.decode(response, for: request)
+        guard foundationDrained else { throw OperationError(code: .recoveryRequired) }
+        try Task.checkCancellation()
+        return reply
+    }
+
     private func foundationBytes(_ request: FoundationStageRequest) throws -> Data {
         #if DEBUG
         if request.redaction != nil { return try FoundationRedactionWire.bounded(request) }

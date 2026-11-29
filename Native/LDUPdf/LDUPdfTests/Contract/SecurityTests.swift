@@ -1270,3 +1270,116 @@ nonisolated struct RasterRedactionWireTests {
         }
     }
 }
+
+@Suite("T079 metadata-only stage wire admission")
+nonisolated struct MetadataSanitizationWireTests {
+    @Test func dedicatedPhaseRefusesGenericTransportAndSidebands() throws {
+        let request = Self.request()
+        let bytes = try JSONEncoder().encode(request)
+        #expect(try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes) == request)
+        #expect(throws: OperationError(code: .unsupportedContent)) { try request.validateForExecution() }
+        #expect(throws: OperationError(code: .unsupportedContent)) {
+            try WorkerTransportCodec.decodeRequest(JSONEncoder().encode(request.transport))
+        }
+        let encoded = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        for (key, value) in [("t101OCRReaderPass", false as Any), ("consent", NSNull()), ("phase", "roundTrip")] {
+            var bad = encoded
+            bad[key] = value
+            #expect(throws: OperationError(code: .unsupportedContent)) {
+                try WorkerTransportCodec.decode(FoundationStageRequest.self, JSONSerialization.data(withJSONObject: bad))
+            }
+        }
+        let unsupported = Self.request(classes: [.metadata, .hiddenText])
+        #expect(throws: OperationError(code: .unsupportedContent)) { try unsupported.validateMetadataSanitization() }
+        let mismatch = Self.request(consentClasses: [.hiddenText])
+        #expect(throws: OperationError(code: .fidelityRequiresReview)) { try mismatch.validateMetadataSanitization() }
+    }
+
+    @Test func scopeCannotMoveAcrossStageHashIdentityRevisionOrPhase() throws {
+        let request = Self.request()
+        let operation = request.transport.operation
+        let source = try #require(request.transport.sources.first)
+        let receipt = WorkerStageReceipt(contentHash: String(repeating: "b", count: 64), byteCount: 100)
+        let rights = PermissionSnapshot(encrypted: false, locked: false, authenticatedRole: .owner,
+            canCopy: true, canEdit: true, canAnnotate: true, canFill: true, canSign: true, canPrint: true)
+        let inspection = FoundationStageInspection(source: source, permissions: rights, securityRevision: -1,
+            authoredPermissions: 0, signatureCount: 0, certificationPermissions: [], pageCount: 1)
+        let cleanup = FoundationStageCleanup(operationID: operation.operationID, stageID: request.transport.stage.stageID,
+            received: 2, closed: 2)
+        var reply = FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: source.revision, stageID: request.transport.stage.stageID, inspection: inspection,
+            stage: receipt, error: nil, cleanup: cleanup)
+        #expect(throws: OperationError(code: .verificationFailed)) { try reply.validate(for: request) }
+        reply.metadataSanitization = .init(request: request, receipt: receipt)
+        let bytes = try JSONEncoder().encode(reply)
+        #expect(try FoundationStageReply.decode(bytes, for: request) == reply)
+
+        let encoded = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let binding = try #require(encoded["metadataSanitization"] as? [String: Any])
+        for (container, key, value) in [
+            ("receipt", "contentHash", String(repeating: "c", count: 64)),
+            ("descriptor", "resourceIdentifier", Data(repeating: 7, count: 16).base64EncodedString()),
+            ("descriptor", "stageID", UUID().uuidString),
+            ("scope", "operationID", UUID().uuidString)
+        ] {
+            var badReply = encoded
+            var badBinding = binding
+            var fields = try #require(binding[container] as? [String: Any])
+            fields[key] = value
+            badBinding[container] = fields
+            badReply["metadataSanitization"] = badBinding
+            #expect(throws: OperationError(code: .verificationFailed)) {
+                try FoundationStageReply.decode(JSONSerialization.data(withJSONObject: badReply), for: request)
+            }
+        }
+        var badReply = encoded
+        var badBinding = binding
+        var scope = try #require(binding["scope"] as? [String: Any])
+        var revision = try #require(scope["baseRevision"] as? [String: Any])
+        revision["contentHash"] = String(repeating: "d", count: 64)
+        scope["baseRevision"] = revision
+        badBinding["scope"] = scope
+        badReply["metadataSanitization"] = badBinding
+        #expect(throws: OperationError(code: .verificationFailed)) {
+            try FoundationStageReply.decode(JSONSerialization.data(withJSONObject: badReply), for: request)
+        }
+        let describe = OperationRequest(operationID: operation.operationID, sessionID: operation.sessionID,
+            expectedRevisionID: operation.expectedRevisionID, command: .foundationRoundTrip(regenerating:
+                OrderedPageRange(pageIDs: request.manifest.pageIDs)), idempotencyKey: operation.idempotencyKey)
+        let other = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: describe,
+            sources: [source], stage: request.transport.stage), manifest: request.manifest, phase: .inspect)
+        var unrelated = FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: source.revision, stageID: request.transport.stage.stageID, inspection: inspection,
+            stage: nil, error: nil, cleanup: .init(operationID: operation.operationID,
+                stageID: request.transport.stage.stageID, received: 1, closed: 1))
+        unrelated.metadataSanitization = reply.metadataSanitization
+        #expect(throws: OperationError(code: .verificationFailed)) { try unrelated.validate(for: other) }
+        let signed = PermissionInspection(source: source, permissions: rights, certificateSignatures: .present)
+        #expect(throws: OperationError(code: .fidelityRequiresReview)) {
+            try PermissionAuthorizer.authorizeMetadataSanitization(request: operation, source: source, inspection: signed)
+        }
+        let unknown = PermissionInspection(source: source, permissions: rights, certificateSignatures: .unknown)
+        #expect(throws: OperationError(code: .verificationFailed)) {
+            try PermissionAuthorizer.authorizeMetadataSanitization(request: operation, source: source, inspection: unknown)
+        }
+    }
+
+    private static func request(classes: [SanitizationDataClass] = [.metadata],
+                                consentClasses: [SanitizationDataClass]? = nil) -> FoundationStageRequest {
+        let session = SessionID(rawValue: UUID())
+        let revision = RevisionBinding(revisionID: RevisionID(rawValue: UUID()), contentHash: String(repeating: "a", count: 64))
+        let consent = SanitizationConsent(revisionID: revision.revisionID,
+            classes: consentClasses ?? classes, acknowledgesIrreversibility: true)
+        let operation = OperationRequest(operationID: UUID(), sessionID: session, expectedRevisionID: revision.revisionID,
+            command: .sanitize(.init(revisionID: revision.revisionID, classes: classes, consent: consent)),
+            idempotencyKey: UUID())
+        let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: session, revision: revision,
+            identity: SourceIdentity(resourceIdentifier: Data(repeating: 1, count: 16), contentHash: revision.contentHash),
+            byteCount: 120)
+        let descriptor = WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: Data(repeating: 2, count: 16),
+            byteLimit: FoundationMetadataResult.byteLimit)
+        return FoundationStageRequest(transport: WorkerTransportRequest(schemaVersion: 1, operation: operation,
+            sources: [source], stage: descriptor), manifest: PageManifest(pageIDs: [.init(rawValue: UUID())]),
+            phase: .metadataSanitization)
+    }
+}
