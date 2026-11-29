@@ -26,6 +26,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case pages(PagesHostResult), comparison(CompareResult)
         case conversion(ConversionResult), created(CreateResult), ocr(OCRResult)
         case t101Export(ConversionCoordinator.Progress), t101Capabilities(OCRCoordinator.Capabilities), t101OCR(OCRCoordinator.Progress)
+        case compressionPreview(CompressionCoordinator.Prepared)
     }
     nonisolated enum Input: Sendable {
         case open(FileAccessSelection, EphemeralPDFCredential?), query, bookmarks, bookmark
@@ -40,6 +41,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case move(MultiDocumentMoveRequest)
         case pages(FileAccessSelection?), comparison
         case t101Export(ConversionCoordinator.Input), t101Capabilities, t101OCR(OCRCoordinator.Input)
+        case compressionPreview(CompressionSettings)
     }
     nonisolated struct ProtectionApplyInput: Sendable {
         let request: OperationRequest
@@ -541,7 +543,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case .move:
             return try await scheduler.takeEphemeralMoveValue(for: request).get()
         case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .protectionApply, .rasterRedaction, .metadataSanitization, .review, .reviewRead,
-             .t101Export, .t101Capabilities, .t101OCR:
+             .t101Export, .t101Capabilities, .t101OCR, .compressionPreview:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
             return try await scheduler.takeEphemeralReaderValue(for: request.operationID).get()
@@ -606,6 +608,8 @@ nonisolated struct ReaderMoveReservation: Sendable {
             case .t101Export(let input): result = .t101Export(try await executeT101Export(request, input: input, reporter: reporter))
             case .t101Capabilities: result = .t101Capabilities(try await executeT101Capabilities(request, reporter: reporter))
             case .t101OCR(let input): result = .t101OCR(try await executeT101OCR(request, input: input, reporter: reporter))
+            case .compressionPreview(let settings):
+                result = .compressionPreview(try await prepareCompression(request, settings: settings, reporter: reporter))
             case .editor(let input): result = .editor(try await executeEditor(request, input: input, reporter: reporter))
             case .forms(let action): result = .forms(try await executeForms(request, action: action, reporter: reporter))
             case .protectionApply(let apply):
@@ -1283,7 +1287,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
         }
     }
 
-    private static func retireProtectionApplyResources(source: FileHandle, stage: ReaderRevisionIO.Stage?) async -> Bool {
+    static func retireProtectionApplyResources(source: FileHandle, stage: ReaderRevisionIO.Stage?) async -> Bool {
         await Task.detached {
             let sourceClosed = (try? source.close()) != nil
             let stageCleaned = stage.map { ReaderRevisionIO.cleanup($0) } ?? true

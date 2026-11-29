@@ -96,15 +96,20 @@ import Foundation
     }
 
     func execute(_ request: FoundationStageRequest, credential: EphemeralPDFCredential?,
-                 sources: [FileHandle], stages: [FileHandle], ocrProgress: OCRCoordinator.Report? = nil) async throws -> FoundationStageReply {
+                 sources: [FileHandle], stages: [FileHandle], compressionCleanup: ProtectionApplyCleanup? = nil,
+                 ocrProgress: OCRCoordinator.Report? = nil) async throws -> FoundationStageReply {
         try request.validateForWorkerExecution(hasCredential: credential != nil)
+        guard compressionCleanup == nil || request.phase == .compression else { throw OperationError(code: .unsupportedContent) }
         let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: sources,
             stages: stages, qualification: false, foundation: request, credentialBytes: credential?.withBytes { $0 },
-            ocrProgress: ocrProgress)
+            ocrProgress: ocrProgress, protectionApplyCleanup: compressionCleanup)
         let reply = try FoundationStageReply.decode(response, for: request)
         // Transfer has drained. Check the caller's cancellation here rather than
         // relying on the asynchronous cancellation notification during cleanup.
-        if request.phase == .formSigningPreparation, reply.error == nil, Task.isCancelled {
+        if request.phase == .compression {
+            guard foundationDrained else { throw OperationError(code: .recoveryRequired) }
+            try Task.checkCancellation()
+        } else if request.phase == .formSigningPreparation, reply.error == nil, Task.isCancelled {
             throw OperationError(code: .cancelled)
         }
         return reply

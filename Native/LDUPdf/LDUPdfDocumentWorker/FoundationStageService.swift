@@ -24,7 +24,10 @@ nonisolated final class FoundationStageService: Sendable {
         let request: FoundationStageRequest
         do {
             request = try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes)
-            if request.phase == .formSigningPreparation {
+            if request.phase == .compression {
+                try request.validateForWorkerExecution(hasCredential: credential != nil)
+                guard sources.count == 1, stages.count == 1 else { throw OperationError(code: .verificationFailed) }
+            } else if request.phase == .formSigningPreparation {
                 try request.validateForWorkerExecution(hasCredential: credential != nil)
                 guard sources.count == 1, stages.isEmpty else { throw OperationError(code: .verificationFailed) }
             } else if request.phase == .protection {
@@ -133,6 +136,7 @@ nonisolated final class FoundationStageService: Sendable {
 private nonisolated struct FoundationStageProduct {
     let bytes: Data?
     let inspection: FoundationStageInspection?
+    var compressionPreview: CompressionPreview? = nil
     var pdfCreation: PDFCreationStageResult? = nil
     var conversion: T101StageResult? = nil
     var redactionManifest: SanitizedRasterManifest? = nil
@@ -315,6 +319,26 @@ private nonisolated final class FoundationStageJob: Sendable {
             }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if request.phase == .compression {
+                    guard case .compress(let compression) = request.transport.operation.command else {
+                        throw OperationError(code: .unsupportedContent)
+                    }
+                    #if DEBUG
+                    probe?.enteredNative()
+                    defer { probe?.balancedNative() }
+                    #endif
+                    try safePoint()
+                    let bytes = capturedInputs[0]
+                    let source = request.transport.sources[0]
+                    let inspection = try PDFEngine.inspect(bytes, request: request, credential: nil)
+                    try PermissionAuthorizer.authorizeCompression(request: request.transport.operation,
+                        source: source, inspection: inspection.policy)
+                    let made = try CompressionService.execute(bytes, request: compression, revision: source.revision,
+                        byteLimit: request.transport.stage.byteLimit, safePoint: safePoint)
+                    var product = FoundationStageProduct(bytes: made.bytes, inspection: inspection)
+                    product.compressionPreview = made.preview
+                    return product
+                }
                 if let applyRestrictions {
                     let (output, inspection) = try ProtectionService.apply(capturedInputs[0], request: request,
                         restrictions: applyRestrictions, credential: credential, safePoint: safePoint)
@@ -846,6 +870,12 @@ private nonisolated final class FoundationStageJob: Sendable {
             #if DEBUG
             if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
             #endif
+            if request.phase == .compression {
+                guard let preview = product.compressionPreview, let inspection = product.inspection, let receipt else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                try preview.validate(for: request, inspection: inspection, receipt: receipt)
+            }
             let metadataResult: FoundationMetadataResult?
             if request.phase == .metadataSanitization {
                 guard let receipt, let output = product.bytes, receipt.byteCount == output.count,
@@ -1076,6 +1106,7 @@ private nonisolated final class FoundationStageJob: Sendable {
         #endif
         if clean, finalError == nil {
             result.metadataSanitization = metadataResult
+            result.compressionPreview = product?.compressionPreview
             result.redactionManifest = product?.redactionManifest
             result.redactionEvidence = product?.redactionEvidence
             result.reviewComments = product?.reviewComments

@@ -121,6 +121,25 @@ nonisolated enum PermissionAuthorizer {
         request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
     ) throws(OperationError) {
         try request.requireMetadataSanitization()
+        try authorizeUnsignedCopyEdit(request: request, source: source, inspection: inspection)
+    }
+
+    static func authorizeCompression(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
+        guard case .compress(let compression) = request.command else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try request.validate()
+        guard compression.revisionID == source.revision.revisionID else {
+            throw OperationError(code: .revisionConflict)
+        }
+        try authorizeUnsignedCopyEdit(request: request, source: source, inspection: inspection)
+    }
+
+    private static func authorizeUnsignedCopyEdit(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
         try requireBoundInspection(request: request, source: source, inspection: inspection)
         guard !inspection.permissions.encrypted, !inspection.permissions.locked else {
             throw OperationError(code: .unsupportedContent)

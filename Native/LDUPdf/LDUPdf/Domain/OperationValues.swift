@@ -444,6 +444,27 @@ nonisolated enum WorkerTransportCodec {
                                        requiresWritableStage: !forSigningPreparationModel)
     }
 
+    static func validateCompression(_ request: WorkerTransportRequest) throws {
+        try FoundationValueAdmission.version(request.schemaVersion, current: 1)
+        try request.operation.validate()
+        guard case .compress(let compression) = request.operation.command,
+              request.operation.additionalSources == nil, request.operation.consentReceipt == nil,
+              request.operation.outputIntent == nil, request.sources.count == 1 else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try validateDescriptorBindings(request, allowsPDFCreation: false, requiresWritableStage: true)
+        let source = request.sources[0]
+        guard compression.revisionID == source.revision.revisionID else {
+            throw OperationError(code: .revisionConflict)
+        }
+        guard source.byteCount <= Int64(CompressionPreview.maximumPDFBytes) else {
+            throw OperationError(code: .resourceLimit)
+        }
+        guard source.identity.resourceIdentifier != request.stage.resourceIdentifier else {
+            throw OperationError(code: .nameCollision)
+        }
+    }
+
     fileprivate static func validateDescriptorBindings(_ request: WorkerTransportRequest, allowsPDFCreation: Bool,
                                                         requiresWritableStage: Bool) throws {
         let bindings = [OperationSourceBinding(sessionID: request.operation.sessionID,
@@ -532,6 +553,10 @@ extension WorkerTransportRequest {
 
 // Model-only admission. The generic transport decoder and validator keep their execution gates.
 nonisolated extension FoundationStageRequest {
+    static func decodeCompressionTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
+        try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
+    }
+
     static func decodeMetadataSanitizationTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
         try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
     }

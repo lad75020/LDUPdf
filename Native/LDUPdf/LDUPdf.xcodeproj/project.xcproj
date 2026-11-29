@@ -106,6 +106,7 @@
         {
           "target": "LDUPdf",
           "inclusions": [
+            "EngineAdapter/CompressionPreview.swift",
             "EngineAdapter/ImageEditingSupport/ImageEditingObservation.swift",
             "EngineAdapter/ImageEditingSupport/ImageEditingRaster.swift",
             "EngineAdapter/ImageEditingSupport/ImageEditingVerifier.swift",
@@ -140,6 +141,10 @@
             "Conversion/Text/TextAdapter.swift",
             "Conversion/Text/TextImport.swift",
             "Conversion/Text/TextXML.swift",
+            "EngineAdapter/CompressionDocument.swift",
+            "EngineAdapter/CompressionImage.swift",
+            "EngineAdapter/CompressionService.swift",
+            "EngineAdapter/CompressionVerifier.swift",
             "EngineAdapter/PageTransformVerifier.swift",
             "OCR/OCRCompositor.swift",
             "OCR/VisionOCRService.swift",
