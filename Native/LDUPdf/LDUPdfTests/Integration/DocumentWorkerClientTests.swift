@@ -1,12 +1,13 @@
 #if DEBUG
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import PDFKit
 import XCTest
 @testable import LDUPdf
 
-/// Signed, embedded-service tests. No anonymous listener, fake proxy, private
-/// document, network probe or final-output publisher is used. Parent executes qualification.
+/// Signed, embedded-service tests using synthetic documents. Parent executes qualification.
 @MainActor final class DocumentWorkerClientTests: XCTestCase {
     // Each independent scenario starts/ends with an explicit user-recovery
     // action through the real signed service. Never reset private client state.
@@ -179,6 +180,613 @@ import XCTest
         XCTAssertNil(reply.stage)
         XCTAssertEqual(try f.stageBytes(), Data())
         try f.assertUnpublished()
+    }
+
+    func testT077SignedReaderOpenSnapshotsExactAuthoredInfoFixture() async throws {
+        let root = try physicalTestTemporaryDirectory()
+            .appendingPathComponent("T077-reader-open-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let workspace = root.appendingPathComponent("private", isDirectory: true)
+        let client = DocumentWorkerClient()
+        let reader = try ReaderDocumentService(store: SessionStore(rootURL: workspace),
+            workspaceURL: workspace, client: client)
+        let sourceURL = root.appendingPathComponent("e2-authored-info.pdf")
+        let input = t077AuthoredInfoControlPDF()
+        do {
+            try input.write(to: sourceURL, options: .withoutOverwriting)
+            let before = try client.qualificationSnapshot()
+            let session = try await reader.open(.init(id: UUID(), selectedURL: sourceURL, role: .sourceRead))
+            let afterOpen = try client.qualificationSnapshot()
+            XCTAssertEqual(afterOpen.submittedJobs, before.submittedJobs + 1)
+            XCTAssertEqual(afterOpen.terminalResumptions, before.terminalResumptions + 1)
+            XCTAssertTrue(client.foundationDrained)
+            XCTAssertEqual(session.lockState, .unlocked)
+            XCTAssertFalse(session.permissionSnapshot.encrypted)
+            try session.permissionSnapshot.authorize(.edit)
+
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            XCTAssertEqual(session.importedRevisionID, revision)
+            let committed = try XCTUnwrap(session.revisions.first { $0.revisionID == revision })
+            XCTAssertEqual(committed.verificationState, .verified)
+            XCTAssertEqual(committed.byteCount, Int64(input.count))
+            XCTAssertEqual(committed.contentHash, T012Fixture.hash(input))
+            XCTAssertEqual(committed.pageManifest.pageIDs.count, 2)
+            let presentation = try await reader.presentationSnapshot(session: session.sessionID, revision: revision)
+            XCTAssertEqual(presentation.sessionID, session.sessionID)
+            XCTAssertEqual(presentation.revisionID, revision)
+            XCTAssertEqual(presentation.pageManifest, committed.pageManifest)
+            XCTAssertEqual(presentation.contentHash, committed.contentHash)
+            XCTAssertEqual(presentation.readOnlyData, input)
+            let after = try await reader.snapshot(session: session.sessionID)
+            XCTAssertEqual(after, session)
+            XCTAssertEqual(try Data(contentsOf: sourceURL), input)
+        } catch {
+            if (try? await reader.finish()) != nil { try? FileManager.default.removeItem(at: root) }
+            throw error
+        }
+        try await reader.finish()
+        try FileManager.default.removeItem(at: root)
+    }
+
+    // Hosted Apply qualification through the real Reader reservation and new-copy publisher.
+    func testT077HostedApplyPublishesOnlyTheExactVerifiedNewCopy() async throws {
+        try await withT077HostedSource(t077AuthoredInfoControlPDF()) { reader, session, sourceURL, input in
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let binding = RevisionBinding(revisionID: revision, contentHash: T012Fixture.hash(input))
+            let user = "t077-test-user"
+            let owner = "t077-test-owner"
+            let destination = sourceURL.deletingLastPathComponent().appendingPathComponent("protected.pdf")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            let before = try reader.client.qualificationSnapshot()
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(
+                    t077HostedApplyRequest(session: session, revision: RevisionID(rawValue: UUID())),
+                    user: EphemeralPDFCredential(password: user), owner: EphemeralPDFCredential(password: owner),
+                    destination: .init(id: UUID(), selectedOutputURL: destination))
+                XCTFail("A stale revision must refuse publication")
+            } catch let failure as OperationError {
+                XCTAssertEqual(failure.code, .revisionConflict)
+            }
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, before.submittedJobs)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            let request = t077HostedApplyRequest(session: session, revision: revision)
+            var nativeReply: FoundationStageReply?
+            reader.client.alterNextFoundationReplyForQualification { data in
+                nativeReply = try WorkerTransportCodec.decode(FoundationStageReply.self, data)
+                return data
+            }
+            let published = try await reader.applyProtectionAndSaveCopy(request,
+                user: EphemeralPDFCredential(password: user), owner: EphemeralPDFCredential(password: owner),
+                destination: .init(id: UUID(), selectedOutputURL: destination))
+            let reply = try XCTUnwrap(nativeReply)
+            let stage = try XCTUnwrap(reply.stage)
+            XCTAssertNil(reply.error)
+            XCTAssertEqual(reply.operationID, request.operationID)
+            XCTAssertEqual(reply.sessionID, session.sessionID)
+            XCTAssertEqual(reply.revision, binding)
+            XCTAssertEqual(reply.cleanup, .init(operationID: request.operationID, stageID: reply.stageID,
+                received: 2, closed: 2))
+            XCTAssertTrue(reader.client.foundationDrained)
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, before.submittedJobs + 1)
+
+            let bytes = try Data(contentsOf: destination)
+            XCTAssertEqual(published.transactionID, request.operationID)
+            XCTAssertEqual(published.outputSHA256, stage.contentHash)
+            XCTAssertEqual(published.byteCount, stage.byteCount)
+            XCTAssertEqual(T012Fixture.hash(bytes), stage.contentHash)
+            XCTAssertEqual(Int64(bytes.count), stage.byteCount)
+            XCTAssertNil(published.backupURL)
+            XCTAssertNil(published.cleanupWarning)
+            XCTAssertNotEqual(bytes, input)
+            try assertT077Protection(bytes, user: user, owner: owner, pageCount: 2)
+            let reopened = try XCTUnwrap(PDFDocument(data: bytes))
+            XCTAssertTrue(reopened.unlock(withPassword: owner))
+            let attributes = try XCTUnwrap(reopened.documentAttributes)
+            XCTAssertEqual(attributes[PDFDocumentAttribute.titleAttribute] as? String, "E2 platform synthetic")
+            XCTAssertEqual(attributes[PDFDocumentAttribute.authorAttribute] as? String, "Fixture generator")
+            try await assertT077HostedBase(reader, session: session, sourceURL: sourceURL, input: input)
+
+            let alias = destination.deletingLastPathComponent().appendingPathComponent("source-alias.pdf")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: sourceURL)
+            for occupied in [destination, sourceURL, alias] {
+                do {
+                    _ = try await reader.applyProtectionAndSaveCopy(
+                        t077HostedApplyRequest(session: session, revision: revision),
+                        user: EphemeralPDFCredential(password: user), owner: EphemeralPDFCredential(password: owner),
+                        destination: .init(id: UUID(), selectedOutputURL: occupied))
+                    XCTFail("An existing selected name must be refused")
+                } catch let failure as OperationError {
+                    XCTAssertEqual(failure.code, .nameCollision)
+                }
+                XCTAssertEqual(try Data(contentsOf: destination), bytes)
+                try await assertT077HostedBase(reader, session: session, sourceURL: sourceURL, input: input)
+            }
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alias.path), sourceURL.path)
+        }
+    }
+
+    func testT077HostedApplySurfacesNoInfoFidelityRefusal() async throws {
+        try await withT077HostedSource(E1SyntheticPDF.make()) { reader, session, sourceURL, input in
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let destination = sourceURL.deletingLastPathComponent().appendingPathComponent("refused.pdf")
+            let request = t077HostedApplyRequest(session: session, revision: revision)
+            var nativeReply: FoundationStageReply?
+            reader.client.alterNextFoundationReplyForQualification { data in
+                nativeReply = try WorkerTransportCodec.decode(FoundationStageReply.self, data)
+                return data
+            }
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(request,
+                    user: EphemeralPDFCredential(password: "t077-test-user"),
+                    owner: EphemeralPDFCredential(password: "t077-test-owner"),
+                    destination: .init(id: UUID(), selectedOutputURL: destination))
+                XCTFail("The no-Info fixture must refuse publication")
+            } catch let failure as OperationError {
+                XCTAssertEqual(failure.code, .fidelityRequiresReview)
+            }
+            let reply = try XCTUnwrap(nativeReply)
+            XCTAssertEqual(reply.operationID, request.operationID)
+            XCTAssertEqual(reply.error?.code, .fidelityRequiresReview)
+            XCTAssertNil(reply.stage)
+            XCTAssertEqual(reply.cleanup, .init(operationID: request.operationID, stageID: reply.stageID,
+                received: 2, closed: 2))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertTrue(reader.client.foundationDrained)
+            try await assertT077HostedBase(reader, session: session, sourceURL: sourceURL, input: input)
+        }
+    }
+
+    func testT077HostedApplyCancellationRespectsPublicationBoundary() async throws {
+        let observer = T077PublicationCancellation()
+        try await withT077HostedSource(t077AuthoredInfoControlPDF(), observer: observer) { reader, session, sourceURL, input in
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let user = try EphemeralPDFCredential(password: "t077-test-user")
+            let owner = try EphemeralPDFCredential(password: "t077-test-owner")
+            let parent = sourceURL.deletingLastPathComponent()
+            let request = t077HostedApplyRequest(session: session, revision: revision)
+            let before = parent.appendingPathComponent("cancelled.pdf")
+            await observer.arm(.beforeAtomicPublish, operationID: request.operationID, reader: reader)
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(request, user: user, owner: owner,
+                    destination: .init(id: UUID(), selectedOutputURL: before))
+                XCTFail("Cancellation before publication must refuse the copy")
+            } catch let failure as OperationError {
+                XCTAssertEqual(failure.code, .cancelled)
+            }
+            let beforeReached = await observer.didCancel
+            XCTAssertTrue(beforeReached)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: before.path))
+            try await assertT077HostedBase(reader, session: session, sourceURL: sourceURL, input: input)
+
+            let fresh = t077HostedApplyRequest(session: session, revision: revision)
+            let after = parent.appendingPathComponent("durable.pdf")
+            await observer.arm(.afterAtomicPublishBeforeReceipt, operationID: fresh.operationID, reader: reader)
+            let receipt = try await reader.applyProtectionAndSaveCopy(fresh, user: user, owner: owner,
+                destination: .init(id: UUID(), selectedOutputURL: after))
+            let afterReached = await observer.didCancel
+            XCTAssertTrue(afterReached)
+            let bytes = try Data(contentsOf: after)
+            XCTAssertEqual(receipt.transactionID, fresh.operationID)
+            XCTAssertEqual(receipt.outputSHA256, T012Fixture.hash(bytes))
+            XCTAssertEqual(receipt.byteCount, Int64(bytes.count))
+            try assertT077Protection(bytes, user: "t077-test-user", owner: "t077-test-owner", pageCount: 2)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: before.path))
+            try await assertT077HostedBase(reader, session: session, sourceURL: sourceURL, input: input)
+        }
+    }
+
+    func testT077HostedApplyRefusesReplacedDestinationDirectory() async throws {
+        let observer = T077DestinationDirectoryReplacement()
+        try await withT077HostedSource(t077AuthoredInfoControlPDF(), observer: observer) { reader, session, sourceURL, input in
+            let files = FileManager.default
+            let root = sourceURL.deletingLastPathComponent()
+            let selected = root.appendingPathComponent("selected", isDirectory: true)
+            let moved = root.appendingPathComponent("moved", isDirectory: true)
+            let replacement = root.appendingPathComponent("replacement", isDirectory: true)
+            let marker = "marker.txt"
+            let selectedMarker = Data("selected fixture".utf8)
+            let replacementMarker = Data("replacement fixture".utf8)
+            for (directory, bytes) in [(selected, selectedMarker), (replacement, replacementMarker)] {
+                try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                    attributes: [.posixPermissions: 0o700])
+                try bytes.write(to: directory.appendingPathComponent(marker), options: .withoutOverwriting)
+            }
+            let workspaceBefore = try files.contentsOfDirectory(atPath: reader.workspaceURL.path).sorted()
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let request = t077HostedApplyRequest(session: session, revision: revision)
+            let user = try EphemeralPDFCredential(password: "t077-test-user")
+            let owner = try EphemeralPDFCredential(password: "t077-test-owner")
+            let destination = selected.appendingPathComponent("protected.pdf")
+            await observer.arm(operationID: request.operationID, selected: selected, moved: moved, replacement: replacement)
+
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(request, user: user, owner: owner,
+                    destination: .init(id: UUID(), selectedOutputURL: destination))
+                XCTFail("Apply must refuse publication when the selected destination directory changes identity")
+            } catch is OperationError {
+                // The checkpoint and filesystem assertions prove where the refusal occurred.
+            }
+
+            let didReplace = await observer.didReplace
+            XCTAssertTrue(didReplace, "Both fixture moves must complete at the pre-publication checkpoint")
+            let didPublish = await observer.didPublish
+            XCTAssertFalse(didPublish, "Apply must stop before the atomic publication completes")
+            for (directory, bytes) in [(moved, selectedMarker), (selected, replacementMarker)] {
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path), [marker])
+                XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent(marker)), bytes)
+            }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: reader.workspaceURL.path).sorted(), workspaceBefore)
+            XCTAssertTrue(reader.client.foundationDrained)
+            XCTAssertNil(reader.publicationRequiringInspection)
+            XCTAssertEqual(try Data(contentsOf: sourceURL), input)
+            let current = try await reader.snapshot(session: session.sessionID)
+            XCTAssertEqual(current, session)
+        }
+    }
+
+    func testT077HostedApplyRetainsPrivateStageUntilVerifiedRecovery() async throws {
+        try await withT077HostedSource(t077AuthoredInfoControlPDF()) { reader, session, sourceURL, input in
+            let revision = try XCTUnwrap(session.currentRevisionID)
+            let binding = RevisionBinding(revisionID: revision, contentHash: T012Fixture.hash(input))
+            let request = t077HostedApplyRequest(session: session, revision: revision)
+            let user = try EphemeralPDFCredential(password: "t077-test-user")
+            let owner = try EphemeralPDFCredential(password: "t077-test-owner")
+            let parent = sourceURL.deletingLastPathComponent()
+            let destination = parent.appendingPathComponent("unacknowledged.pdf")
+            let refusedDestination = parent.appendingPathComponent("before-recovery.pdf")
+            let submitted = try reader.client.qualificationSnapshot().submittedJobs
+            let recoveryQueries = reader.client.recoveryQueryCountForQualification()
+            let workspace = reader.workspaceURL
+            var injectedStage: (url: URL, receipt: WorkerStageReceipt)?
+
+            // The signed worker has returned from cleanup. Remove only the host's
+            // evidence of that cleanup before production reply validation.
+            reader.client.alterNextFoundationReplyForQualification { data in
+                let reply = try WorkerTransportCodec.decode(FoundationStageReply.self, data)
+                XCTAssertNil(reply.error)
+                XCTAssertEqual(reply.operationID, request.operationID)
+                XCTAssertEqual(reply.sessionID, session.sessionID)
+                XCTAssertEqual(reply.revision, binding)
+                XCTAssertEqual(reply.cleanup, .init(operationID: request.operationID, stageID: reply.stageID,
+                    received: 2, closed: 2))
+                let receipt = try XCTUnwrap(reply.stage, "Signed Apply must write and verify a stage")
+                let names = try FileManager.default.contentsOfDirectory(atPath: workspace.path)
+                    .filter { $0.hasPrefix("reader-stage-") }
+                XCTAssertEqual(names.count, 1)
+                let name = try XCTUnwrap(names.first)
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                _ = try XCTUnwrap(json.removeValue(forKey: "cleanup"))
+                let altered = try JSONSerialization.data(withJSONObject: json)
+                injectedStage = (workspace.appendingPathComponent(name), receipt)
+                return altered
+            }
+
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(request, user: user, owner: owner,
+                    destination: .init(id: UUID(), selectedOutputURL: destination))
+                XCTFail("Apply without a cleanup acknowledgement must refuse publication")
+            } catch let failure as OperationError {
+                XCTAssertTrue(failure.code == .verificationFailed || failure.code == .recoveryRequired)
+            }
+            let stage = try XCTUnwrap(injectedStage, "The cleanup field must be removed from the signed Apply reply")
+            XCTAssertFalse(reader.client.foundationDrained)
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, submitted + 1)
+
+            let fresh = t077HostedApplyRequest(session: session, revision: revision)
+            do {
+                _ = try await reader.applyProtectionAndSaveCopy(fresh, user: user, owner: owner,
+                    destination: .init(id: UUID(), selectedOutputURL: refusedDestination))
+                XCTFail("Fresh Apply must be refused before explicit recovery")
+            } catch let failure as OperationError {
+                XCTAssertEqual(failure.code, .recoveryRequired)
+            }
+            XCTAssertFalse(reader.client.foundationDrained)
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, submitted + 1)
+            XCTAssertEqual(reader.client.recoveryQueryCountForQualification(), recoveryQueries)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: refusedDestination.path))
+            XCTAssertNil(reader.publicationRequiringInspection)
+            XCTAssertEqual(try Data(contentsOf: sourceURL), input)
+            let current = try await reader.snapshot(session: session.sessionID)
+            XCTAssertEqual(current, session)
+            if FileManager.default.fileExists(atPath: stage.url.path) {
+                let bytes = try Data(contentsOf: stage.url)
+                XCTAssertEqual(Int64(bytes.count), stage.receipt.byteCount)
+                XCTAssertEqual(T012Fixture.hash(bytes), stage.receipt.contentHash)
+            } else {
+                XCTFail("Apply must retain the operation's private stage while receiver drain is unconfirmed")
+            }
+
+            try await reader.recover(operationID: UUID())
+            XCTAssertEqual(reader.client.recoveryQueryCountForQualification(), recoveryQueries + 1)
+            XCTAssertTrue(reader.client.foundationDrained)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stage.url.path),
+                "Verified recovery must retire the operation's private stage")
+            let presentation = try await reader.presentationSnapshot(session: session.sessionID, revision: revision)
+            XCTAssertEqual(presentation.contentHash, binding.contentHash)
+            XCTAssertEqual(presentation.readOnlyData, input)
+            XCTAssertEqual(try reader.client.qualificationSnapshot().submittedJobs, submitted + 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: refusedDestination.path))
+        }
+    }
+
+    private func t077HostedApplyRequest(session: DocumentSession, revision: RevisionID) -> OperationRequest {
+        let restrictions = ProtectionUsageRestrictions(canCopy: true, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: false, canPrint: false)
+        return OperationRequest(operationID: UUID(), sessionID: session.sessionID, expectedRevisionID: revision,
+            command: .protect(.init(revisionID: revision, command: .apply(restrictions))), idempotencyKey: UUID())
+    }
+
+    private func assertT077HostedBase(_ reader: ReaderDocumentService, session: DocumentSession,
+                                      sourceURL: URL, input: Data) async throws {
+        let current = try await reader.snapshot(session: session.sessionID)
+        XCTAssertEqual(current, session)
+        let revision = try XCTUnwrap(current.currentRevisionID)
+        let presentation = try await reader.presentationSnapshot(session: session.sessionID, revision: revision)
+        XCTAssertEqual(presentation.contentHash, T012Fixture.hash(input))
+        XCTAssertEqual(presentation.readOnlyData, input)
+        XCTAssertEqual(try Data(contentsOf: sourceURL), input)
+        XCTAssertNil(reader.publicationRequiringInspection)
+        XCTAssertTrue(reader.client.foundationDrained)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: reader.workspaceURL.path)
+            .contains { $0.hasPrefix("reader-stage-") })
+    }
+
+    private func withT077HostedSource(_ input: Data, observer: any FileAccessIOObserver = FileAccessNoopIOObserver(),
+        operation: @MainActor (ReaderDocumentService, DocumentSession, URL, Data) async throws -> Void) async throws {
+        let root = try physicalTestTemporaryDirectory()
+            .appendingPathComponent("T077-hosted-apply-" + UUID().uuidString, isDirectory: true)
+        let workspace = root.appendingPathComponent("private", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let reader: ReaderDocumentService
+        do {
+            reader = try ReaderDocumentService(store: SessionStore(rootURL: workspace), workspaceURL: workspace,
+                client: DocumentWorkerClient(), ioObserver: observer)
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+        let source = root.appendingPathComponent("source.pdf")
+        do {
+            try input.write(to: source, options: .withoutOverwriting)
+            let session: DocumentSession
+            do {
+                session = try await reader.open(.init(id: UUID(), selectedURL: source, role: .sourceRead))
+            } catch let failure as OperationError {
+                XCTFail("Hosted fixture refused at Reader Open with \(failure.code)")
+                throw failure
+            }
+            try await assertT077HostedBase(reader, session: session, sourceURL: source, input: input)
+            try await operation(reader, session, source, input)
+        } catch {
+            if (try? await reader.finish()) != nil { try? FileManager.default.removeItem(at: root) }
+            throw error
+        }
+        try await reader.finish()
+        try FileManager.default.removeItem(at: root)
+    }
+
+    func testT077SignedProtectionApplyRefusesNoInfoFixture() async throws {
+        try await assertSignedProtectionApply(input: E1SyntheticPDF.make(), pageCount: 1,
+            expectedRefusal: .fidelityRequiresReview)
+    }
+
+    func testT077SignedProtectionApplyRetainsAuthoredInfo() async throws {
+        try await assertSignedProtectionApply(input: t077AuthoredInfoControlPDF(), pageCount: 2)
+    }
+
+    func testT077SignedProtectionApplyRefusesUnverifiedFieldRelationships() async throws {
+        try await assertSignedProtectionApply(input: t077SeparateTerminalControlPDF(), pageCount: 2,
+            expectedRefusal: .unsupportedContent)
+    }
+
+    private func assertSignedProtectionApply(input: Data, pageCount: Int,
+                                             expectedRefusal: OperationErrorCode? = nil) async throws {
+        let fixture = try T012Fixture(input: input)
+        defer { fixture.remove() }
+        let wire = T012Wire()
+        defer { wire.close() }
+        let manifest = PageManifest(pageIDs: (0..<pageCount).map { _ in PageID(rawValue: UUID()) })
+        let binding = fixture.request.sources[0]
+        func request(_ command: DocumentCommand, phase: FoundationStagePhase) -> FoundationStageRequest {
+            let operation = OperationRequest(operationID: UUID(), sessionID: binding.sessionID,
+                expectedRevisionID: binding.revision.revisionID, command: command, idempotencyKey: UUID())
+            let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: operation.sessionID,
+                revision: binding.revision, identity: binding.identity, byteCount: binding.byteCount)
+            return FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation,
+                sources: [source], stage: fixture.request.stage), manifest: manifest, phase: phase)
+        }
+
+        let encoder = JSONEncoder()
+        let control = request(.foundationRoundTrip(regenerating: OrderedPageRange(pageIDs: manifest.pageIDs)), phase: .inspect)
+        let controlBytes = try await wire.executeFoundationStage(encoder.encode(control), credential: nil,
+            sources: [fixture.source], stages: [])
+        let controlReply = try FoundationStageReply.decode(controlBytes, for: control)
+        let inspection = try XCTUnwrap(controlReply.inspection, "Signed inspect control must observe the source")
+        let pid = wire.processID
+        guard controlReply.error == nil, controlReply.stage == nil, inspection.pageCount == pageCount,
+              !inspection.permissions.encrypted, inspection.signatureCount == 0, pid > 0, pid != getpid() else {
+            XCTFail("Signed inspect control must succeed on the plain synthetic source before attempting apply")
+            return
+        }
+        XCTAssertTrue(try fixture.stageBytes().isEmpty)
+
+        let restrictions = ProtectionUsageRestrictions(canCopy: true, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: false, canPrint: false)
+        let apply = request(.protect(.init(revisionID: binding.revision.revisionID, command: .apply(restrictions))),
+            phase: .protection)
+        let payload = try encoder.encode(apply)
+        guard try WorkerTransportCodec.decode(FoundationStageRequest.self, payload) == apply else {
+            XCTFail("Apply must round-trip through the closed model decoder before dispatch")
+            return
+        }
+
+        let user = "t077-test-user"
+        let owner = "t077-test-owner"
+        let raw = try await wire.executeFoundationStage(payload, credential: t077ApplyCredential(user: user, owner: owner),
+            sources: [fixture.source], stages: [fixture.stage])
+        XCTAssertEqual(wire.processID, pid)
+        try fixture.assertUnpublished()
+        guard !raw.isEmpty else {
+            XCTAssertTrue(try fixture.stageBytes().isEmpty)
+            XCTFail("T077 apply returned an empty unadmitted reply after the signed inspect control. Expected a bound stage and cleanup receipt.")
+            return
+        }
+        let reply = try FoundationStageReply.decode(raw, for: apply)
+        if let expectedRefusal {
+            XCTAssertEqual(reply.error?.code, expectedRefusal)
+            XCTAssertNil(reply.inspection)
+            XCTAssertNil(reply.stage)
+            XCTAssertEqual(reply.cleanup?.received, 2)
+            XCTAssertEqual(reply.cleanup?.closed, 2)
+            XCTAssertTrue(try fixture.stageBytes().isEmpty)
+            return
+        }
+        if let error = reply.error {
+            XCTAssertTrue(try fixture.stageBytes().isEmpty)
+            XCTFail("T077 apply was refused with \(error.code). Expected a bound stage and cleanup receipt.")
+            return
+        }
+        let receipt = try XCTUnwrap(reply.stage, "T077 apply must return a stage receipt")
+        // Reply validation checks the correlation and receiver cleanup for both handles.
+        let bytes = try fixture.stageBytes()
+        XCTAssertFalse(bytes.isEmpty)
+        XCTAssertEqual(receipt.byteCount, Int64(bytes.count))
+        XCTAssertEqual(receipt.contentHash, T012Fixture.hash(bytes))
+        try assertT077Protection(bytes, user: user, owner: owner, pageCount: pageCount)
+        if pageCount == 2 {
+            let expected = try XCTUnwrap(PDFDocument(data: input)?.documentAttributes)
+            let output = try XCTUnwrap(PDFDocument(data: bytes))
+            XCTAssertTrue(output.unlock(withPassword: owner))
+            let actual = try XCTUnwrap(output.documentAttributes)
+            for key in [PDFDocumentAttribute.titleAttribute, .authorAttribute] {
+                XCTAssertEqual(try XCTUnwrap(actual[key] as? String), try XCTUnwrap(expected[key] as? String))
+            }
+            for (label, data) in [("source", input), ("stage", bytes)] {
+                let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "com.adobe.pdf")
+                attachment.name = "T077-signed-authored-info-\(label)-\(T012Fixture.hash(data))"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+    }
+
+    func testT077SignedProtectionApplyRefusesInvalidCredentialsWithoutStage() async throws {
+        let valid = try t077ApplyCredential(user: "u", owner: "o")
+        let variants: [(String, Data?, OperationErrorCode)] = [
+            ("missing", nil, .passwordRequired),
+            ("legacy password", Data("legacy".utf8), .unsupportedContent),
+            ("version", Data([0, 0x41, 2, 1, 1, 0x75, 0x6F]), .unsupportedContent),
+            ("empty slot", Data([0, 0x41, 1, 0, 2, 0x75, 0x6F]), .unsupportedContent),
+            ("oversized slot", Data([0, 0x41, 1, 33, 1]) + Data(repeating: 0x75, count: 33) + Data([0x6F]), .unsupportedContent),
+            ("truncated", Data(valid.dropLast()), .unsupportedContent),
+            ("trailing byte", valid + Data([0x64]), .unsupportedContent),
+            ("malformed UTF-8", Data([0, 0x41, 1, 1, 1, 0xFF, 0x6F]), .unsupportedContent),
+            ("embedded NUL", Data([0, 0x41, 1, 1, 1, 0, 0x6F]), .unsupportedContent),
+            ("identical slots", Data([0, 0x41, 1, 1, 1, 0x75, 0x75]), .unsupportedContent)
+        ]
+        for (name, credential, code) in variants {
+            try await assertT077ApplyRefusal(credential: credential, expected: code, name: name)
+        }
+    }
+
+    func testT077SignedProtectionApplyRefusesUnsupportedRightsAndSourceDigest() async throws {
+        let credential = try t077ApplyCredential(user: "t077-test-user", owner: "t077-test-owner")
+        try await assertT077ApplyRefusal(credential: credential, canSign: true, expected: .unsupportedContent,
+            name: "independent signing grant")
+        try await assertT077ApplyRefusal(credential: credential, wrongDigest: true, expected: .sourceChanged,
+            name: "descriptor bytes differ from the bound digest")
+    }
+
+    func testT077SignedProtectionApplyRefusesAlreadyEncryptedInput() async throws {
+        let plain = try XCTUnwrap(PDFDocument(data: E1SyntheticPDF.make()))
+        let encrypted = try XCTUnwrap(plain.dataRepresentation(options: [
+            PDFDocumentWriteOption.userPasswordOption.rawValue: "t077-existing-user",
+            PDFDocumentWriteOption.ownerPasswordOption.rawValue: "t077-existing-owner"
+        ]))
+        let fresh = try XCTUnwrap(PDFDocument(data: encrypted))
+        XCTAssertTrue(fresh.isEncrypted)
+        let credential = try t077ApplyCredential(user: "t077-test-user", owner: "t077-test-owner")
+        try await assertT077ApplyRefusal(credential: credential, input: encrypted, expected: .unsupportedContent,
+            name: "already encrypted")
+    }
+
+    private func assertT077ApplyRefusal(credential: Data?, canSign: Bool = false, wrongDigest: Bool = false,
+                                        input: Data = E1SyntheticPDF.make(),
+                                        expected: OperationErrorCode, name: String) async throws {
+        let fixture = try T012Fixture(input: input)
+        defer { fixture.remove() }
+        let wire = T012Wire()
+        defer { wire.close() }
+        let binding = fixture.request.sources[0]
+        let restrictions = ProtectionUsageRestrictions(canCopy: true, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: canSign, canPrint: false)
+        let operation = OperationRequest(operationID: UUID(), sessionID: binding.sessionID,
+            expectedRevisionID: binding.revision.revisionID,
+            command: .protect(.init(revisionID: binding.revision.revisionID, command: .apply(restrictions))),
+            idempotencyKey: UUID())
+        let hash = wrongDigest ? String(repeating: "0", count: 64) : binding.revision.contentHash
+        let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: .init(revisionID: binding.revision.revisionID, contentHash: hash),
+            identity: .init(resourceIdentifier: binding.identity.resourceIdentifier, contentHash: hash), byteCount: binding.byteCount)
+        let request = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation, sources: [source],
+            stage: fixture.request.stage), manifest: .init(pageIDs: [.init(rawValue: UUID())]), phase: .protection)
+        let payload = try JSONEncoder().encode(request)
+        XCTAssertEqual(try WorkerTransportCodec.decode(FoundationStageRequest.self, payload), request, name)
+        let response = try await wire.executeFoundationStage(payload, credential: credential,
+            sources: [fixture.source], stages: [fixture.stage])
+        XCTAssertGreaterThan(wire.processID, 0, name)
+        XCTAssertNotEqual(wire.processID, getpid(), name)
+        XCTAssertTrue(try fixture.stageBytes().isEmpty, name)
+        try fixture.assertUnpublished()
+        let reply = try FoundationStageReply.decode(response, for: request)
+        XCTAssertEqual(reply.error?.code, expected, name)
+        XCTAssertNil(reply.inspection, name)
+        XCTAssertNil(reply.stage, name)
+        XCTAssertEqual(reply.cleanup?.received, 2, name)
+        XCTAssertEqual(reply.cleanup?.closed, 2, name)
+    }
+
+    private func t077ApplyCredential(user: String, owner: String) throws -> Data {
+        let userBytes = Data(user.utf8)
+        let ownerBytes = Data(owner.utf8)
+        guard (1...32).contains(userBytes.count), (1...32).contains(ownerBytes.count),
+              !userBytes.contains(0), !ownerBytes.contains(0), userBytes != ownerBytes else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        // Apply discriminator, version 1, two one-byte lengths, then user and owner UTF-8 in order.
+        return Data([0x00, 0x41, 0x01, UInt8(userBytes.count), UInt8(ownerBytes.count)]) + userBytes + ownerBytes
+    }
+
+    private func assertT077Protection(_ bytes: Data, user: String, owner: String, pageCount: Int) throws {
+        let locked = try XCTUnwrap(PDFDocument(data: bytes))
+        XCTAssertTrue(locked.isEncrypted)
+        XCTAssertTrue(locked.isLocked)
+        XCTAssertFalse(locked.unlock(withPassword: "t077-test-wrong"))
+        XCTAssertTrue(locked.isLocked)
+
+        for (password, role) in [(user, PDFDocumentPermissions.user), (owner, .owner)] {
+            let document = try XCTUnwrap(PDFDocument(data: bytes))
+            XCTAssertTrue(document.unlock(withPassword: password))
+            XCTAssertFalse(document.isLocked)
+            XCTAssertEqual(document.permissionsStatus, role)
+            XCTAssertEqual(document.pageCount, pageCount)
+        }
+
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        let independent = try XCTUnwrap(CGPDFDocument(provider))
+        XCTAssertTrue(independent.isEncrypted)
+        XCTAssertFalse(independent.isUnlocked)
+        XCTAssertTrue(user.withCString { independent.unlockWithPassword($0) })
+        XCTAssertTrue(independent.isUnlocked)
+        XCTAssertEqual(independent.numberOfPages, pageCount)
+        // Core Graphics access flags for both print qualities, document changes, content
+        // copying, commenting and form entry. This profile grants only content copying
+        // among those flags. PDF has no independent signing flag in this SDK API.
+        XCTAssertEqual(independent.accessPermissions.rawValue & 0xD7, 0x10)
     }
 
     func testE1AndDescriptorJobsShareOneNativeLaneAndRefuseSecondJob() async throws {
@@ -379,6 +987,49 @@ import XCTest
     }
 }
 
+private actor T077PublicationCancellation: FileAccessIOObserver {
+    private var target: (FileAccessIOCheckpoint, UUID)?
+    private weak var reader: ReaderDocumentService?
+    private(set) var didCancel = false
+
+    func arm(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID, reader: ReaderDocumentService) {
+        target = (checkpoint, operationID)
+        self.reader = reader
+        didCancel = false
+    }
+
+    func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
+        guard let (expected, id) = target, expected == checkpoint, id == operationID, let reader else { return }
+        target = nil
+        didCancel = true
+        await reader.cancel(id)
+    }
+}
+
+private actor T077DestinationDirectoryReplacement: FileAccessIOObserver {
+    private var fixture: (operationID: UUID, selected: URL, moved: URL, replacement: URL)?
+    private(set) var didReplace = false
+    private(set) var didPublish = false
+
+    func arm(operationID: UUID, selected: URL, moved: URL, replacement: URL) {
+        fixture = (operationID, selected, moved, replacement)
+    }
+
+    func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
+        guard let fixture, fixture.operationID == operationID else { return }
+        switch checkpoint {
+        case .beforeAtomicPublish where !didReplace:
+            try FileManager.default.moveItem(at: fixture.selected, to: fixture.moved)
+            try FileManager.default.moveItem(at: fixture.replacement, to: fixture.selected)
+            didReplace = true
+        case .afterAtomicPublishBeforeReceipt:
+            didPublish = true
+        default:
+            break
+        }
+    }
+}
+
 /// Real service transport only. E1's existing mutex reply gate bounds callback
 /// waits. No production-client or receiver result is mocked by this helper.
 @MainActor private final class T012Wire {
@@ -407,6 +1058,13 @@ import XCTest
     func execute(_ data: Data, sources: [FileHandle], stages: [FileHandle]) async throws -> Data {
         try await rpc { proxy, gate in
             proxy.executeDocument(data, sourceHandles: sources, stageHandles: stages) { gate.finish(.success($0)) }
+        }
+    }
+    func executeFoundationStage(_ data: Data, credential: Data?, sources: [FileHandle], stages: [FileHandle]) async throws -> Data {
+        try await rpc { proxy, gate in
+            proxy.executeFoundationStage(data, credential: credential, sourceHandles: sources, stageHandles: stages) {
+                gate.finish(.success($0))
+            }
         }
     }
     func qualify(_ f: T012Fixture, checkpoint: DescriptorQualificationCheckpoint = .none,
@@ -456,13 +1114,13 @@ import XCTest
     var canary: Data { Data("LDUPdf T012 descriptor transport only\n".utf8) + Data(SHA256.hash(data: bytes)) }
     private var owned: [FileHandle]
 
-    init() throws {
+    init(input: Data = E1SyntheticPDF.make()) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LDUPdf-T012-" + UUID().uuidString, isDirectory: true)
         self.root = root
         sourceURL = root.appendingPathComponent("source.pdf")
         stageURL = root.appendingPathComponent("stage.bin")
         finalURL = root.appendingPathComponent("never-published.pdf")
-        bytes = E1SyntheticPDF.make()
+        bytes = input
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
             try bytes.write(to: sourceURL)

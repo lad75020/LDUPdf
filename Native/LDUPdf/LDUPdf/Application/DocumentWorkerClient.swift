@@ -4,6 +4,9 @@ import Foundation
 /// One operation-owned connection app-wide. Borrowed inputs are duplicated;
 /// stage validation/publication and workflow retirement remain T013/T014.
 @MainActor final class DocumentWorkerClient {
+    struct UnconfirmedProtectionApplyDrain: Error {}
+    typealias ProtectionApplyCleanup = @MainActor () async -> Bool
+
     private enum Lifecycle { case idle, running, recovering, recoveryRequired }
     private static var lifecycle = Lifecycle.idle
     private static var currentOwner: DocumentWorkerClient?
@@ -12,6 +15,7 @@ import Foundation
     private let timeout: Duration
     private var stopped = false, preparing = false, recoverySafe = false
     private var recoveryBlocked = false
+    private var retainedProtectionApplyCleanup: ProtectionApplyCleanup?
     private var active: ClientTransfer?
     private var submitted = 0, resumptions = 0, lateReplies = 0
     private var duplicated = 0, closedHandles = 0, closeFailures = 0
@@ -34,12 +38,20 @@ import Foundation
                 Self.lifecycle = .recoveryRequired
             }
         }
-        var idle = owner.recoverySafe
+        var idle = owner.recoverySafe && owner.retainedProtectionApplyCleanup == nil
         if !idle { idle = await owner.serviceIsIdle() }
         guard !stopped else { throw OperationError(code: .workerCrashed) }
         guard idle, !Task.isCancelled, Self.currentOwner === owner, Self.currentToken == token,
               Self.lifecycle == .recovering, !owner.preparing, owner.active == nil,
               owner.quarantine.isEmpty, !owner.recoveryBlocked else { throw OperationError(code: .recoveryRequired) }
+        if let cleanup = owner.retainedProtectionApplyCleanup {
+            // Hold the app-wide latch through local retirement. Once started,
+            // finish cleanup even if the explicit recovery action is cancelled.
+            let cleaned = await cleanup()
+            owner.retainedProtectionApplyCleanup = nil
+            owner.recoveryBlocked = !cleaned
+            guard cleaned, !Task.isCancelled, !stopped else { throw OperationError(code: .recoveryRequired) }
+        }
         Self.currentOwner = nil; Self.currentToken = nil; Self.lifecycle = .idle
     }
 
@@ -87,13 +99,49 @@ import Foundation
                  sources: [FileHandle], stages: [FileHandle], ocrProgress: OCRCoordinator.Report? = nil) async throws -> FoundationStageReply {
         try request.validateForWorkerExecution(hasCredential: credential != nil)
         let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: sources,
-            stages: stages, qualification: false, foundation: request, credential: credential, ocrProgress: ocrProgress)
+            stages: stages, qualification: false, foundation: request, credentialBytes: credential?.withBytes { $0 },
+            ocrProgress: ocrProgress)
         let reply = try FoundationStageReply.decode(response, for: request)
         // Transfer has drained. Check the caller's cancellation here rather than
         // relying on the asynchronous cancellation notification during cleanup.
         if request.phase == .formSigningPreparation, reply.error == nil, Task.isCancelled {
             throw OperationError(code: .cancelled)
         }
+        return reply
+    }
+
+    func executeProtectionApply(_ request: FoundationStageRequest, user: EphemeralPDFCredential,
+                                owner: EphemeralPDFCredential, source: FileHandle, stage: FileHandle,
+                                retireAfterRecovery: @escaping ProtectionApplyCleanup) async throws -> FoundationStageReply {
+        let restrictions = try request.protectionApplyRestrictions()
+        try restrictions.requireRepresentableApplyRights()
+        let credentialBytes = try user.withBytes { userBytes in
+            try owner.withBytes { ownerBytes in
+                guard (1...32).contains(userBytes.count), (1...32).contains(ownerBytes.count),
+                      userBytes != ownerBytes else { throw OperationError(code: .unsupportedContent) }
+                // The single-password credential type already checks UTF-8 and NUL.
+                var frame = Data([0x00, 0x41, 0x01, UInt8(userBytes.count), UInt8(ownerBytes.count)])
+                frame.append(userBytes)
+                frame.append(ownerBytes)
+                return frame
+            }
+        }
+        let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: [source],
+            stages: [stage], qualification: false, foundation: request, credentialBytes: credentialBytes,
+            protectionApplyCleanup: retireAfterRecovery)
+        let reply = try FoundationStageReply.decode(response, for: request)
+        guard foundationDrained else { throw OperationError(code: .recoveryRequired) }
+        return reply
+    }
+
+    func executeRasterRedaction(_ request: FoundationStageRequest, source: FileHandle, stage: FileHandle?,
+                                retireAfterRecovery: @escaping ProtectionApplyCleanup) async throws -> FoundationStageReply {
+        try request.validateRasterRedaction()
+        let response = try await transfer(request.transport, bytes: foundationBytes(request), sources: [source],
+            stages: stage.map { [$0] } ?? [], qualification: false, foundation: request,
+            protectionApplyCleanup: retireAfterRecovery)
+        let reply = try FoundationStageReply.decode(response, for: request)
+        guard foundationDrained else { throw OperationError(code: .recoveryRequired) }
         return reply
     }
 
@@ -314,8 +362,8 @@ import Foundation
     #endif
 
     private func transfer(_ request: WorkerTransportRequest, bytes: Data, sources: [FileHandle], stages: [FileHandle], qualification: Bool,
-                          foundation: FoundationStageRequest? = nil, credential: EphemeralPDFCredential? = nil,
-                          ocrProgress: OCRCoordinator.Report? = nil)
+                          foundation: FoundationStageRequest? = nil, credentialBytes: Data? = nil,
+                          ocrProgress: OCRCoordinator.Report? = nil, protectionApplyCleanup: ProtectionApplyCleanup? = nil)
         async throws -> Data {
         let id = request.operation.operationID
         guard !stopped else { throw OperationError(code: .workerCrashed) }
@@ -323,7 +371,7 @@ import Foundation
         guard Self.lifecycle == .idle else { throw OperationError(code: .resourceLimit) }
         guard bytes.count <= WorkerTransportCodec.maximumWireBytes,
               sources.count <= WorkerTransportCodec.maximumSources, stages.count <= 1 else { throw OperationError(code: .resourceLimit) }
-        guard sources.count == request.sources.count, stages.count == (foundation.map { $0.phase.requiresStage } == false ? 0 : 1) else { throw OperationError(code: .verificationFailed) }
+        guard sources.count == request.sources.count, stages.count == (foundation.map { $0.requiresStage } == false ? 0 : 1) else { throw OperationError(code: .verificationFailed) }
         if Task.isCancelled { throw OperationError(code: .cancelled) }
         let token = UUID()
         Self.currentOwner = self; Self.currentToken = token; Self.lifecycle = .running
@@ -364,6 +412,7 @@ import Foundation
         #endif
         let job = ClientTransfer(token: token, connection: connection, handles: copied.handles, request: request,
             qualification: qualification, foundation: foundation)
+        job.protectionApplyCleanup = protectionApplyCleanup
         #if DEBUG
         job.foundationArmPending = foundationMode != nil
         #endif
@@ -414,19 +463,19 @@ import Foundation
                                     invalidate(id, token: token); return
                                 }
                                 job.foundationArmPending = false
-                                proxy.executeFoundationStage(bytes, credential: credential?.withBytes { $0 },
+                                proxy.executeFoundationStage(bytes, credential: credentialBytes,
                                     sourceHandles: Array(job.handles.prefix(sources.count)),
                                     stageHandles: Array(job.handles.dropFirst(sources.count)), withReply: reply)
                                 if job.t101CancellationRequested { sendT101Cancellation(job, id: id) }
                             } catch { invalidate(id, token: token) }
                         }
                     } else {
-                        proxy.executeFoundationStage(bytes, credential: credential?.withBytes { $0 },
+                        proxy.executeFoundationStage(bytes, credential: credentialBytes,
                             sourceHandles: Array(job.handles.prefix(sources.count)),
                             stageHandles: Array(job.handles.dropFirst(sources.count)), withReply: reply)
                     }
                     #else
-                    proxy.executeFoundationStage(bytes, credential: credential?.withBytes { $0 },
+                    proxy.executeFoundationStage(bytes, credential: credentialBytes,
                         sourceHandles: Array(job.handles.prefix(sources.count)),
                         stageHandles: Array(job.handles.dropFirst(sources.count)), withReply: reply)
                     #endif
@@ -578,7 +627,12 @@ import Foundation
     }
     private func resume(_ job: ClientTransfer, _ result: Result<Data, any Error>) {
         guard let continuation = job.continuation else { return }
-        job.continuation = nil; resumptions += 1; continuation.resume(with: result)
+        job.continuation = nil; resumptions += 1
+        if job.protectionApplyCleanup != nil, !job.receiverClean {
+            continuation.resume(throwing: UnconfirmedProtectionApplyDrain())
+        } else {
+            continuation.resume(with: result)
+        }
     }
     private func pollT101OCRProgress(_ job: ClientTransfer, id: UUID, report: @escaping OCRCoordinator.Report) {
         guard !job.progressPending,
@@ -611,6 +665,9 @@ import Foundation
         #endif
         job.closeFailed = await dispose(job.handles)
         job.handles.removeAll(); job.transferCompleted = true
+        if !job.receiverClean, let cleanup = job.protectionApplyCleanup {
+            retainedProtectionApplyCleanup = cleanup
+        }
         if job.closeFailed || job.remoteCloseFailed || (job.foundation != nil && !job.receiverClean) {
             Self.lifecycle = .recoveryRequired; Self.failedOperationID = job.request.operation.operationID
         }
@@ -654,6 +711,7 @@ import Foundation
     var t101CancellationRequested = false
     var controlInFlight = false, cleanupStarted = false, transferCompleted = false
     var closeFailed = false, remoteCloseFailed = false, receiverClean = false
+    var protectionApplyCleanup: DocumentWorkerClient.ProtectionApplyCleanup?
     #if DEBUG
     var controlReplyProcessID: Int32 = 0
     var foundationArmPending = false

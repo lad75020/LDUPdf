@@ -103,7 +103,7 @@ Active local-only design; owner decisions G0–G2 are closed in plan.md. E1/E2 q
 - Kinds cover view/search/bookmark; content/presentation; review; pages/compare; create/convert/OCR; forms/sign; protection/removal/flatten; compress/batch/print. No cloud/share request kind exists.
 - EditDelta: base/newRevisionID, affected PageIDs/resources, undoRevisionID, preservationReport, warnings. Committing a stale base fails revisionConflict; no best-effort reapply to a changed selection.
 - Capability: operation/format, OS/architecture/channel, provider/version/qualification state, ready/unsupported/unavailable, reason, fidelity limitations and certification evidence reference. Availability is not proof of acceptance.
-- PermissionSnapshot: encrypted/locked, authenticatedRole, canCopy/edit/annotate/fill/sign/print; restrict even if engine can technically bypass. Password material is ephemeral/Keychain only, never journaled.
+- PermissionSnapshot: encrypted/locked, authenticatedRole, canCopy/edit/annotate/fill/sign/print; restrict even if engine can technically bypass. Password material is ephemeral/Keychain only, never journaled. T077 passes user/owner credentials call-locally only; no persistent credential or recovery entity was added. Removal is deferred.
 
 ## Single-worker operation lifecycle
 - One client owns one worker connection and at most one active operationID. Waiting requests are app-side metadata or receive busy/resourceLimit; there is no worker pool, global execution-lease token or reverse-admission entity.
@@ -135,6 +135,7 @@ Active local-only design; owner decisions G0–G2 are closed in plan.md. E1/E2 q
 - Manifest: operationID, exact base revision/hash, selected PageIDs/region quads, render DPI/color/background, complete page geometry, pixel mask bounds/safety margins, output image hashes, allowed output object classes, independent verification references and explicit loss/consent receipt.
 - Redaction output is a fresh image-only document with no source object/resource copying, invisible OCR, metadata, attachments, forms, links, layers or old revisions. Every page is reconstructed; masks apply only to selected regions. No OCR added automatically. Validation checks geometry, sanitized pixel buffers and independently decoded object inventory. Unverifiable reconstruction is verificationFailed, never completed.
 - Consent names lost searchable text/vectors/forms/links/metadata and unchanged private originals/backups. Scoped sanitization can use verified class-specific removal; broader raster fallback needs separate explicit consent.
+- T079 metadata-only scope reports remain bound to the exact operation, committed revision and selected classes. The report cannot attest removal until the actual full rewrite independently proves absent `/Info`, no selected metadata residue, exact original trailer `/ID` presence and values, and preserved retained graph/content. An empty Info dictionary is not absence.
 - LocalBoundary is a build/runtime policy, not an account entity: app-managed transmission of PDF content/identifying metadata denied (approved non-document network services permitted), no cloud state/credentials/provider endpoints; system print/browser handoffs recorded by operation IDs and safe status only.
 
 ## Error vocabulary

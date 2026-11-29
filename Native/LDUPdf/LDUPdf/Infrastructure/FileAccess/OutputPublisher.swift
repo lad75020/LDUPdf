@@ -154,7 +154,12 @@ actor OutputPublisher {
             htmlDestination = nil
         }
         let outputURL = htmlDestination?.0 ?? destination.url
-        let directory = htmlDestination?.1
+        let directory: OutputPublicationDirectory
+        if let htmlDestination {
+            directory = htmlDestination.1
+        } else {
+            directory = try await files.retainDestinationParent(outputURL)
+        }
         var stage: OutputPublicationStage?
         var committed = false
         do {
@@ -174,7 +179,7 @@ actor OutputPublisher {
                 try await files.commit(ready, source: sourceURL, expectedSource: source.expected,
                                        destination: outputURL, directory: directory, htmlFolder: htmlTarget?.folder)
             } else {
-                try await files.commitCreated(ready, destination: destination.url)
+                try await files.commitCreated(ready, destination: outputURL, directory: directory)
             }
             committed = true
             // Cancellation after durable publication cannot undo an actual copy.

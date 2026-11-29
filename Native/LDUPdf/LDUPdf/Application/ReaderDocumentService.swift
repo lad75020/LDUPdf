@@ -19,6 +19,8 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case reviewComments(ReviewCommentListResult), reviewExport(OutputPublicationReceipt)
         case reviewCommitted(ReviewCommitResult)
         case forms(FormsResult)
+        case protectionCopy(OutputPublicationReceipt)
+        case redactionReview(SanitizedRasterManifest), redactionCopy(OutputPublicationReceipt)
         case moved(MultiDocumentMoveResult)
         case pages(PagesHostResult), comparison(CompareResult)
         case conversion(ConversionResult), created(CreateResult), ocr(OCRResult)
@@ -30,11 +32,56 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case presentation(Bool), render(ReaderRenderRequest), editor(EditorServiceInput)
         case review(ReviewCommand, [SelectedAttachmentResource])
         case forms(FormsAction)
+        case protectionApply(ProtectionApplyInput)
+        case rasterRedaction(RasterRedactionInput)
         case reviewRead(ReviewCommand, FileAccessSelection?)
         case move(MultiDocumentMoveRequest)
         case pages(FileAccessSelection?), comparison
         case t101Export(ConversionCoordinator.Input), t101Capabilities, t101OCR(OCRCoordinator.Input)
     }
+    nonisolated struct ProtectionApplyInput: Sendable {
+        let request: OperationRequest
+        let restrictions: ProtectionUsageRestrictions
+        let user: EphemeralPDFCredential
+        let owner: EphemeralPDFCredential
+        let destination: FileAccessSelection
+
+        fileprivate init(request: OperationRequest, restrictions: ProtectionUsageRestrictions,
+                         user: EphemeralPDFCredential, owner: EphemeralPDFCredential, destination: FileAccessSelection) {
+            self.request = request
+            self.restrictions = restrictions
+            self.user = user
+            self.owner = owner
+            self.destination = destination
+        }
+
+        var reservation: OperationRequest {
+            OperationRequest(operationID: request.operationID, sessionID: request.sessionID,
+                expectedRevisionID: request.expectedRevisionID, command: .reader(command: .describe),
+                idempotencyKey: request.idempotencyKey)
+        }
+    }
+    nonisolated struct RasterRedactionInput: Sendable {
+        let request: OperationRequest
+        let apply: Apply?
+
+        nonisolated struct Apply: Sendable {
+            let manifest: SanitizedRasterManifest
+            let destination: FileAccessSelection
+        }
+
+        fileprivate init(request: OperationRequest, apply: Apply? = nil) {
+            self.request = request
+            self.apply = apply
+        }
+
+        var reservation: OperationRequest {
+            OperationRequest(operationID: request.operationID, sessionID: request.sessionID,
+                expectedRevisionID: request.expectedRevisionID, command: .reader(command: .describe),
+                idempotencyKey: request.idempotencyKey)
+        }
+    }
+
     let store: SessionStore
     private let grants: FileGrantStore
     let client: DocumentWorkerClient
@@ -289,6 +336,55 @@ nonisolated struct ReaderMoveReservation: Sendable {
         return value
     }
 
+    func prepareRedaction(_ request: OperationRequest) async throws -> SanitizedRasterManifest {
+        _ = try request.requireRedactPrepare()
+        let input = RasterRedactionInput(request: request)
+        guard case .redactionReview(let manifest) = try await perform(input.reservation, input: .rasterRedaction(input)) else {
+            throw OperationError(code: .verificationFailed)
+        }
+        return manifest
+    }
+
+    func applyRedactionAndSaveCopy(_ request: OperationRequest, manifest: SanitizedRasterManifest,
+                                   destination: FileAccessSelection) async throws -> OutputPublicationReceipt {
+        _ = try request.requireRedactApply()
+        guard destination.role == .outputWrite, destination.bookmark.isEmpty, destination.selectedURL != nil else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let input = RasterRedactionInput(request: request, apply: .init(manifest: manifest, destination: destination))
+        guard case .redactionCopy(let receipt) = try await perform(input.reservation, input: .rasterRedaction(input)) else {
+            throw OperationError(code: .verificationFailed)
+        }
+        return receipt
+    }
+
+    func sanitizeAndSaveCopy(_ request: OperationRequest,
+                             destination: FileAccessSelection) async throws
+        -> (receipt: OutputPublicationReceipt, scope: SanitizationScopeReport) {
+        throw OperationError(code: .unsupportedContent)
+    }
+
+    func applyProtectionAndSaveCopy(_ request: OperationRequest, user: EphemeralPDFCredential,
+                                    owner: EphemeralPDFCredential,
+                                    destination: FileAccessSelection) async throws -> OutputPublicationReceipt {
+        guard request.consentReceipt == nil, request.outputIntent == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        let restrictions = try request.requireProtectionApply()
+        try restrictions.requireRepresentableApplyRights()
+        guard destination.role == .outputWrite, destination.bookmark.isEmpty, destination.selectedURL != nil else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let input = ProtectionApplyInput(request: request, restrictions: restrictions, user: user, owner: owner,
+            destination: destination)
+        // The ephemeral scheduler wait forwards caller cancellation to the
+        // admitted reservation and still waits for its terminal outcome.
+        guard case .protectionCopy(let receipt) = try await perform(input.reservation, input: .protectionApply(input)) else {
+            throw OperationError(code: .verificationFailed)
+        }
+        return receipt
+    }
+
     /// Dedicated T050 operation. Legacy page inputs remain refused. Both worker
     /// stages, the paired commit, publication and cleanup share this scheduler.
     func movePages(_ move: MultiDocumentMoveRequest) async throws -> MultiDocumentMoveResult {
@@ -391,7 +487,13 @@ nonisolated struct ReaderMoveReservation: Sendable {
     }
 
     func perform(_ request: OperationRequest, input: Input) async throws -> ResultValue {
-        try request.command.requireImplementedSecurityExecution()
+        let protection: ProtectCommand?
+        if case .protect(let command) = request.command, case .save = input {
+            protection = command
+        } else {
+            try request.command.requireImplementedSecurityExecution()
+            protection = nil
+        }
         try request.command.requireImplementedExecution()
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         guard !cleanupUncertain else { throw OperationError(code: .recoveryRequired) }
@@ -399,6 +501,9 @@ nonisolated struct ReaderMoveReservation: Sendable {
         guard inputs.count < 8, inputs[request.operationID] == nil else { throw OperationError(code: .resourceLimit) }
         guard !cancelledBeforeAdmission.contains(request.operationID) else { throw OperationError(code: .cancelled) }
         try request.command.requireImplementedFormsExecution(allowsSelectiveFlatten: true)
+        if let protection {
+            try await refuseLegacyProtection(request, action: protection.command)
+        }
         inputs[request.operationID] = input
         defer { inputs.removeValue(forKey: request.operationID) }
         try await scheduler.submit(request)
@@ -408,7 +513,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
             return try await scheduler.takeEphemeralPagesValue(for: request).get()
         case .move:
             return try await scheduler.takeEphemeralMoveValue(for: request).get()
-        case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .review, .reviewRead,
+        case .open, .presentation, .bookmarks, .render, .close, .editor, .forms, .protectionApply, .rasterRedaction, .review, .reviewRead,
              .t101Export, .t101Capabilities, .t101OCR:
             // These values belong to this call/session, not scheduler history.
             // Keep save results retained for close-after-save's same model ticket.
@@ -416,6 +521,33 @@ nonisolated struct ReaderMoveReservation: Sendable {
         case .query, .bookmark, .save, .history:
             return try await scheduler.value(for: request.operationID).get()
         }
+    }
+
+    private func refuseLegacyProtection(_ request: OperationRequest, action: ProtectionAction) async throws -> Never {
+        try request.validate()
+        switch await scheduler.state() {
+        case .closed: throw OperationError(code: .cancelled)
+        case .recoveryRequired, .recovering: throw OperationError(code: .recoveryRequired)
+        case .ready, .running: break
+        }
+        let session = try await snapshot(session: request.sessionID)
+        guard !Task.isCancelled, !cancelledBeforeAdmission.contains(request.operationID) else {
+            throw OperationError(code: .cancelled)
+        }
+        guard !cleanupUncertain else { throw OperationError(code: .recoveryRequired) }
+        guard !closed.contains(request.sessionID), session.currentRevisionID == request.expectedRevisionID else {
+            throw OperationError(code: .revisionConflict)
+        }
+        let permissions = session.permissionSnapshot
+        switch action {
+        case .apply:
+            try permissions.authorize(.edit)
+        case .remove:
+            guard permissions.encrypted || permissions.locked else { throw OperationError(code: .unsupportedContent) }
+            try permissions.authorize(.removeProtection)
+        }
+        // Legacy Save carries no operation-scoped protection credential.
+        throw OperationError(code: .passwordRequired)
     }
 
     private func execute(_ request: OperationRequest, reporter: SchedulerReporter) async -> SchedulerCompletion<ResultValue> {
@@ -449,6 +581,12 @@ nonisolated struct ReaderMoveReservation: Sendable {
             case .t101OCR(let input): result = .t101OCR(try await executeT101OCR(request, input: input, reporter: reporter))
             case .editor(let input): result = .editor(try await executeEditor(request, input: input, reporter: reporter))
             case .forms(let action): result = .forms(try await executeForms(request, action: action, reporter: reporter))
+            case .protectionApply(let apply):
+                guard apply.reservation == request else { throw OperationError(code: .revisionConflict) }
+                result = .protectionCopy(try await publishProtectedCopy(request, apply: apply, reporter: reporter))
+            case .rasterRedaction(let redaction):
+                guard redaction.reservation == request else { throw OperationError(code: .revisionConflict) }
+                result = try await executeRasterRedaction(request, input: redaction, reporter: reporter)
             case .review(let command, let resources): result = .reviewCommitted(try await executeReview(request, command: command, resources: resources, reporter: reporter))
             case .reviewRead(let command, let selection): result = try await executeReviewRead(request, command: command, selection: selection, reporter: reporter)
             case .move(let move):
@@ -800,6 +938,224 @@ nonisolated struct ReaderMoveReservation: Sendable {
     private func publishCurrent(_ request: OperationRequest, selection: FileAccessSelection,
                                 reporter: SchedulerReporter) async throws -> DocumentSession {
         try await publishMoveRevision(request, selection: selection, reporter: reporter).0
+    }
+
+    private func executeRasterRedaction(_ reservation: OperationRequest, input: RasterRedactionInput,
+                                        reporter: SchedulerReporter) async throws -> ResultValue {
+        let session = try await current(reservation)
+        let request = input.request
+        guard !session.permissionSnapshot.encrypted else { throw OperationError(code: .unsupportedContent) }
+        try session.permissionSnapshot.authorize(.edit)
+        try session.permissionSnapshot.authorize(.copy)
+        let selected = try await selectedSource(session, operationID: request.operationID)
+        let destination: URL?
+        if let apply = input.apply {
+            let resolved = try await PlainLocalFileAccessProvider().resolve(apply.destination)
+            guard resolved.selectionID == apply.destination.id, resolved.selectionID != selected.0.id,
+                  resolved.url == apply.destination.selectedURL, !resolved.isStale else {
+                throw OperationError(code: .permissionDenied)
+            }
+            destination = resolved.url
+        } else {
+            destination = nil
+        }
+        let source = try await store.openCommittedSnapshot(sessionID: session.sessionID,
+            expectedBase: request.expectedRevisionID, operationID: request.operationID)
+        var stage: ReaderRevisionIO.Stage?
+        var publication: OutputPublicationReceipt?
+        let result: Result<ResultValue, any Error>
+        do {
+            guard source.revision.verificationState == .verified,
+                  let known = metadata(session.sessionID, binding: source.source.revision),
+                  known.description.manifest == source.revision.pageManifest,
+                  known.description.geometry.count == source.revision.pageManifest.pageIDs.count else {
+                throw OperationError(code: .verificationFailed)
+            }
+            let trusted = SanitizedRasterTrustedDocument(revision: source.source.revision,
+                pages: zip(source.revision.pageManifest.pageIDs, known.description.geometry).map {
+                    .init(pageID: $0.0, sourceGeometry: $0.1)
+                })
+            try Task.checkCancellation()
+            if let apply = input.apply {
+                let command = try request.requireRedactApply()
+                try command.validate(against: apply.manifest, trustedDocument: trusted)
+                guard [72.0, 144.0].contains(apply.manifest.render.dpi) else {
+                    throw OperationError(code: .unsupportedContent)
+                }
+                stage = try await allocatePageStage()
+            }
+            let stageID = UUID()
+            let descriptor = stage.map {
+                WorkerStageDescriptor(stageID: stageID, resourceIdentifier: $0.identity,
+                    byteLimit: WorkerTransportCodec.maximumStageBytes)
+            } ?? .readOnlyCorrelation(stageID)
+            var wire = FoundationStageRequest(transport: WorkerTransportRequest(schemaVersion: 1,
+                operation: request, sources: [source.source], stage: descriptor),
+                manifest: source.revision.pageManifest, phase: .rasterRedaction)
+            wire.redactionManifest = input.apply?.manifest
+            _ = await reporter.report(.phaseStarted(.worker))
+            let reply = try await client.executeRasterRedaction(wire, source: source.handle, stage: stage?.handle) {
+                [handle = source.handle, stage] in
+                await Self.retireProtectionApplyResources(source: handle, stage: stage)
+            }
+            if let error = reply.error { throw error }
+            guard let inspection = reply.inspection else { throw OperationError(code: .verificationFailed) }
+            try PermissionAuthorizer.authorizeRedaction(request: request, source: source.source, inspection: inspection.policy)
+            _ = await reporter.report(.phaseStarted(.validation))
+            if let apply = input.apply, let made = stage, let destination {
+                guard let receipt = reply.stage, let evidence = reply.redactionEvidence else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                let command = try request.requireRedactApply()
+                let bound = try VerifiedSanitizedRasterOutput.bind(manifest: apply.manifest, consent: command.consent,
+                    trustedDocument: trusted, stageReceipt: receipt, verifierEvidence: evidence)
+                let bytes = try await ReaderRevisionIO.rasterBytes(source, stage: made, receipt: bound.stageReceipt).bytes
+                try await FoundationRedactionReadback.verify(bytes, manifest: bound.manifest)
+                _ = await reporter.report(.phaseStarted(.publication))
+                guard try await current(reservation) == session else { throw OperationError(code: .revisionConflict) }
+                try Task.checkCancellation()
+                let published = try await exporter.publish(OutputPublicationRequest(transactionID: request.operationID,
+                    source: selected.0, expectedSource: selected.1, destination: apply.destination,
+                    artifact: OutputVerifiedFileArtifact(url: made.url, sha256: receipt.contentHash,
+                        byteCount: receipt.byteCount, verificationID: request.operationID), intent: .newCopy))
+                publication = published
+                guard published.transactionID == request.operationID, published.outputSHA256 == receipt.contentHash,
+                      published.byteCount == receipt.byteCount, published.backupURL == nil, published.cleanupWarning == nil else {
+                    throw OperationError(code: .recoveryRequired)
+                }
+                try await Task.detached {
+                    try ReaderRevisionIO.verifyPublishedBytes(destination, expected: bytes, receipt: published,
+                        openFlags: O_NOFOLLOW_ANY | O_NONBLOCK) { _ in }
+                }.value
+                result = .success(.redactionCopy(published))
+            } else {
+                guard input.apply == nil, let manifest = reply.redactionManifest else {
+                    throw OperationError(code: .verificationFailed)
+                }
+                try manifest.validate(against: trusted)
+                guard try await current(reservation) == session else { throw OperationError(code: .revisionConflict) }
+                try Task.checkCancellation()
+                result = .success(.redactionReview(manifest))
+            }
+        } catch is DocumentWorkerClient.UnconfirmedProtectionApplyDrain {
+            throw OperationError(code: .recoveryRequired)
+        } catch {
+            result = .failure(error)
+        }
+        let cleaned = await Self.retireProtectionApplyResources(source: source.handle, stage: stage)
+        if !cleaned { cleanupUncertain = true }
+        do {
+            guard cleaned else { throw OperationError(code: .recoveryRequired) }
+            return try result.get()
+        } catch {
+            if let publication {
+                recordEditorPublicationForInspection(session: session.sessionID,
+                    revision: source.source.revision, receipt: publication)
+                throw OperationError(code: .recoveryRequired)
+            }
+            throw error
+        }
+    }
+
+    private func publishProtectedCopy(_ reservation: OperationRequest, apply: ProtectionApplyInput,
+                                      reporter: SchedulerReporter) async throws -> OutputPublicationReceipt {
+        let session = try await current(reservation)
+        let request = apply.request
+        try session.permissionSnapshot.authorize(.edit)
+        guard !session.permissionSnapshot.encrypted else { throw OperationError(code: .unsupportedContent) }
+        let selected = try await selectedSource(session, operationID: request.operationID)
+        let destination = try await PlainLocalFileAccessProvider().resolve(apply.destination)
+        guard destination.selectionID == apply.destination.id, destination.selectionID != selected.0.id,
+              destination.url == apply.destination.selectedURL, !destination.isStale else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let source = try await store.openCommittedSnapshot(sessionID: session.sessionID,
+            expectedBase: request.expectedRevisionID, operationID: request.operationID)
+        var stage: ReaderRevisionIO.Stage?
+        var publication: OutputPublicationReceipt?
+        let result: Result<OutputPublicationReceipt, any Error>
+        do {
+            guard source.revision.verificationState == .verified,
+                  let known = metadata(session.sessionID, binding: source.source.revision),
+                  known.description.manifest == source.revision.pageManifest else {
+                throw OperationError(code: .verificationFailed)
+            }
+            try Task.checkCancellation()
+            let made = try await allocatePageStage()
+            stage = made
+            let wire = FoundationStageRequest(transport: WorkerTransportRequest(schemaVersion: 1,
+                operation: request, sources: [source.source], stage: WorkerStageDescriptor(stageID: UUID(),
+                    resourceIdentifier: made.identity, byteLimit: WorkerTransportCodec.maximumStageBytes)),
+                manifest: source.revision.pageManifest, phase: .protection)
+            _ = await reporter.report(.phaseStarted(.worker))
+            let reply = try await client.executeProtectionApply(wire, user: apply.user, owner: apply.owner,
+                source: source.handle, stage: made.handle) { [handle = source.handle] in
+                await Self.retireProtectionApplyResources(source: handle, stage: made)
+            }
+            // The client's strict decode also checks the exact bound source policy
+            // and the two received/two closed descriptor acknowledgement.
+            if let error = reply.error { throw error }
+            guard let receipt = reply.stage, let inspection = reply.inspection else {
+                throw OperationError(code: .verificationFailed)
+            }
+            _ = await reporter.report(.phaseStarted(.validation))
+            let verified = try await ReaderRevisionIO.rasterBytes(source, stage: made, receipt: receipt).bytes
+            let pages = inspection.pageCount
+            try await Task.detached {
+                try ReaderRevisionIO.verifyProtection(verified, user: apply.user, owner: apply.owner,
+                    restrictions: apply.restrictions, pageCount: pages)
+            }.value
+            _ = await reporter.report(.phaseStarted(.publication))
+            guard try await current(reservation) == session else { throw OperationError(code: .revisionConflict) }
+            try Task.checkCancellation()
+            // The publisher rebinds the selected source again and owns the exclusive rename.
+            let published = try await exporter.publish(OutputPublicationRequest(transactionID: request.operationID,
+                source: selected.0, expectedSource: selected.1, destination: apply.destination,
+                artifact: OutputVerifiedFileArtifact(url: made.url, sha256: receipt.contentHash,
+                    byteCount: receipt.byteCount, verificationID: request.operationID), intent: .newCopy))
+            publication = published
+            guard published.transactionID == request.operationID, published.outputSHA256 == receipt.contentHash,
+                  published.byteCount == receipt.byteCount, published.backupURL == nil, published.cleanupWarning == nil else {
+                throw OperationError(code: .recoveryRequired)
+            }
+            // Complete this readback even when cancellation arrives after the durable rename.
+            try await Task.detached {
+                try ReaderRevisionIO.verifyPublishedBytes(destination.url, expected: verified, receipt: published,
+                    openFlags: O_NOFOLLOW_ANY | O_NONBLOCK) { bytes in
+                    try ReaderRevisionIO.verifyProtection(bytes, user: apply.user, owner: apply.owner,
+                        restrictions: apply.restrictions, pageCount: pages)
+                }
+            }.value
+            result = .success(published)
+        } catch is DocumentWorkerClient.UnconfirmedProtectionApplyDrain {
+            // The client owns these resources until explicit signed recovery.
+            throw OperationError(code: .recoveryRequired)
+        } catch {
+            result = .failure(error)
+        }
+        let cleaned = await Self.retireProtectionApplyResources(source: source.handle, stage: stage)
+        if !cleaned { cleanupUncertain = true }
+        do {
+            guard cleaned else { throw OperationError(code: .recoveryRequired) }
+            return try result.get()
+        } catch {
+            // A recoveryRequired publisher failure may precede any receipt.
+            // Preserve it so the existing scheduler blocks further dispatch.
+            if let publication {
+                recordEditorPublicationForInspection(session: session.sessionID,
+                    revision: source.source.revision, receipt: publication)
+                throw OperationError(code: .recoveryRequired)
+            }
+            throw error
+        }
+    }
+
+    private static func retireProtectionApplyResources(source: FileHandle, stage: ReaderRevisionIO.Stage?) async -> Bool {
+        await Task.detached {
+            let sourceClosed = (try? source.close()) != nil
+            let stageCleaned = stage.map { ReaderRevisionIO.cleanup($0) } ?? true
+            return sourceClosed && stageCleaned
+        }.value
     }
 
     /// Same existing no-overwrite publisher and independent readback, with the
@@ -1309,7 +1665,14 @@ nonisolated enum ReaderRevisionIO {
     }
     static func published(_ url: URL, expected: Data, receipt: OutputPublicationReceipt,
                           manifest: PageManifest, bookmarks: [ReaderBookmark]) throws {
-        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        try verifyPublishedBytes(url, expected: expected, receipt: receipt, openFlags: O_NOFOLLOW) { bytes in
+            try outlines(bytes, manifest: manifest, expected: bookmarks)
+        }
+    }
+
+    fileprivate static func verifyPublishedBytes(_ url: URL, expected: Data, receipt: OutputPublicationReceipt,
+                                                 openFlags: Int32, verify: (Data) throws -> Void) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | openFlags)
         guard fd >= 0 else { throw OperationError(code: .recoveryRequired) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         do {
@@ -1317,11 +1680,40 @@ nonisolated enum ReaderRevisionIO {
             guard bytes == expected, FoundationStageHostIO.hash(bytes) == receipt.outputSHA256 else {
                 throw OperationError(code: .verificationFailed)
             }
-            try outlines(bytes, manifest: manifest, expected: bookmarks)
+            try verify(bytes)
         } catch {
             try handle.close(); throw error
         }
         try handle.close()
+    }
+
+    fileprivate static func verifyProtection(_ bytes: Data, user: EphemeralPDFCredential, owner: EphemeralPDFCredential,
+                                            restrictions: ProtectionUsageRestrictions, pageCount: Int) throws {
+        try autoreleasepool {
+            let wrong = ["t077-host-probe-a", "t077-host-probe-b", "t077-host-probe-c"].first { probe in
+                user.withBytes { $0 != Data(probe.utf8) } && owner.withBytes { $0 != Data(probe.utf8) }
+            }
+            guard let wrong, let locked = PDFDocument(data: bytes), locked.isEncrypted, locked.isLocked,
+                  !locked.unlock(withPassword: wrong), locked.isLocked else {
+                throw OperationError(code: .verificationFailed)
+            }
+            for (credential, role) in [(user, PDFDocumentPermissions.user), (owner, .owner)] {
+                guard let reopened = PDFDocument(data: bytes), reopened.isEncrypted, reopened.isLocked,
+                      credential.withPassword({ reopened.unlock(withPassword: $0) }), !reopened.isLocked,
+                      reopened.permissionsStatus == role, reopened.pageCount == pageCount else {
+                    throw OperationError(code: .verificationFailed)
+                }
+            }
+            let printBits: UInt32 = restrictions.canPrint ? 0x03 : 0
+            let copyBit: UInt32 = restrictions.canCopy ? 0x10 : 0
+            // Check both print qualities, changes, copying, comments and form entry.
+            guard let provider = CGDataProvider(data: bytes as CFData), let document = CGPDFDocument(provider),
+                  document.isEncrypted, !document.isUnlocked,
+                  user.withPassword({ $0.withCString { document.unlockWithPassword($0) } }), document.isUnlocked,
+                  document.numberOfPages == pageCount, document.accessPermissions.rawValue & 0xD7 == (printBits | copyBit) else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
     }
 }
 

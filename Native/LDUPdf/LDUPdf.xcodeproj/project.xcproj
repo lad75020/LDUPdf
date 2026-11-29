@@ -24,6 +24,8 @@
   ],
   "files": [
     { "path": "LDUPdfTests/Integration/ReviewAssetServiceTests.swift" },
+    { "path": "LDUPdfTests/Integration/RasterRedactionHostedTests.swift" },
+    { "path": "LDUPdfTests/Integration/SanitizationHostedTests.swift" },
     { "path": "LDUPdfTests/Integration/AnnotationServiceTests.swift" },
     { "path": "LDUPdfTests/Integration/ReaderTileQualificationTests.swift" },
     {

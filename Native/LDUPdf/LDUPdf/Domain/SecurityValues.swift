@@ -1057,7 +1057,7 @@ nonisolated enum RedactCommand: Codable, Sendable, Equatable {
     }
 }
 
-nonisolated struct TrustedSanitizedRasterVerifierEvidence: Sendable, Equatable {
+nonisolated struct TrustedSanitizedRasterVerifierEvidence: Codable, Sendable, Equatable {
     let operationID: UUID
     let baseRevision: RevisionBinding
     let candidatePDFSHA256: String
@@ -1067,6 +1067,26 @@ nonisolated struct TrustedSanitizedRasterVerifierEvidence: Sendable, Equatable {
     let decodedPageImageSHA256s: [String]
     let coreGraphicsRenderSHA256s: [String]
     let pdfKitRenderSHA256s: [String]
+}
+
+nonisolated extension TrustedSanitizedRasterVerifierEvidence {
+    init(from decoder: any Decoder) throws {
+        let c = try SecurityAdmission.container(decoder, ["operationID", "baseRevision", "candidatePDFSHA256",
+            "byteCount", "accountedByteCount", "objectCount", "decodedPageImageSHA256s",
+            "coreGraphicsRenderSHA256s", "pdfKitRenderSHA256s"])
+        self.init(operationID: try c.value(UUID.self, "operationID"),
+            baseRevision: try c.value(RevisionBinding.self, "baseRevision"),
+            candidatePDFSHA256: try c.value(String.self, "candidatePDFSHA256"),
+            byteCount: try c.value(Int64.self, "byteCount"),
+            accountedByteCount: try c.value(Int64.self, "accountedByteCount"),
+            objectCount: try c.value(Int.self, "objectCount"),
+            decodedPageImageSHA256s: try SecurityAdmission.array(String.self, in: c, "decodedPageImageSHA256s", limit: 8),
+            coreGraphicsRenderSHA256s: try SecurityAdmission.array(String.self, in: c, "coreGraphicsRenderSHA256s", limit: 8),
+            pdfKitRenderSHA256s: try SecurityAdmission.array(String.self, in: c, "pdfKitRenderSHA256s", limit: 8))
+        for hash in [candidatePDFSHA256] + decodedPageImageSHA256s + coreGraphicsRenderSHA256s + pdfKitRenderSHA256s {
+            try SecurityAdmission.canonicalHash(hash)
+        }
+    }
 }
 
 nonisolated struct VerifiedSanitizedRasterOutput: Sendable, Equatable {

@@ -74,7 +74,53 @@ nonisolated enum PermissionAuthorizer {
         case .pages, .compare, .create, .convert, .ocr: throw OperationError(code: .unsupportedContent)
         default: break
         }
-        // This bounded seam inspects one source; never authorize uninspected inputs.
+        try requireBoundInspection(request: request, source: source, inspection: inspection)
+        switch inspection.certificateSignatures {
+        case .unknown: throw OperationError(code: .verificationFailed)
+        case .absent: return nil
+        case .present:
+            guard changesPDF || request.outputIntent != nil else { return nil }
+            return SignatureInvalidationWarning(request: request, input: source.revision, action: action)
+        }
+    }
+
+    static func authorizeProtectionApply(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
+        _ = try request.requireProtectionApply()
+        try requireBoundInspection(request: request, source: source, inspection: inspection)
+        guard !inspection.permissions.encrypted else { throw OperationError(code: .unsupportedContent) }
+        try inspection.permissions.authorize(.edit)
+        switch inspection.certificateSignatures {
+        case .unknown: throw OperationError(code: .verificationFailed)
+        case .present: throw OperationError(code: .fidelityRequiresReview)
+        case .absent: break
+        }
+    }
+
+    static func authorizeRedaction(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
+        switch request.command {
+        case .redact(.prepare): _ = try request.requireRedactPrepare()
+        case .redact(.apply): _ = try request.requireRedactApply()
+        default: throw OperationError(code: .unsupportedContent)
+        }
+        try requireBoundInspection(request: request, source: source, inspection: inspection)
+        guard !inspection.permissions.encrypted else { throw OperationError(code: .unsupportedContent) }
+        try inspection.permissions.authorize(.edit)
+        try inspection.permissions.authorize(.copy)
+        switch inspection.certificateSignatures {
+        case .unknown: throw OperationError(code: .verificationFailed)
+        case .present: throw OperationError(code: .fidelityRequiresReview)
+        case .absent: break
+        }
+    }
+
+    private static func requireBoundInspection(
+        request: OperationRequest, source: WorkerSourceDescriptor, inspection: PermissionInspection
+    ) throws(OperationError) {
+        // This bounded seam inspects one source.
         guard (request.additionalSources ?? []).isEmpty else { throw OperationError(code: .unsupportedContent) }
         try source.revision.validate()
         try source.identity.validate()
@@ -91,13 +137,6 @@ nonisolated enum PermissionAuthorizer {
             guard output.input == source.revision else { throw OperationError(code: .revisionConflict) }
         }
         guard inspection.source == source else { throw OperationError(code: .verificationFailed) }
-        switch inspection.certificateSignatures {
-        case .unknown: throw OperationError(code: .verificationFailed)
-        case .absent: return nil
-        case .present:
-            guard changesPDF || request.outputIntent != nil else { return nil }
-            return SignatureInvalidationWarning(request: request, input: source.revision, action: action)
-        }
     }
 
     static func authorize(

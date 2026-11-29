@@ -27,6 +27,11 @@ nonisolated final class FoundationStageService: Sendable {
             if request.phase == .formSigningPreparation {
                 try request.validateForWorkerExecution(hasCredential: credential != nil)
                 guard sources.count == 1, stages.isEmpty else { throw OperationError(code: .verificationFailed) }
+            } else if request.phase == .protection {
+                _ = try request.protectionApplyRestrictions()
+            } else if request.phase == .rasterRedaction {
+                guard credential == nil else { throw OperationError(code: .unsupportedContent) }
+                try request.validateRasterRedaction()
             } else {
                 try request.requireImplementedPhase()
             }
@@ -125,6 +130,8 @@ private nonisolated struct FoundationStageProduct {
     let inspection: FoundationStageInspection?
     var pdfCreation: PDFCreationStageResult? = nil
     var conversion: T101StageResult? = nil
+    var redactionManifest: SanitizedRasterManifest? = nil
+    var redactionEvidence: TrustedSanitizedRasterVerifierEvidence? = nil
     var reviewComments: ReviewCommentListResult? = nil
     var formInventory: FormInventory? = nil
     var signingEligibility: FoundationSigningEligibility? = nil
@@ -252,7 +259,16 @@ private nonisolated final class FoundationStageJob: Sendable {
         do {
             guard NativeExecutionLane.begin(token) else { throw OperationError(code: .verificationFailed) }
             try safePoint()
-            try request.validateForWorkerExecution(hasCredential: credential != nil)
+            let applyRestrictions: ProtectionUsageRestrictions?
+            if request.phase == .protection {
+                applyRestrictions = try request.protectionApplyRestrictions()
+            } else if request.phase == .rasterRedaction {
+                try request.validateRasterRedaction()
+                applyRestrictions = nil
+            } else {
+                try request.validateForWorkerExecution(hasCredential: credential != nil)
+                applyRestrictions = nil
+            }
             // Comparison owns its complete read-only path BEFORE any legacy
             // single-source admission/read/edit dispatch. Never write a stage.
             if request.phase == .compare {
@@ -264,11 +280,11 @@ private nonisolated final class FoundationStageJob: Sendable {
             }
             guard sources.count == request.transport.sources.count,
                   (request.phase == .pageTransform || request.phase == .pdfCreation || sources.count == 1),
-                  stages.count == (request.phase.requiresStage ? 1 : 0) else {
+                  stages.count == (request.requiresStage ? 1 : 0) else {
                 throw OperationError(code: .verificationFailed)
             }
             let sourceBaselines: [ReceiverCapabilities.Stamp]
-            if request.phase.requiresStage {
+            if request.requiresStage {
                 let admission = try ReceiverCapabilities.admit(request.transport, sources: sources, stages: stages)
                 sourceBaselines = admission.0; stageBaseline = admission.1
             } else {
@@ -288,9 +304,29 @@ private nonisolated final class FoundationStageJob: Sendable {
                         baseline: sourceBaselines[index], safePoint: safePoint)
                 }
             }
-            let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
             // This scope drains Objective-C autoreleased native/PDFKit owners before any clean reply.
             let product: FoundationStageProduct = try autoreleasepool {
+                if let applyRestrictions {
+                    let (output, inspection) = try ProtectionService.apply(capturedInputs[0], request: request,
+                        restrictions: applyRestrictions, credential: credential, safePoint: safePoint)
+                    return FoundationStageProduct(bytes: output, inspection: inspection)
+                }
+                if request.phase == .rasterRedaction {
+                    let operation = request.transport.operation
+                    if let manifest = request.redactionManifest {
+                        let (output, evidence, inspection) = try RasterRedactionService.apply(source: capturedInputs[0],
+                            request: request, command: operation.requireRedactApply(), manifest: manifest, safePoint: safePoint)
+                        var product = FoundationStageProduct(bytes: output, inspection: inspection)
+                        product.redactionEvidence = evidence
+                        return product
+                    }
+                    let (manifest, inspection) = try RasterRedactionService.prepare(source: capturedInputs[0],
+                        request: request, command: operation.requireRedactPrepare(), safePoint: safePoint)
+                    var product = FoundationStageProduct(bytes: nil, inspection: inspection)
+                    product.redactionManifest = manifest
+                    return product
+                }
+                let secret = try credential.map { try EphemeralPDFCredential(wireBytes: $0) }
                 if request.phase == .pdfCreation {
                     guard secret == nil else { throw OperationError(code: .unsupportedContent) }
                     let (output, verification) = try PDFCreationWorker.render(request, inputs: capturedInputs, safePoint: safePoint)
@@ -767,7 +803,7 @@ private nonisolated final class FoundationStageJob: Sendable {
             }
             if request.phase == .pageTransform { try validatePageBudget(product) }
             if request.phase.isEditingStage {
-                guard (product.bytes != nil) == request.phase.requiresStage else { throw OperationError(code: .verificationFailed) }
+                guard (product.bytes != nil) == request.requiresStage else { throw OperationError(code: .verificationFailed) }
                 if let artifact = product.imageExtraction {
                     guard request.phase == .imageExtract, let output = product.bytes,
                           output.count == artifact.byteCount, ReceiverCapabilities.hash(output) == artifact.sha256 else {
@@ -796,6 +832,15 @@ private nonisolated final class FoundationStageJob: Sendable {
             #if DEBUG
             if probe?.forcesCleanupFailure == true { throw OperationError(code: .verificationFailed) }
             #endif
+            if request.phase == .rasterRedaction {
+                let operation = request.transport.operation
+                var reply = FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
+                    revision: request.replyCorrelation, stageID: request.transport.stage.stageID,
+                    inspection: product.inspection, stage: receipt, error: nil, cleanup: nil)
+                reply.redactionManifest = product.redactionManifest
+                reply.redactionEvidence = product.redactionEvidence
+                try reply.validateRasterRedactionPayload(for: request)
+            }
             if request.phase.isEditingStage { try validateEditingProduct(product, receipt: receipt) }
             if request.phase.isConversionStage {
                 guard let result = product.conversion else { throw OperationError(code: .verificationFailed) }
@@ -977,7 +1022,7 @@ private nonisolated final class FoundationStageJob: Sendable {
         }
         guard terminal.deliver else { return }
         // Cancellation during the final close seam cannot return a read-only
-        // comparison/comment result or a publishable comment artifact.
+        // result or a publishable artifact for the phases fenced here.
         let readOnlyReview = request.phase == .formInventory || request.phase == .reviewList || request.phase == .reviewExport || request.phase == .pdfCreation
             || request.usesT101Cancellation
         let finalError = (request.phase == .compare || readOnlyReview) && terminal.cancelled ? OperationError(code: .cancelled) : checkedError
@@ -998,6 +1043,8 @@ private nonisolated final class FoundationStageJob: Sendable {
             error: clean ? finalError : OperationError(code: .verificationFailed), cleanup: ack)
         #endif
         if clean, finalError == nil {
+            result.redactionManifest = product?.redactionManifest
+            result.redactionEvidence = product?.redactionEvidence
             result.reviewComments = product?.reviewComments
             result.formInventory = product?.formInventory
             result.signingEligibility = product?.signingEligibility

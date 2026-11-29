@@ -1,10 +1,15 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "../EngineAdapter/TextEditingSupport/T033TextNative.h"
 #import "../EngineAdapter/PageTransformNative.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, LDUPdfApplyInventoryError) {
+    LDUPdfApplyInventoryErrorUnverifiedRelationship = 10
+};
 
 #if DEBUG
 /// Inert development declaration. Implemented ONLY by the test compilation TU,
@@ -375,6 +380,9 @@ NS_ASSUME_NONNULL_BEGIN
     NS_SWIFT_NAME(applyGeneratedOutline(_:candidate:beforePreorder:afterPreorder:operationKind:selectedID:));
 + (nullable NSData *)preservationPDF:(NSData *)data password:(nullable NSString *)password
     error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(preservation(_:password:));
+/// Apply-only inventory of the unlocked document used for the flat page-tree proof.
++ (nullable NSData *)applyPreservationDocument:(CGPDFDocumentRef)document byteCount:(NSUInteger)byteCount
+    error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(applyPreservation(_:byteCount:));
 #if DEBUG
 + (nullable NSData *)perturbReaderOutlineQualificationPDF:(NSData *)data mode:(NSString *)mode
     error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(perturbReaderOutlineQualification(_:mode:));

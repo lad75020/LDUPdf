@@ -1300,20 +1300,42 @@ NSData* DelimitUndeclaredLengthFontProgram(CGPDFDictionaryRef dictionary, CGPDFD
 // Independent CoreGraphics graph inspection. No PDFium self-reopen can certify
 // these values. Bounded traversal rejects cycles/unknowns instead of dropping them.
 struct CGInventory {
+    enum class Mode { legacy, reader, protectionApply };
+    enum class DictionaryKind { regular, stream, pageContent };
     size_t nodes = 0, bytes = 0;
-    bool reader = false;
+    Mode mode;
     std::map<CGPDFDictionaryRef, NSInteger> outlineIDs;
     std::set<const void*> active;
     std::map<CGPDFDictionaryRef, size_t> pages;
+    explicit CGInventory(Mode mode) : mode(mode) {}
+    bool isApply() const { return mode == Mode::protectionApply; }
     void budget(size_t n = 0) {
         if (++nodes > 100000 || n > kOutputLimit - bytes) StageFail(2);
         bytes += n;
     }
+    void checkSkippedStreamValue(const std::string& key, CGPDFObjectRef value) {
+        budget(key.size());
+        if (!value) StageFail(LDUPdfApplyInventoryErrorUnverifiedRelationship);
+        const auto type = CGPDFObjectGetType(value);
+        const auto scalar = key == "Filter" ? kCGPDFObjectTypeName : kCGPDFObjectTypeNull;
+        if (key == "Length" ? type == kCGPDFObjectTypeInteger : type == scalar) return;
+        CGPDFArrayRef array = nullptr;
+        if (key == "Length" || type != kCGPDFObjectTypeArray ||
+            !CGPDFObjectGetValue(value, kCGPDFObjectTypeArray, &array) || !array ||
+            CGPDFArrayGetCount(array) > 10000) StageFail(LDUPdfApplyInventoryErrorUnverifiedRelationship);
+        for (size_t index = 0, count = CGPDFArrayGetCount(array); index < count; ++index) {
+            budget();
+            CGPDFObjectRef item = nullptr;
+            if (!CGPDFArrayGetObject(array, index, &item) || !item || CGPDFObjectGetType(item) != scalar)
+                StageFail(LDUPdfApplyInventoryErrorUnverifiedRelationship);
+        }
+    }
     id object(CGPDFObjectRef value, unsigned depth = 0);
-    id dictionary(CGPDFDictionaryRef dictionary, unsigned depth, bool pageRoot = false, bool streamDictionary = false) {
+    id dictionary(CGPDFDictionaryRef dictionary, unsigned depth, DictionaryKind kind = DictionaryKind::regular) {
         if (!dictionary || depth > 32) StageFail(5);
         auto page = pages.find(dictionary);
-        if (!pageRoot && page != pages.end()) return @[@"page", @(page->second)];
+        if (page != pages.end() && (!isApply() || kind == DictionaryKind::regular))
+            return @[@"page", @(page->second)];
         if (!active.insert(dictionary).second) StageFail(5);
         struct Values { std::vector<std::pair<std::string, CGPDFObjectRef>> values; bool failed = false; } values;
         CGPDFDictionaryApplyFunction(dictionary, [](const char* key, CGPDFObjectRef value, void* context) {
@@ -1327,21 +1349,27 @@ struct CGInventory {
         std::sort(values.values.begin(), values.values.end(), [](auto& a, auto& b) { return a.first < b.first; });
         NSMutableArray* result = [NSMutableArray array];
         for (auto& entry : values.values) {
-            if (streamDictionary && (entry.first == "Length" || entry.first == "Filter" || entry.first == "DecodeParms")) continue;
+            if (kind != DictionaryKind::regular &&
+                (entry.first == "Length" || entry.first == "Filter" || entry.first == "DecodeParms")) {
+                if (isApply()) checkSkippedStreamValue(entry.first, entry.second);
+                continue;
+            }
+            if (isApply() && (entry.first == "Parent" || kind == DictionaryKind::pageContent))
+                StageFail(LDUPdfApplyInventoryErrorUnverifiedRelationship);
             budget(entry.first.size());
             NSString* key = [[NSString alloc] initWithBytes:entry.first.data() length:entry.first.size() encoding:NSUTF8StringEncoding];
             if (!key) StageFail(5);
-            // Parent back edges are represented by presence. Forward Kids/Fields
-            // retain their complete hierarchy; page refs retain exact ordinals.
+            // Legacy inventory represents Parent by presence. Forward Kids/Fields
+            // retain their hierarchy, and page references retain their ordinals.
             id item;
             auto outline = outlineIDs.find(dictionary);
             const bool link = entry.first == "Parent" || entry.first == "Prev" || entry.first == "Next" ||
                 entry.first == "First" || entry.first == "Last";
-            if (reader && outline != outlineIDs.end() && link) {
+            if (mode == Mode::reader && outline != outlineIDs.end() && link) {
                 CGPDFDictionaryRef target = nullptr;
                 if (!CGPDFObjectGetValue(entry.second, kCGPDFObjectTypeDictionary, &target) || !outlineIDs.count(target)) StageFail(5);
                 item = @[@"outline-link", @(outlineIDs.at(target))];
-            } else if (!reader && entry.first == "Parent") item = @[@"parent"];
+            } else if (mode == Mode::legacy && entry.first == "Parent") item = @[@"parent"];
             else item = object(entry.second, depth + 1);
             [result addObject:@[key, item]];
         }
@@ -1395,13 +1423,15 @@ id CGInventory::object(CGPDFObjectRef value, unsigned depth) {
         }
         case kCGPDFObjectTypeStream: {
             CGPDFStreamRef stream; if (!CGPDFObjectGetValue(value, kCGPDFObjectTypeStream, &stream)) StageFail(4);
+            auto properties = CGPDFStreamGetDictionary(stream);
+            id checked = isApply() ? dictionary(properties, depth + 1, DictionaryKind::stream) : nil;
             CGPDFDataFormat format; CFDataRef data = CGPDFStreamCopyData(stream, &format);
             if (!data) StageFail(5);
-            NSData* decoded = DelimitUndeclaredLengthFontProgram(CGPDFStreamGetDictionary(stream), format,
-                CFBridgingRelease(data));
+            NSData* decoded = DelimitUndeclaredLengthFontProgram(properties, format, CFBridgingRelease(data));
             budget(decoded.length);
             // Decode success alone does not prove image semantics; retain format.
-            return @[@"stream", dictionary(CGPDFStreamGetDictionary(stream), depth + 1, false, true), @(format), [decoded base64EncodedStringWithOptions:0]];
+            return @[@"stream", checked ?: dictionary(properties, depth + 1, DictionaryKind::stream),
+                @(format), [decoded base64EncodedStringWithOptions:0]];
         }
     }
     StageFail(5);
@@ -1957,26 +1987,25 @@ struct ReaderOutlineGraph {
     }
 };
 
-NSData* IndependentInventory(NSData* bytes, NSString* password, bool reader = false) {
-    if (bytes.length == 0 || bytes.length > kOutputLimit) StageFail(2);
-    CGDocumentOwner document(bytes, password);
-    size_t count = CGPDFDocumentGetNumberOfPages(document.get());
+NSData* DocumentInventory(CGPDFDocumentRef document, CGInventory::Mode mode) {
+    size_t count = CGPDFDocumentGetNumberOfPages(document);
     if (count == 0 || count > 1000) StageFail(2);
-    CGInventory inventory;
+    CGInventory inventory(mode);
     for (size_t index = 1; index <= count; ++index) {
-        CGPDFPageRef page = CGPDFDocumentGetPage(document.get(), index);
+        CGPDFPageRef page = CGPDFDocumentGetPage(document, index);
         if (!page || !CGPDFPageGetDictionary(page)) StageFail(4);
         inventory.pages.emplace(CGPDFPageGetDictionary(page), index);
     }
     NSMutableArray* root = [NSMutableArray array];
-    CGPDFDictionaryRef catalog = CGPDFDocumentGetCatalog(document.get());
+    CGPDFDictionaryRef catalog = CGPDFDocumentGetCatalog(document);
     if (!catalog) StageFail(4);
     // Reader mode refuses encryption; it never silently expands that profile.
-    if (reader && CGPDFDocumentIsEncrypted(document.get())) StageFail(5);
+    const bool reader = mode == CGInventory::Mode::reader;
+    if (reader && CGPDFDocumentIsEncrypted(document)) StageFail(5);
     std::unique_ptr<ReaderOutlineGraph> outlines;
     if (reader) {
         outlines = std::make_unique<ReaderOutlineGraph>(catalog);
-        inventory.reader = true; inventory.outlineIDs = outlines->ids;
+        inventory.outlineIDs = outlines->ids;
     }
     // Every catalog entry except the structurally rewritten page tree is compared.
     struct CatalogKeys { std::vector<std::string> keys; bool failed = false; } keys;
@@ -1989,15 +2018,23 @@ NSData* IndependentInventory(NSData* bytes, NSString* password, bool reader = fa
     std::sort(keys.keys.begin(), keys.keys.end());
     for (auto& key : keys.keys) {
         if (key == "Pages") continue;
+        if (inventory.isApply() && key == "Parent") StageFail(LDUPdfApplyInventoryErrorUnverifiedRelationship);
         CGPDFObjectRef object;
         if (!CGPDFDictionaryGetObject(catalog, key.c_str(), &object)) StageFail(4);
         id value = reader && key == "Outlines" ? outlines->canonical(inventory) : inventory.object(object);
         [root addObject:@[[NSString stringWithUTF8String:key.c_str()], value]];
     }
-    CGPDFDictionaryRef info = CGPDFDocumentGetInfo(document.get());
+    CGPDFDictionaryRef info = CGPDFDocumentGetInfo(document);
     [root addObject:@[@"Info", info ? inventory.dictionary(info, 0) : @[@"absent"]]];
     for (size_t index = 1; index <= count; ++index) {
-        CGPDFDictionaryRef page = CGPDFPageGetDictionary(CGPDFDocumentGetPage(document.get(), index));
+        CGPDFDictionaryRef page = CGPDFPageGetDictionary(CGPDFDocumentGetPage(document, index));
+        if (inventory.isApply()) {
+            // Apply compares decoded page content separately. Admit only
+            // dictionary-free stream parameters on that path too.
+            CGPDFStreamRef contents = nullptr;
+            if (CGPDFDictionaryGetStream(page, "Contents", &contents) && contents)
+                inventory.dictionary(CGPDFStreamGetDictionary(contents), 0, CGInventory::DictionaryKind::pageContent);
+        }
         // Full annotation dictionaries include link actions/destinations, widget
         // definitions, values/appearance streams, not just annotation counts.
         CGPDFObjectRef annotations;
@@ -2021,6 +2058,12 @@ NSData* IndependentInventory(NSData* bytes, NSString* password, bool reader = fa
     NSData* result = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingSortedKeys error:&error];
     if (!result || result.length > kOutputLimit) StageFail(2);
     return result;
+}
+
+NSData* IndependentInventory(NSData* bytes, NSString* password, bool reader = false) {
+    if (bytes.length == 0 || bytes.length > kOutputLimit) StageFail(2);
+    CGDocumentOwner document(bytes, password);
+    return DocumentInventory(document.get(), reader ? CGInventory::Mode::reader : CGInventory::Mode::legacy);
 }
 
 #if DEBUG
@@ -2835,6 +2878,16 @@ id StageError(NSError** error, NSInteger code) {
 + (NSData*)preservationPDF:(NSData*)data password:(NSString*)password error:(NSError**)error {
     @try { try { return IndependentInventory(data, password); }
         catch (const StageFailure& failure) { return StageError(error, failure.code); }
+        catch (...) { return StageError(error, 4); }
+    } @catch (NSException* exception) { return StageError(error, 4); }
+}
++ (NSData*)applyPreservationDocument:(CGPDFDocumentRef)document byteCount:(NSUInteger)byteCount error:(NSError**)error {
+    @try {
+        try {
+            if (byteCount == 0 || byteCount > kOutputLimit) StageFail(2);
+            if (!CGPDFDocumentIsUnlocked(document)) StageFail(6);
+            return DocumentInventory(document, CGInventory::Mode::protectionApply);
+        } catch (const StageFailure& failure) { return StageError(error, failure.code); }
         catch (...) { return StageError(error, 4); }
     } @catch (NSException* exception) { return StageError(error, 4); }
 }

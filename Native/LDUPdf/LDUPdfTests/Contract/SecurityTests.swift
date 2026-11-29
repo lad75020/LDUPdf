@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import Testing
 @testable import LDUPdf
 
@@ -484,11 +485,17 @@ nonisolated struct SecurityValueTests {
                 let scheduled = await scheduler.snapshot(for: request.operationID)
                 #expect(scheduled == nil)
                 for input in inputs {
+                    let expected: OperationError
+                    if case .protect(let protection) = command, case .apply = protection.command, case .save = input {
+                        expected = OperationError(code: .passwordRequired)
+                    } else {
+                        expected = refusal
+                    }
                     do {
                         let _ = try await reader.perform(request, input: input)
-                        Issue.record("Admitted security command reached legacy reader execution")
+                        Issue.record("Admitted security command unexpectedly succeeded through legacy reader dispatch")
                     } catch {
-                        #expect(error as? OperationError == refusal)
+                        #expect(error as? OperationError == expected)
                     }
                 }
                 let after = try await reader.snapshot(session: opened.sessionID)
@@ -822,6 +829,444 @@ nonisolated struct SecurityValueTests {
         let extra = rasterPage(media: box, crop: box, dpi: 300, pixelWidth: 126, pixelHeight: 125)
         #expect(throws: OperationError(code: .unsupportedContent)) {
             try manifest(render: render, pages: [extra]).validate()
+        }
+    }
+}
+
+@Suite("T077 protection stage schema admission")
+nonisolated struct T077ProtectionStageSchemaTests {
+    @Test func admitsApplyAndRemoveProtectionPhase() throws {
+        let operation = OperationRequest(operationID: UUID(), sessionID: .init(rawValue: UUID()),
+            expectedRevisionID: .init(rawValue: UUID()), command: .reader(command: .describe), idempotencyKey: UUID())
+        let bytes = T048SyntheticPDF.pdf([T048SyntheticPDF.a1])
+        let hash = FoundationStageHostIO.hash(bytes)
+        let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: .init(revisionID: operation.expectedRevisionID, contentHash: hash),
+            identity: .init(resourceIdentifier: Data(repeating: 1, count: 16), contentHash: hash),
+            byteCount: Int64(bytes.count))
+        let stage = WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: Data(repeating: 2, count: 16),
+            byteLimit: WorkerTransportCodec.maximumStageBytes)
+        let control = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation,
+            sources: [source], stage: stage), manifest: PageManifest(pageIDs: [.init(rawValue: UUID())]), phase: .readerInspect)
+        let encoder = JSONEncoder()
+        let controlBytes = try encoder.encode(control)
+        let admittedControl = try WorkerTransportCodec.decode(FoundationStageRequest.self, controlBytes)
+        try #require(admittedControl == control)
+        try admittedControl.validateForWorkerExecution(hasCredential: false)
+        let envelope = try #require(JSONSerialization.jsonObject(with: controlBytes) as? [String: Any])
+
+        let restrictions = ProtectionUsageRestrictions(canCopy: false, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: false, canPrint: false)
+        let intents: [(String, ProtectionAction)] = [("apply", .apply(restrictions)), ("remove", .remove)]
+        for (name, intent) in intents {
+            let protect = OperationRequest(operationID: operation.operationID, sessionID: operation.sessionID,
+                expectedRevisionID: operation.expectedRevisionID,
+                command: .protect(.init(revisionID: operation.expectedRevisionID, command: intent)),
+                idempotencyKey: operation.idempotencyKey)
+            try protect.validate()
+            var wire = envelope
+            var transport = try #require(wire["transport"] as? [String: Any])
+            transport["operation"] = try JSONSerialization.jsonObject(with: encoder.encode(protect))
+            wire["transport"] = transport
+            wire["phase"] = "protection"
+            let encoded = try JSONSerialization.data(withJSONObject: wire, options: .sortedKeys)
+            let decoded: FoundationStageRequest
+            do {
+                decoded = try WorkerTransportCodec.decode(FoundationStageRequest.self, encoded)
+            } catch {
+                Issue.record("T077 schema-admission RED for protection \(name): \(error)")
+                continue
+            }
+            let roundTrip = try JSONSerialization.jsonObject(with: encoder.encode(decoded))
+            #expect(try JSONSerialization.data(withJSONObject: roundTrip, options: .sortedKeys) == encoded)
+            #expect(decoded.transport.operation == protect)
+        }
+    }
+}
+
+extension T077ProtectionStageSchemaTests {
+    @Test func protectionRejectsNoncanonicalOrUnboundRequests() throws {
+        let request = Self.protectionRequest()
+        let wire = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any])
+        let transport = try #require(wire["transport"] as? [String: Any])
+        let operation = try #require(transport["operation"] as? [String: Any])
+        let source = try #require((transport["sources"] as? [[String: Any]])?.first)
+        let revision = try #require(source["revision"] as? [String: Any])
+        let stage = try #require(transport["stage"] as? [String: Any])
+        let command = try #require(operation["command"] as? [String: Any])
+        let protect = try #require(command["protect"] as? [String: Any])
+        let pageIDs = try #require((wire["manifest"] as? [String: Any])?["pageIDs"] as? [[String: Any]])
+        let page = try #require(pageIDs.first)
+
+        func replacing(_ object: [String: Any], _ key: String, _ value: Any) -> [String: Any] {
+            object.merging([key: value]) { _, replacement in replacement }
+        }
+        func replacingTransport(_ key: String, _ value: Any) -> [String: Any] {
+            replacing(wire, "transport", replacing(transport, key, value))
+        }
+        func replacingOperation(_ key: String, _ value: Any) -> [String: Any] {
+            replacingTransport("operation", replacing(operation, key, value))
+        }
+        func replacingCommand(_ value: [String: Any]) -> [String: Any] {
+            replacingOperation("command", ["protect": value])
+        }
+
+        let wrongID = UUID().uuidString
+        let oversizedPages = (0..<1_001).map { _ in ["rawValue": UUID().uuidString] }
+        let variants: [(String, [String: Any])] = [
+            ("object phase", replacing(wire, "phase", ["protection": [:] as [String: Any]])),
+            ("other phase", replacing(wire, "phase", "readerInspect")),
+            ("reader carrier", replacingOperation("command", ["reader": ["command": ["describe": [:] as [String: Any]]]])),
+            ("multiple command groups", replacingOperation("command", replacing(command, "reader",
+                ["command": ["describe": [:] as [String: Any]]]))),
+            ("empty unrelated sideband", replacing(wire, "readerBookmarks", [String]())),
+            ("null sideband", replacing(wire, "consent", NSNull())),
+            ("credential field", replacing(wire, "credential", true)),
+            ("no source", replacingTransport("sources", [[String: Any]]())),
+            ("multiple sources", replacingTransport("sources", [source, source])),
+            ("wrong source operation", replacingTransport("sources", [replacing(source, "operationID", wrongID)])),
+            ("wrong source session", replacingTransport("sources", [replacing(source, "sessionID", ["rawValue": wrongID])])),
+            ("wrong source revision", replacingTransport("sources", [
+                replacing(source, "revision", replacing(revision, "revisionID", ["rawValue": wrongID]))
+            ])),
+            ("wrong source hash", replacingTransport("sources", [
+                replacing(source, "revision", replacing(revision, "contentHash", String(repeating: "b", count: 64)))
+            ])),
+            ("wrong intent revision", replacingCommand(replacing(protect, "revisionID", ["rawValue": wrongID]))),
+            ("empty additional sources field", replacingOperation("additionalSources", [[String: Any]]())),
+            ("invalid remove payload", replacingCommand(replacing(protect, "command", ["remove": ["authenticatedRole": "owner"]]))),
+            ("credential in intent", replacingCommand(replacing(protect, "ownerPassword", true))),
+            ("coerced policy Boolean", replacingCommand(replacing(protect, "command", ["apply": [
+                "canCopy": "false", "canEdit": false, "canAnnotate": false, "canFill": false, "canSign": false, "canPrint": false
+            ] as [String: Any]]))),
+            ("empty manifest", replacing(wire, "manifest", ["pageIDs": [[String: Any]]()])),
+            ("duplicate pages", replacing(wire, "manifest", ["pageIDs": [page, page]])),
+            ("oversized manifest", replacing(wire, "manifest", ["pageIDs": oversizedPages])),
+            ("correlation-only stage", replacingTransport("stage", replacing(
+                replacing(stage, "resourceIdentifier", ""), "byteLimit", 0))),
+            ("source alias", replacingTransport("stage", replacing(stage, "resourceIdentifier",
+                request.transport.sources[0].identity.resourceIdentifier.base64EncodedString()))),
+            ("coerced stage limit", replacingTransport("stage", replacing(stage, "byteLimit", "1024")))
+        ]
+        _ = try WorkerTransportCodec.decode(FoundationStageRequest.self, JSONEncoder().encode(request))
+        for (name, variant) in variants {
+            let bytes = try JSONSerialization.data(withJSONObject: variant)
+            #expect(throws: OperationError.self, "\(name)") {
+                try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes)
+            }
+        }
+    }
+
+    @MainActor @Test func admittedProtectionStillRefusesDirectExecution() async throws {
+        let request = Self.protectionRequest()
+        let bytes = try JSONEncoder().encode(request)
+        let decoded = try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes)
+        let transportBytes = try JSONEncoder().encode(decoded.transport)
+        let refusal = OperationError(code: .unsupportedContent)
+        #expect(throws: refusal) { try decoded.validate() }
+        #expect(throws: refusal) { try decoded.validateForExecution() }
+        #expect(throws: refusal) { try decoded.validateForWorkerExecution(hasCredential: false) }
+        #expect(throws: refusal) { try decoded.validateForWorkerExecution(hasCredential: true) }
+        #expect(throws: refusal) { try WorkerTransportCodec.validate(decoded.transport) }
+        #expect(throws: refusal) { try WorkerTransportCodec.decodeRequest(transportBytes) }
+        let client = DocumentWorkerClient()
+        defer { client.close() }
+        await #expect(throws: refusal) {
+            try await client.execute(decoded, credential: nil, sources: [], stages: [])
+        }
+    }
+
+    @MainActor @Test func typedApplyLeavesGenericExecutionClosed() async throws {
+        let restrictions = ProtectionUsageRestrictions(canCopy: true, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: false, canPrint: false)
+        let request = Self.protectionRequest(action: .apply(restrictions))
+        #expect(try request.protectionApplyRestrictions() == restrictions)
+        #expect(throws: OperationError(code: .unsupportedContent)) {
+            try Self.protectionRequest().protectionApplyRestrictions()
+        }
+        let refusal = OperationError(code: .unsupportedContent)
+        #expect(throws: refusal) { try request.validate() }
+        #expect(throws: refusal) { try request.validateForExecution() }
+        #expect(throws: refusal) { try request.validateForWorkerExecution(hasCredential: true) }
+        #expect(throws: refusal) { try WorkerTransportCodec.validate(request.transport) }
+        let client = DocumentWorkerClient()
+        defer { client.close() }
+        let credential = try EphemeralPDFCredential(password: "test-only-legacy")
+        await #expect(throws: refusal) {
+            try await client.execute(request, credential: credential, sources: [], stages: [])
+        }
+        await #expect(throws: refusal) {
+            try await client.execute(request.transport, sources: [], stages: [])
+        }
+    }
+
+    @Test func applyAuthorizationRequiresExactPlainUnsignedEditableSource() throws {
+        let request = Self.protectionRequest(action: .apply(.init(canCopy: true, canEdit: false, canAnnotate: false,
+            canFill: false, canSign: false, canPrint: false)))
+        let source = request.transport.sources[0]
+        let swapped = Self.protectionRequest().transport.sources[0]
+        func authorize(_ signatures: CertificateSignaturePresence, bound: WorkerSourceDescriptor? = nil,
+                       encrypted: Bool = false, editable: Bool = true) throws {
+            let permissions = PermissionSnapshot(encrypted: encrypted, locked: false, authenticatedRole: .owner,
+                canCopy: true, canEdit: editable, canAnnotate: true, canFill: true, canSign: true, canPrint: true)
+            try PermissionAuthorizer.authorizeProtectionApply(request: request.transport.operation,
+                source: source, inspection: .init(source: bound ?? source, permissions: permissions, certificateSignatures: signatures))
+        }
+        try authorize(.absent)
+        #expect(throws: OperationError(code: .fidelityRequiresReview)) { try authorize(.present) }
+        #expect(throws: OperationError(code: .verificationFailed)) { try authorize(.unknown) }
+        #expect(throws: OperationError(code: .verificationFailed)) { try authorize(.absent, bound: swapped) }
+        #expect(throws: OperationError(code: .unsupportedContent)) { try authorize(.absent, encrypted: true) }
+        #expect(throws: OperationError(code: .permissionDenied)) { try authorize(.absent, editable: false) }
+    }
+
+    private static func protectionRequest(action: ProtectionAction = .remove) -> FoundationStageRequest {
+        let revision = RevisionID(rawValue: UUID())
+        let operation = OperationRequest(operationID: UUID(), sessionID: .init(rawValue: UUID()),
+            expectedRevisionID: revision, command: .protect(.init(revisionID: revision, command: action)), idempotencyKey: UUID())
+        let hash = String(repeating: "a", count: 64)
+        let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: operation.sessionID,
+            revision: .init(revisionID: revision, contentHash: hash),
+            identity: .init(resourceIdentifier: Data(repeating: 1, count: 16), contentHash: hash), byteCount: 1)
+        let stage = WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: Data(repeating: 2, count: 16), byteLimit: 1024)
+        return FoundationStageRequest(transport: .init(schemaVersion: 1, operation: operation, sources: [source], stage: stage),
+            manifest: .init(pageIDs: [.init(rawValue: UUID())]), phase: .protection)
+    }
+}
+
+@Suite("T077 live protection refusals")
+nonisolated struct T077ProtectionRefusalTests {
+    @MainActor @Test func refusesApplyWithoutPasswordAndRemovalAsUser() async throws {
+        let root = try physicalTestTemporaryDirectory().appendingPathComponent("T077-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("private")
+        let copy = root.appendingPathComponent("new.pdf")
+        let output = FileAccessSelection(id: UUID(), selectedURL: copy, role: .outputWrite)
+        let reader = try ReaderDocumentService(store: SessionStore(rootURL: workspace), workspaceURL: workspace,
+                                               client: DocumentWorkerClient())
+        do {
+            let plainURL = root.appendingPathComponent("plain.pdf")
+            let plainBytes = T048SyntheticPDF.pdf(T048SyntheticPDF.a)
+            try plainBytes.write(to: plainURL, options: .withoutOverwriting)
+            let plain = try await reader.open(.init(id: UUID(), selectedURL: plainURL, role: .sourceRead))
+            try #require(!plain.permissionSnapshot.encrypted)
+            try #require(plain.permissionSnapshot.canEdit)
+            let restrictions = ProtectionUsageRestrictions(canCopy: false, canEdit: false, canAnnotate: false,
+                canFill: false, canSign: false, canPrint: false)
+            try await assertRefusal(.apply(restrictions), code: .passwordRequired, session: plain,
+                                    source: plainURL, bytes: plainBytes, output: output, reader: reader)
+
+            let encryptedURL = root.appendingPathComponent("encrypted.pdf")
+            let encryptedBytes = try await Task.detached {
+                try NativeExecutionLane.queue.sync { try autoreleasepool { try Self.encryptedFixture() } }
+            }.value
+            try encryptedBytes.write(to: encryptedURL, options: .withoutOverwriting)
+            let encrypted = try await reader.open(.init(id: UUID(), selectedURL: encryptedURL, role: .sourceRead),
+                credential: EphemeralPDFCredential(password: "fixture-user"))
+            try #require(encrypted.permissionSnapshot.encrypted)
+            try #require(!encrypted.permissionSnapshot.locked)
+            try #require(encrypted.permissionSnapshot.authenticatedRole == .user)
+            try await assertRefusal(.remove, code: .permissionDenied, session: encrypted,
+                                    source: encryptedURL, bytes: encryptedBytes, output: output, reader: reader)
+        } catch {
+            let _: Void? = try? await reader.finish()
+            throw error
+        }
+        try await reader.finish()
+    }
+
+    @MainActor private func assertRefusal(_ action: ProtectionAction, code: OperationErrorCode, session: DocumentSession,
+        source: URL, bytes: Data, output: FileAccessSelection, reader: ReaderDocumentService) async throws {
+        let revision = try #require(session.currentRevisionID)
+        let destination = try #require(output.selectedOutputURL)
+        let request = OperationRequest(operationID: UUID(), sessionID: session.sessionID, expectedRevisionID: revision,
+            command: .protect(.init(revisionID: revision, command: action)), idempotencyKey: UUID())
+        try request.validate()
+        do {
+            _ = try await reader.perform(request, input: .save(output))
+            Issue.record("Protect.run unexpectedly succeeded")
+        } catch {
+            #expect(error as? OperationError == OperationError(code: code))
+        }
+
+        let after = try await reader.snapshot(session: session.sessionID)
+        #expect(after == session)
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        #expect(reader.publicationRequiringInspection == nil)
+    }
+
+    private static func encryptedFixture() throws -> Data {
+        // Match the content-only, no-outline recipe in the authenticated reader bootstrap test.
+        let program = "0 0 0 rg 40 60 80 100 re f\n"
+        let objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /CropBox [10 20 290 380] /Rotate 90 /Resources << >> /Contents 4 0 R >>",
+            "<< /Length \(program.utf8.count) >>\nstream\n" + program + "endstream"]
+        var bytes = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = []
+        for (index, object) in objects.enumerated() {
+            offsets.append(bytes.count)
+            bytes.append(Data("\(index + 1) 0 obj\n\(object)\nendobj\n".utf8))
+        }
+        let xref = bytes.count
+        bytes.append(Data("xref\n0 5\n0000000000 65535 f \n".utf8))
+        for offset in offsets {
+            bytes.append(Data(String(format: "%010d 00000 n \n", offset).utf8))
+        }
+        bytes.append(Data("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        let document = try #require(PDFDocument(data: bytes))
+        return try #require(document.dataRepresentation(options: [
+            PDFDocumentWriteOption.ownerPasswordOption: "fixture-owner",
+            PDFDocumentWriteOption.userPasswordOption: "fixture-user",
+            PDFDocumentWriteOption.accessPermissionsOption: NSNumber(value: 16)
+        ]))
+    }
+}
+
+@Suite("T078 production raster redaction wire admission")
+nonisolated struct RasterRedactionWireTests {
+    @Test func dedicatedRequestsRefuseMalformedSidebandsAndGenericDispatch() throws {
+        let fixture = try Fixture()
+        let prepare = fixture.prepare
+        let data = try JSONEncoder().encode(prepare)
+        let wire = try object(prepare)
+        #expect(try WorkerTransportCodec.decode(FoundationStageRequest.self, data) == prepare)
+        #expect(!prepare.requiresStage)
+        #expect(throws: OperationError(code: .unsupportedContent)) { try prepare.requireImplementedPhase() }
+        #expect(throws: OperationError(code: .unsupportedContent)) { try prepare.validate() }
+        let legacy = try JSONEncoder().encode(prepare.transport)
+        #expect(throws: OperationError(code: .unsupportedContent)) { try WorkerTransportCodec.decodeRequest(legacy) }
+
+        for (key, value) in [("unknown", true as Any), ("redactionManifest", NSNull()),
+                             ("redactionManifest", try object(fixture.manifest)), ("t101OCRReaderPass", false)] {
+            var malformed = wire
+            malformed[key] = value
+            let bytes = try JSONSerialization.data(withJSONObject: malformed)
+            #expect(throws: OperationError(code: .unsupportedContent)) {
+                try WorkerTransportCodec.decode(FoundationStageRequest.self, bytes)
+            }
+        }
+
+        var apply = fixture.apply
+        let valid = try JSONEncoder().encode(apply)
+        #expect(try WorkerTransportCodec.decode(FoundationStageRequest.self, valid) == apply)
+        #expect(apply.requiresStage)
+        apply.redactionManifest = nil
+        let missingManifest = try JSONEncoder().encode(apply)
+        #expect(throws: OperationError(code: .unsupportedContent)) {
+            try WorkerTransportCodec.decode(FoundationStageRequest.self, missingManifest)
+        }
+    }
+
+    @Test func replyFieldsAreStrictAndPhaseSpecific() throws {
+        let fixture = try Fixture()
+        let prepare = fixture.prepare
+        var reply = fixture.reply(for: prepare, stage: nil)
+        reply.redactionManifest = fixture.manifest
+        let valid = try JSONEncoder().encode(reply)
+        #expect(try FoundationStageReply.decode(valid, for: prepare) == reply)
+        let wire = try object(reply)
+        for key in ["unknown", "redactionManifest", "redactionEvidence"] {
+            var malformed = wire
+            malformed[key] = NSNull()
+            let bytes = try JSONSerialization.data(withJSONObject: malformed)
+            #expect(throws: OperationError(code: .unsupportedContent)) { try FoundationStageReply.decode(bytes, for: prepare) }
+        }
+
+        let apply = fixture.apply
+        let hash = fixture.manifest.pages[0].outputImageSHA256
+        let receipt = WorkerStageReceipt(contentHash: hash, byteCount: 100)
+        var applied = fixture.reply(for: apply, stage: receipt)
+        applied.redactionEvidence = TrustedSanitizedRasterVerifierEvidence(operationID: fixture.manifest.operationID,
+            baseRevision: fixture.manifest.baseRevision, candidatePDFSHA256: hash, byteCount: 100,
+            accountedByteCount: 100, objectCount: 5, decodedPageImageSHA256s: [hash],
+            coreGraphicsRenderSHA256s: [hash], pdfKitRenderSHA256s: [hash])
+        let applyBytes = try JSONEncoder().encode(applied)
+        #expect(try FoundationStageReply.decode(applyBytes, for: apply) == applied)
+
+        var malformed = try object(applied)
+        var evidence = try #require(malformed["redactionEvidence"] as? [String: Any])
+        evidence["extra"] = true
+        malformed["redactionEvidence"] = evidence
+        let extraEvidenceKey = try JSONSerialization.data(withJSONObject: malformed)
+        #expect(throws: OperationError(code: .unsupportedContent)) { try FoundationStageReply.decode(extraEvidenceKey, for: apply) }
+        reply.redactionEvidence = applied.redactionEvidence
+        #expect(throws: OperationError(code: .verificationFailed)) { try reply.validate(for: prepare) }
+        applied.redactionManifest = fixture.manifest
+        #expect(throws: OperationError(code: .verificationFailed)) { try applied.validate(for: apply) }
+
+        let other = fixture.other
+        var unrelated = fixture.reply(for: other, stage: nil)
+        unrelated.redactionManifest = fixture.manifest
+        #expect(throws: OperationError(code: .verificationFailed)) { try unrelated.validate(for: other) }
+        unrelated.redactionManifest = nil
+        unrelated.redactionEvidence = applied.redactionEvidence
+        #expect(throws: OperationError(code: .verificationFailed)) { try unrelated.validate(for: other) }
+    }
+
+    private func object<T: Encodable>(_ value: T) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+    }
+
+    private nonisolated struct Fixture {
+        let prepare: FoundationStageRequest
+        let apply: FoundationStageRequest
+        let other: FoundationStageRequest
+        let manifest: SanitizedRasterManifest
+
+        init() throws {
+            let session = SessionID(rawValue: UUID())
+            let revision = RevisionBinding(revisionID: RevisionID(rawValue: UUID()),
+                contentHash: String(repeating: "a", count: 64))
+            let page = PageID(rawValue: UUID())
+            let hash = String(repeating: "b", count: 64)
+            let mark = RedactionMark(markID: UUID(), pageID: page, target: .region(.init(x: 2, y: 2, width: 3, height: 3)))
+            let render = SanitizedRasterRenderSettings(dpi: 72, edgeMarginPixels: 1)
+            func makeRequest(_ command: DocumentCommand, phase: FoundationStagePhase,
+                             stage: WorkerStageDescriptor) -> FoundationStageRequest {
+                let operation = OperationRequest(operationID: UUID(), sessionID: session,
+                    expectedRevisionID: revision.revisionID, command: command, idempotencyKey: UUID())
+                let source = WorkerSourceDescriptor(operationID: operation.operationID, sessionID: session,
+                    revision: revision, identity: SourceIdentity(resourceIdentifier: Data(repeating: 1, count: 16),
+                        contentHash: revision.contentHash), byteCount: 100)
+                return FoundationStageRequest(transport: WorkerTransportRequest(schemaVersion: 1, operation: operation,
+                    sources: [source], stage: stage), manifest: PageManifest(pageIDs: [page]), phase: phase)
+            }
+            prepare = makeRequest(.redact(command: .prepare(.init(revisionID: revision.revisionID, marks: [mark], render: render))),
+                phase: .rasterRedaction, stage: .readOnlyCorrelation(UUID()))
+            let box = PDFRect(x: 0, y: 0, width: 20, height: 20)
+            manifest = SanitizedRasterManifest(schemaVersion: 1, operationID: prepare.transport.operation.operationID,
+                baseRevision: revision, marks: [mark], render: render, pages: [
+                    .init(pageID: page, sourceGeometry: .init(mediaBox: box, cropBox: box, rotationDegrees: 0),
+                        outputWidthPoints: 20, outputHeightPoints: 20, pixelWidth: 20, pixelHeight: 20,
+                        masks: [.init(x: 1, y: 1, width: 5, height: 5, edgeMarginPixels: 1, fill: .black)],
+                        outputImageSHA256: hash)
+                ], allowedOutputObjectClasses: SanitizedPDFObjectClass.imageOnlyAllowlist,
+                disclosedLosses: RedactionLoss.allCases, originalsAndBackupsRemainUnsanitized: true)
+            let digest = try manifest.manifestSHA256()
+            let consent = RedactionLossConsent(manifestSHA256: digest, acknowledgedLosses: RedactionLoss.allCases,
+                originalsAndBackupsRemainUnsanitized: true)
+            var applied = makeRequest(.redact(command: .apply(.init(revisionID: revision.revisionID,
+                manifestSHA256: digest, consent: consent))), phase: .rasterRedaction,
+                stage: WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: Data(repeating: 2, count: 16), byteLimit: 1_024))
+            applied.redactionManifest = manifest
+            apply = applied
+            other = makeRequest(.reader(command: .describe), phase: .readerInspect,
+                stage: WorkerStageDescriptor(stageID: UUID(), resourceIdentifier: Data(repeating: 2, count: 16), byteLimit: 1_024))
+        }
+
+        func reply(for request: FoundationStageRequest, stage: WorkerStageReceipt?) -> FoundationStageReply {
+            let operation = request.transport.operation
+            let stageID = request.transport.stage.stageID
+            let count = request.requiresStage ? 2 : 1
+            let inspection = FoundationStageInspection(source: request.transport.sources[0],
+                permissions: PermissionSnapshot(encrypted: false, locked: false, authenticatedRole: .owner,
+                    canCopy: true, canEdit: true, canAnnotate: true, canFill: true, canSign: true, canPrint: true),
+                securityRevision: -1, authoredPermissions: 0, signatureCount: 0, certificationPermissions: [], pageCount: 1)
+            return FoundationStageReply(operationID: operation.operationID, sessionID: operation.sessionID,
+                revision: request.replyCorrelation, stageID: stageID, inspection: inspection, stage: stage, error: nil,
+                cleanup: .init(operationID: operation.operationID, stageID: stageID, received: count, closed: count))
         }
     }
 }

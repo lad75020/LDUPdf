@@ -23,6 +23,13 @@ nonisolated struct OutputPublicationStage: Sendable {
 nonisolated struct OutputPublicationDirectory: Sendable {
     fileprivate let url: URL
     fileprivate let handle: FileHandle
+    fileprivate let mismatch: OperationErrorCode
+
+    fileprivate init(url: URL, handle: FileHandle, mismatch: OperationErrorCode = .recoveryRequired) {
+        self.url = url
+        self.handle = handle
+        self.mismatch = mismatch
+    }
 }
 
 nonisolated struct OutputHTMLFolder: Sendable {
@@ -58,6 +65,12 @@ actor OutputPublicationFiles {
 
     func validateDestination(_ destination: URL, source: URL?, directory: OutputPublicationDirectory?) throws {
         try OutputPublicationFS.validateDestination(destination, source: source, directory: directory)
+    }
+
+    func retainDestinationParent(_ destination: URL) throws -> OutputPublicationDirectory {
+        try OutputPublicationFS.validateURL(destination)
+        let parent = try OutputPublicationFS.retainDirectory(destination.deletingLastPathComponent())
+        return .init(url: parent.url, handle: parent.handle, mismatch: .accessRevoked)
     }
 
     func prepareHTMLFolder(_ markup: URL, selectionID: UUID) throws -> OutputHTMLFolder {
@@ -205,7 +218,7 @@ actor OutputPublicationFiles {
                 expectedSource: FileAccessFingerprint, destination: URL, directory: OutputPublicationDirectory?,
                 htmlFolder: OutputHTMLFolder? = nil) throws {
         try OutputPublicationFS.coordinatedPublication(source: source, destination: destination) { sourceURL, targetURL in
-            if htmlFolder != nil, targetURL.path != destination.path { throw OperationError(code: .recoveryRequired) }
+            if let directory, targetURL.path != destination.path { throw OperationError(code: directory.mismatch) }
             try OutputPublicationFS.requireFingerprint(sourceURL, expectedSource)
             try OutputPublicationFS.validateDestination(targetURL, source: sourceURL, directory: directory)
             try OutputPublicationFS.requireStageFingerprint(stage)
@@ -217,18 +230,18 @@ actor OutputPublicationFiles {
         }
     }
 
-    func commitCreated(_ stage: OutputPublicationStage, destination: URL) throws {
+    func commitCreated(_ stage: OutputPublicationStage, destination: URL, directory: OutputPublicationDirectory? = nil) throws {
         try OutputPublicationFS.requireStageFingerprint(stage)
-        try OutputPublicationFS.validateDestination(destination, source: nil)
+        try OutputPublicationFS.validateDestination(destination, source: nil, directory: directory)
         try Task.checkCancellation()
-        try OutputPublicationFS.atomicNewCopy(stage.payload, to: destination)
+        try OutputPublicationFS.atomicNewCopy(stage.payload, to: destination, directory: directory)
     }
 
     func verifyPublished(_ destination: URL, expected: FileAccessFingerprint, directory: OutputPublicationDirectory?,
                          htmlFolder: OutputHTMLFolder? = nil) throws {
         // A same-call check only. It cannot repair/promote a failed durability barrier.
         let actual = try OutputPublicationFS.coordinatedRead(destination) {
-            if htmlFolder != nil, $0.path != destination.path { throw OperationError(code: .recoveryRequired) }
+            if directory != nil, $0.path != destination.path { throw OperationError(code: .recoveryRequired) }
             return try OutputPublicationFS.publishedFingerprint($0, directory: directory, expected: expected)
         }
         guard actual == expected else { throw OperationError(code: .recoveryRequired) }
@@ -478,7 +491,7 @@ private nonisolated enum OutputPublicationFS {
             let observed = try metadata(witness), selected = try metadata(anchored)
             guard observed.st_dev == selected.st_dev, observed.st_ino == selected.st_ino,
                   observed.st_gen == selected.st_gen else {
-                throw OperationError(code: .recoveryRequired)
+                throw OperationError(code: directory.mismatch)
             }
             return try body(anchored)
         }

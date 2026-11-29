@@ -63,6 +63,9 @@ nonisolated final class T035PDFSyntax {
             signatureObjectLoadingLimit: signatureObjectLoadingLimit, safePoint: safePoint)
     }
 
+    // Owner-approved workaround (TD-T078-02): Swift 6.4.2 -O CopyPropagation
+    // crashes on this initializer; optimization only, behavior unchanged.
+    @_optimize(none)
     private init(_ data: Data, captureStreamExtents: Bool, captureSignatureContents: Bool = false,
                  signatureObjectLoadingLimit: Int? = nil, safePoint: @escaping () throws -> Void) throws {
         guard !data.isEmpty, data.count <= WorkerTransportCodec.maximumStageBytes,

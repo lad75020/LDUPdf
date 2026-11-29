@@ -1,15 +1,53 @@
 import CryptoKit
 import Foundation
 
-#if DEBUG
 /// App-only recognizer for the single T020 canonical generated profile. It has
 /// no PDF token/model/parser fallback, renderer, writer or worker-source imports.
 /// Every non-pixel byte must equal the format; pixel spans are consumed by their
 /// independently derived dimensions. Thus extra objects/keys/filters/history,
 /// alternate encodings, gaps, wrong xrefs and trailing bytes all refuse.
 nonisolated enum FoundationRedactionReadback {
+    #if DEBUG
     static func verify(_ pdf: Data, review: FoundationRedactionReview) throws {
         try review.validate()
+        try verifyProfile(pdf, pageCount: review.pages.count, maximumImageBytes: FoundationRedactionWire.maximumPNGBytes,
+            dimensions: { index in
+                let page = review.pages[index]
+                return (page.widthPoints, page.heightPoints, page.pixelWidth, page.pixelHeight)
+            }, verifyPixels: { bytes, range, index in
+                try pixels(bytes, range: range, page: review.pages[index])
+            })
+    }
+    #endif
+
+    @concurrent static func verify(_ pdf: Data, manifest: SanitizedRasterManifest) async throws {
+        try manifest.validate()
+        guard manifest.purpose == .redaction, [72.0, 144.0].contains(manifest.render.dpi),
+              (1...8).contains(manifest.pages.count) else { throw refused() }
+        try verifyProfile(pdf, pageCount: manifest.pages.count, maximumImageBytes: 384 * 1024,
+            dimensions: { index in
+                let page = manifest.pages[index]
+                return (page.outputWidthPoints, page.outputHeightPoints, page.pixelWidth, page.pixelHeight)
+            }, verifyPixels: { bytes, range, index in
+                let page = manifest.pages[index]
+                let digest = SHA256.hash(data: Data(bytes[range])).map { String(format: "%02x", $0) }.joined()
+                guard digest == page.outputImageSHA256 else { throw refused() }
+                for mask in page.masks {
+                    for y in mask.y..<(mask.y + mask.height) {
+                        try Task.checkCancellation()
+                        for x in mask.x..<(mask.x + mask.width) {
+                            let i = range.lowerBound + (y * page.pixelWidth + x) * 3
+                            guard bytes[i] == mask.fill.red, bytes[i + 1] == mask.fill.green,
+                                  bytes[i + 2] == mask.fill.blue else { throw refused() }
+                        }
+                    }
+                }
+            })
+    }
+
+    private static func verifyProfile(_ pdf: Data, pageCount: Int, maximumImageBytes: Int,
+                                      dimensions: (Int) -> (Double, Double, Int, Int),
+                                      verifyPixels: (UnsafeRawBufferPointer, Range<Int>, Int) throws -> Void) throws {
         guard pdf.count <= WorkerTransportCodec.maximumWireBytes else { throw refused() }
         try pdf.withUnsafeBytes { bytes in
             var c = Cursor(bytes: bytes)
@@ -18,31 +56,31 @@ nonisolated enum FoundationRedactionReadback {
             try begin(1, cursor: &c, offsets: &offsets)
             try c.take("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
             try begin(2, cursor: &c, offsets: &offsets)
-            let kids = review.pages.indices.map { "\(3 + $0 * 3) 0 R" }.joined(separator: " ")
-            try c.take("<< /Type /Pages /Kids [\(kids)] /Count \(review.pages.count) >>\nendobj\n")
-            for (index, p) in review.pages.enumerated() {
+            let kids = (0..<pageCount).map { "\(3 + $0 * 3) 0 R" }.joined(separator: " ")
+            try c.take("<< /Type /Pages /Kids [\(kids)] /Count \(pageCount) >>\nendobj\n")
+            for index in 0..<pageCount {
                 try Task.checkCancellation()
-                // Source geometry validation proves these positive integral extents.
-                guard p.widthPoints.rounded(.towardZero) == p.widthPoints,
-                      p.heightPoints.rounded(.towardZero) == p.heightPoints else { throw refused() }
-                let w = Int(p.widthPoints), h = Int(p.heightPoints)
+                let (width, height, pixelWidth, pixelHeight) = dimensions(index)
+                guard (1...1_440).contains(width), (1...1_440).contains(height),
+                      width.rounded(.towardZero) == width, height.rounded(.towardZero) == height else {
+                    throw refused()
+                }
+                let w = Int(width), h = Int(height)
                 let id = 3 + index * 3
                 try begin(id, cursor: &c, offsets: &offsets)
                 try c.take("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 \(w) \(h)] /Resources << /XObject << /Im0 \(id + 1) 0 R >> >> /Contents \(id + 2) 0 R >>\nendobj\n")
                 try begin(id + 1, cursor: &c, offsets: &offsets)
-                let length = p.pixelWidth * p.pixelHeight * 3 // validated <= 3,000,000
-                // The deterministic PNG is larger than RGB. Bound BEFORE copying.
-                guard length <= FoundationRedactionWire.maximumPNGBytes else { throw refused() }
-                try c.take("<< /Type /XObject /Subtype /Image /Width \(p.pixelWidth) /Height \(p.pixelHeight) /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(length) >>\nstream\n")
-                let raw = try c.span(length)
-                try pixels(bytes, range: raw, page: p)
+                let length = pixelWidth * pixelHeight * 3 // Page admission bounds the multiplication.
+                guard length <= maximumImageBytes else { throw refused() }
+                try c.take("<< /Type /XObject /Subtype /Image /Width \(pixelWidth) /Height \(pixelHeight) /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(length) >>\nstream\n")
+                try verifyPixels(bytes, c.span(length), index)
                 try c.take("\nendstream\nendobj\n")
                 try begin(id + 2, cursor: &c, offsets: &offsets)
                 let operators = "q\n\(w) 0 0 \(h) 0 0 cm\n/Im0 Do\nQ\n"
                 try c.take("<< /Length \(operators.utf8.count) >>\nstream\n\(operators)\nendstream\nendobj\n")
             }
             let xref = c.position, size = offsets.count + 1
-            guard offsets.count == 2 + 3 * review.pages.count else { throw refused() }
+            guard offsets.count == 2 + 3 * pageCount else { throw refused() }
             try c.take("xref\n0 \(size)\n0000000000 65535 f \n")
             for offset in offsets {
                 let decimal = String(offset)
@@ -59,6 +97,7 @@ nonisolated enum FoundationRedactionReadback {
         offsets.append(cursor.position)
         try cursor.take("\(id) 0 obj\n")
     }
+    #if DEBUG
     private static func pixels(_ pdf: UnsafeRawBufferPointer, range: Range<Int>, page: FoundationRedactionPage) throws {
         let decoded = try png(page.sanitizedPNG, width: page.pixelWidth, height: page.pixelHeight)
         guard decoded.count == range.count,
@@ -130,6 +169,7 @@ nonisolated enum FoundationRedactionReadback {
             return rgb
         }
     }
+    #endif
     private static func refused() -> OperationError { OperationError(code: .verificationFailed) }
 
     /// Local borrowed bytes only. Subtraction guards precede every advance;
@@ -173,4 +213,3 @@ nonisolated enum FoundationRedactionReadback {
         }
     }
 }
-#endif

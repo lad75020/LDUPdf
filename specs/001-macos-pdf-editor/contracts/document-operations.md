@@ -91,7 +91,7 @@ The app owns one signed worker connection and one active operation; all service 
 | Forms.mutate | field definition/value/visible-signature command → new revision | Validate types/groups/permissions, regenerate appearances; unsupported XFA explicit |
 | OCR.run | revision + selected pages/languages/mode → OCRResult/staged PDF | Local Vision; partial pages not complete; visible reconstruction for editable mode |
 | Convert.run | revision/authorized inputs + directional format options → staged artifacts | contracts/formats.md; every output checked before publishing |
-| Protect.run | authorized credentials + encryption/permissions settings → staged PDF | Never bypass original policy; no passwords in logs/journals; reopen/unlock tests |
+| Protect.run | ephemeral user/owner passwords + supported Apply settings → verified private stage and selected Save As new copy | Bounded hosted path only; never bypass original policy or persist/log credentials. Removal disabled; expanded permissions, integrity verification and release limitations are tracked in `technical-debt.md`. |
 | Redact.prepare | revision + text/region marks → review manifest | This stage is reversible marks only, never described as removed |
 | Redact.apply | exact manifest/revision + consent → staged sanitized/image-only PDF | Reject stale manifest; fresh sanitized raster reconstruction, explicit whole-document fidelity loss, independent verification before publish |
 | Sanitize.run | revision + explicit data classes + consent → staged full-rewrite PDF | Scope reported; hidden content removal must match manifest |
@@ -119,6 +119,7 @@ Batch commands MUST include convert, merge/combine, split, insert, move, create,
 - Enforce authenticated role/permission snapshot before every sensitive operation, not only toolbar state. No permission bypass for extraction, conversion, batch, printing or decrypt.
 - Redaction output reconstructs every page from sanitized rendered pixels into a new image-only PDF, copying no source object/resources/history/metadata. Consent explicitly names whole-document text/vector/forms/link/metadata loss. No automatic OCR. Independently check pixel masks/geometry and decoded output allowlist; extraction or byte grep alone is insufficient.
 - Generic sanitization removes only verified selected classes. If class-specific removal cannot be established, offer separately consented raster reconstruction or fail. Original/recovery copies are never described as sanitized; impossible confidence means verificationFailed and no export.
+- T079 admits evaluation of the existing in-worker structural writer for bounded metadata-only full rewrite of the committed original graph. No `/Info` key or orphaned selected metadata may remain; exact trailer `/ID` presence and values and all retained content must match. Verify physical object/history accounting and retained graph independently before issuing the scoped result or publishing a new copy. No automatic fallback or normalization waiver.
 - Stale external source, revoked scope, read-only/full/offline destination, alias collision, unknown format or unverifiable output fail closed with actionable error. No output is published as complete on fidelityRequiresReview.
 
 ## Adapter ownership and qualification

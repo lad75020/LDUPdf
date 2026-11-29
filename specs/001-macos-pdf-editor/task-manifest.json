@@ -1465,7 +1465,7 @@
     {
       "id": "T077",
       "key": "u7Protect",
-      "text": "Implement user/owner-password PDFKit write options, reuse and extend foundation PermissionAuthorizer for protection/removal and test enforcement in every service path including copy/extract/convert/batch/print; authorized removal only, ephemeral secrets/optional Keychain and independent encryption/permission inspection with no invented cipher guarantees in `LDUPdfDocumentWorker/PlatformPDFAdapter/ProtectionService.swift`.",
+      "text": "Implement bounded PDFKit user/owner-password Apply with ephemeral credentials, shared PermissionAuthorizer, independent output readback and verified exclusive Save As new-copy publication in `LDUPdfDocumentWorker/PlatformPDFAdapter/ProtectionService.swift`.",
       "paths": [
         "LDUPdfDocumentWorker/PlatformPDFAdapter/ProtectionService.swift"
       ],
@@ -1495,7 +1495,7 @@
     {
       "id": "T079",
       "key": "u7Sanitize",
-      "text": "Implement verified class-specific hidden-information/metadata removal with explicit scope report; unsupported/unprovable removal requires separately consented raster reconstruction or failure; disclose original/recovery copies remain unsanitized in `LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift`.",
+      "text": "Implement verified class-specific hidden-information/metadata removal with explicit scope report; evaluate the existing in-worker structural writer for bounded metadata-only full rewrite with absent `/Info`, exact original trailer `/ID` state and independent retained-graph and no-residue verification; unsupported/unprovable removal requires separately consented raster reconstruction or failure; disclose original/recovery copies remain unsanitized in `LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift`.",
       "paths": [
         "LDUPdfDocumentWorker/PlatformPDFAdapter/SanitizationService.swift"
       ],
@@ -1510,7 +1510,7 @@
     {
       "id": "T080",
       "key": "u7UI",
-      "text": "Wire protect/unlock/permission controls and redaction mark/review/loss-confirm/apply/sanitize screens, source/backup retention warning, selective-flatten entry and irreversible export warnings; no overlay-as-redaction or security success on incomplete verification in `LDUPdf/Features/Security/SecurityView.swift`, `LDUPdf/Features/Security/RedactionReviewView.swift`.",
+      "text": "Wire supported protect/open-password/permission controls (do not expose protection removal) and redaction mark/review/loss-confirm/apply/sanitize screens, source/backup retention warning, selective-flatten entry and irreversible export warnings; no overlay-as-redaction or security success on incomplete verification in `LDUPdf/Features/Security/SecurityView.swift`, `LDUPdf/Features/Security/RedactionReviewView.swift`.",
       "paths": [
         "LDUPdf/Features/Security/SecurityView.swift",
         "LDUPdf/Features/Security/RedactionReviewView.swift"

@@ -18,6 +18,16 @@ nonisolated enum PermissionAction: String, Codable, Sendable, CaseIterable {
     case removeProtection
 }
 
+nonisolated extension ProtectionUsageRestrictions {
+    func requireRepresentableApplyRights() throws(OperationError) {
+        // PDFKit grants form entry with commenting and changes. The existing
+        // permission reader also derives signing from form entry.
+        guard !canSign, !canFill, !canAnnotate, !canEdit else {
+            throw OperationError(code: .unsupportedContent)
+        }
+    }
+}
+
 /// Effective policy snapshot. Even owner authentication must respect its flags.
 /// No passwords or platform objects belong in this value.
 nonisolated struct PermissionSnapshot: Codable, Sendable, Equatable {
@@ -210,6 +220,34 @@ nonisolated struct OperationRequest: Codable, Sendable, Equatable {
         }
     }
 
+    /// Typed intent for the dedicated Apply receiver and its authorization policy.
+    func requireProtectionApply() throws(OperationError) -> ProtectionUsageRestrictions {
+        guard case .protect(let protection) = command, case .apply(let restrictions) = protection.command,
+              additionalSources == nil else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try validate()
+        return restrictions
+    }
+
+    func requireRedactPrepare() throws(OperationError) -> RedactionPrepareCommand {
+        guard case .redact(.prepare(let prepare)) = command else { throw OperationError(code: .unsupportedContent) }
+        try validateRedactionEnvelope()
+        return prepare
+    }
+
+    func requireRedactApply() throws(OperationError) -> RedactionApplyCommand {
+        guard case .redact(.apply(let apply)) = command else { throw OperationError(code: .unsupportedContent) }
+        try validateRedactionEnvelope()
+        return apply
+    }
+
+    private func validateRedactionEnvelope() throws(OperationError) {
+        guard additionalSources == nil else { throw OperationError(code: .unsupportedContent) }
+        try validateSingleSourceEnvelope()
+        try validate()
+    }
+
     private func validateSingleSourceEnvelope() throws(OperationError) {
         guard (additionalSources ?? []).isEmpty, outputIntent == nil, consentReceipt == nil else {
             throw OperationError(code: .unsupportedContent)
@@ -372,6 +410,12 @@ nonisolated enum WorkerTransportCodec {
         } else {
             try request.operation.command.requireImplementedExecution()
         }
+        try validateDescriptorBindings(request, allowsPDFCreation: allowsPDFCreation,
+                                       requiresWritableStage: !forSigningPreparationModel)
+    }
+
+    fileprivate static func validateDescriptorBindings(_ request: WorkerTransportRequest, allowsPDFCreation: Bool,
+                                                        requiresWritableStage: Bool) throws {
         let bindings = [OperationSourceBinding(sessionID: request.operation.sessionID,
             revisionID: request.operation.expectedRevisionID)] + (request.operation.additionalSources ?? [])
         guard bindings.count <= maximumSources, request.sources.count <= maximumSources else {
@@ -402,7 +446,7 @@ nonisolated enum WorkerTransportCodec {
             }
             total += source.byteCount
         }
-        if !forSigningPreparationModel {
+        if requiresWritableStage {
             guard request.stage.resourceIdentifier.count == 16, request.stage.byteLimit > 0 else {
                 throw OperationError(code: .unsupportedContent)
             }
@@ -434,6 +478,12 @@ extension WorkerTransportRequest {
 
     nonisolated init(from decoder: any Decoder, allowsPDFCreation: Bool, allowsSelectiveFlatten: Bool = false,
                      forSigningPreparationModel: Bool = false) throws {
+        try self.init(decodingEnvelope: decoder, allowsPDFCreation: allowsPDFCreation)
+        try WorkerTransportCodec.validate(self, allowsPDFCreation: allowsPDFCreation,
+            allowsSelectiveFlatten: allowsSelectiveFlatten, forSigningPreparationModel: forSigningPreparationModel)
+    }
+
+    fileprivate nonisolated init(decodingEnvelope decoder: any Decoder, allowsPDFCreation: Bool) throws {
         let c = try FoundationValueAdmission.container(decoder, keys: ["schemaVersion", "operation", "sources", "stage"])
         let version = try c.value(Int.self, "schemaVersion")
         try FoundationValueAdmission.version(version, current: 1)
@@ -447,8 +497,53 @@ extension WorkerTransportRequest {
         self.init(schemaVersion: version, operation: try OperationRequest(from: c.superDecoder(forKey: FoundationValueKey("operation")),
             allowPDFCreationBindings: allowsPDFCreation),
             sources: try c.value([WorkerSourceDescriptor].self, "sources"), stage: try c.value(WorkerStageDescriptor.self, "stage"))
-        try WorkerTransportCodec.validate(self, allowsPDFCreation: allowsPDFCreation,
-            allowsSelectiveFlatten: allowsSelectiveFlatten, forSigningPreparationModel: forSigningPreparationModel)
+    }
+}
+
+// Model-only admission. The generic transport decoder and validator keep their execution gates.
+nonisolated extension FoundationStageRequest {
+    static func decodeRasterRedactionTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
+        try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
+    }
+
+    func validateRasterRedactionTransport() throws {
+        try FoundationValueAdmission.version(transport.schemaVersion, current: 1)
+        guard transport.sources.count == 1 else { throw OperationError(code: .unsupportedContent) }
+        try WorkerTransportCodec.validateDescriptorBindings(transport, allowsPDFCreation: false,
+            requiresWritableStage: requiresStage)
+        if requiresStage {
+            guard transport.stage.resourceIdentifier != transport.sources[0].identity.resourceIdentifier else {
+                throw OperationError(code: .nameCollision)
+            }
+        } else {
+            guard transport.stage == .readOnlyCorrelation(transport.stage.stageID) else {
+                throw OperationError(code: .unsupportedContent)
+            }
+        }
+    }
+
+    static func decodeProtectionTransport(from decoder: any Decoder) throws -> WorkerTransportRequest {
+        let transport = try WorkerTransportRequest(decodingEnvelope: decoder, allowsPDFCreation: false)
+        try validateProtectionTransport(transport)
+        return transport
+    }
+
+    func validateProtectionTransport() throws {
+        try Self.validateProtectionTransport(transport)
+    }
+
+    private static func validateProtectionTransport(_ transport: WorkerTransportRequest) throws {
+        try FoundationValueAdmission.version(transport.schemaVersion, current: 1)
+        let operation = transport.operation
+        guard case .protect = operation.command, operation.additionalSources == nil,
+              let source = transport.sources.first, transport.sources.count == 1 else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        try operation.validate()
+        try WorkerTransportCodec.validateDescriptorBindings(transport, allowsPDFCreation: false, requiresWritableStage: true)
+        guard transport.stage.resourceIdentifier != source.identity.resourceIdentifier else {
+            throw OperationError(code: .nameCollision)
+        }
     }
 }
 extension WorkerStageReceipt {

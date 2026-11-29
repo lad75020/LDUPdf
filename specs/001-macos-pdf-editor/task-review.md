@@ -8,7 +8,7 @@ Reviewer reference: `deleg_f92c87a7` (read-only architectural review).
 
 Three blocking findings were returned and addressed:
 
-1. **Permissions too late (T015/T077):** moved shared `PermissionAuthorizer` and actual service/worker permission dispatch checks into T015 foundation. T023 now requires signed denied-role service/worker tests before any story. T077 owns protection creation/removal and reuses the foundation authorizer, not the initial enforcement implementation.
+1. **Permissions too late (T015/T077):** moved shared `PermissionAuthorizer` and actual service/worker permission dispatch checks into T015 foundation. T023 now requires signed denied-role service/worker tests before any story. T077 owns protection creation/removal and reuses the foundation authorizer, not the initial enforcement implementation. The 2026-11-29 owner disposition narrows T077 closure to tested hosted Apply; removal and wider qualification are deferred in `technical-debt.md`.
 2. **Text direction ambiguity (T060):** now explicitly owns both RTF/TXT -> PDF and PDF -> RTF/TXT, Unicode/reading order/RTF styles and independent validation. T053/T067 cover all formats.md directions.
 3. **Signed-document warning too late (T015/T071):** shared mutation preflight now detects existing certificate signatures and requires invalidation warning/consent before any mutation, including early editing/review/pages. T003 includes signed synthetic fixtures, T023 verifies the preflight; T071 reuses rather than duplicates it.
 

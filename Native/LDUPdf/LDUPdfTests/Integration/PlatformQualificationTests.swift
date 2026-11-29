@@ -273,6 +273,93 @@ import XCTest
     func testPasswordRolesAndAuthoredPermissionsPDFKitOnly() async throws { try await protection(.pdfkit) }
     func testPasswordRolesAndAuthoredPermissionsThroughFoundation() async throws { try await protection(.foundation) }
 
+    /// Standalone Apply writer reproduction on owned fixtures. Drift is an observation.
+    func testT077ApplyPDFKitWriterFidelityDiagnostic() async {
+        for (label, source, pages) in [("e1", E1SyntheticPDF.make(), 1),
+                                       ("e2", E2PlatformPDF.registeredFlattenInput(), 2)] {
+            let name = "T077-apply-\(label)"
+            retain(source, name: "\(name)-before")
+            let before = await retainApplyInventory(source, password: nil, name: "\(name)-before")
+            do {
+                let output = try await work {
+                    try NativeExecutionLane.queue.sync { try T077ApplyWriterDiagnostic.write(source, pages: pages) }
+                }
+                retain(output, name: "\(name)-after")
+                let after = await retainApplyInventory(output, password: T077ApplyWriterDiagnostic.owner,
+                                                       name: "\(name)-after")
+                var report = ["Standalone PDFKit Apply reproduction (\(label))",
+                              "Before PDF SHA-256 \(E2PlatformPDF.hash(source))",
+                              "After PDF SHA-256 \(E2PlatformPDF.hash(output))"]
+                defer {
+                    retain(Data(report.joined(separator: "\n").utf8), name: "\(name)-report", type: "public.plain-text")
+                }
+                if let before, let after {
+                    do {
+                        report += try T077ApplyWriterDiagnostic.graphChanges(before, after)
+                    } catch {
+                        report.append("Independent graph comparison failed: \(error)")
+                        XCTFail("\(name) independent graph comparison failed")
+                    }
+                } else {
+                    report.append("Independent graph comparison incomplete")
+                }
+                do {
+                    report += try await work {
+                        try NativeExecutionLane.queue.sync {
+                            try T077ApplyWriterDiagnostic.readback(source, output, pages: pages)
+                        }
+                    }
+                } catch {
+                    report.append("Security or PDFKit metadata readback failed: \(error)")
+                    XCTFail("\(name) security or PDFKit metadata readback failed")
+                }
+            } catch {
+                XCTFail("\(name) writer could not complete: \(error)")
+            }
+        }
+    }
+
+    private func retainApplyInventory(_ bytes: Data, password: String?, name: String) async -> Data? {
+        do {
+            let inventory = try await work {
+                try NativeExecutionLane.queue.sync { try LDUPdfNativeStage.preservation(bytes, password: password) }
+            }
+            retain(inventory, name: "\(name)-inventory", type: "public.json")
+            return inventory
+        } catch {
+            XCTFail("\(name) independent inventory unavailable: \(error)")
+            return nil
+        }
+    }
+
+    // SDK observations can include retained encryption or drift. This selector calibrates the probes.
+    func testT077OwnerAuthenticatedPDFKitSerializationCalibration() async throws {
+        let (cleartext, input) = try await work {
+            try NativeExecutionLane.queue.sync {
+                let cleartext = try E2PlatformPDF.seed()
+                return (cleartext, try E2PlatformPDF.protected(edit: true, cleartext: cleartext))
+            }
+        }
+        retain(cleartext, name: "T077-cleartext-calibrant")
+        retain(input, name: "T077-protected-source")
+
+        let output = try await work {
+            try NativeExecutionLane.queue.sync {
+                try T077SerializationCalibration.serialize(input, calibrant: cleartext)
+            }
+        }
+        if let output { retain(output, name: "T077-dataRepresentation-no-options") }
+        let observations = try await work {
+            try NativeExecutionLane.queue.sync {
+                try T077SerializationCalibration.observe(input, output: output, calibrant: cleartext)
+            }
+        }
+        let report = XCTAttachment(string: observations.joined(separator: "\n"))
+        report.name = "T077-dataRepresentation-no-options-readback"
+        report.lifetime = .keepAlways
+        add(report)
+    }
+
     func testStoredAppearanceRefusesStaleTextDirectAndFoundation() async throws {
         for variant in ["stale", "empty-stale"] {
             try await requireContractRefusal(E2PlatformPDF.contractInput(refusal: variant), gate: "stale-appearance")
@@ -1417,8 +1504,8 @@ import XCTest
         return output
     }
 
-    private func retain(_ bytes: Data, name: String) {
-        let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: "com.adobe.pdf")
+    private func retain(_ bytes: Data, name: String, type: String = "com.adobe.pdf") {
+        let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: type)
         attachment.name = name + "-" + E2PlatformPDF.hash(bytes); attachment.lifetime = .keepAlways; add(attachment)
     }
 
@@ -1438,6 +1525,305 @@ import XCTest
 }
 
 private nonisolated enum E2PlatformPath: Sendable, Equatable { case pdfkit, foundation }
+
+private nonisolated enum T077ApplyWriterDiagnostic {
+    // Same synthetic credentials and UInt32 access-option value as the signed Apply positive.
+    private static let user = "t077-test-user"
+    static let owner = "t077-test-owner"
+
+    static func write(_ source: Data, pages: Int) throws -> Data {
+        let pdf = try XCTUnwrap(PDFDocument(data: source))
+        let cg = try coreGraphics(source)
+        guard !pdf.isEncrypted, !pdf.isLocked, !cg.isEncrypted, cg.isUnlocked,
+              pdf.pageCount == pages, cg.numberOfPages == pages else {
+            throw OperationError(code: .verificationFailed)
+        }
+        if pages == 1 {
+            guard cg.info == nil else { throw OperationError(code: .verificationFailed) }
+        } else {
+            let audit = try E2PlatformAudit(source)
+            let info = try XCTUnwrap(audit.document.info)
+            guard audit.string(info, "Title") == "E2 platform synthetic",
+                  audit.string(info, "Author") == "Fixture generator" else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
+        let output = try XCTUnwrap(pdf.dataRepresentation(options: [
+            PDFDocumentWriteOption.userPasswordOption.rawValue: user,
+            PDFDocumentWriteOption.ownerPasswordOption.rawValue: owner,
+            PDFDocumentWriteOption.accessPermissionsOption.rawValue: NSNumber(value: UInt32(0x10))
+        ]))
+        guard !output.isEmpty else { throw OperationError(code: .verificationFailed) }
+        return output
+    }
+
+    static func readback(_ source: Data, _ output: Data, pages: Int) throws -> [String] {
+        let before = try XCTUnwrap(PDFDocument(data: source))
+        let wrong = try XCTUnwrap(PDFDocument(data: output))
+        let initiallyLocked = wrong.isLocked
+        let wrongAccepted = wrong.unlock(withPassword: "t077-test-wrong")
+        let userPDF = try XCTUnwrap(PDFDocument(data: output))
+        let userAccepted = userPDF.unlock(withPassword: user)
+        let ownerPDF = try XCTUnwrap(PDFDocument(data: output))
+        let ownerAccepted = ownerPDF.unlock(withPassword: owner)
+        let cg = try coreGraphics(output)
+        let cgInitiallyLocked = !cg.isUnlocked
+        let cgOwnerAccepted = owner.withCString { cg.unlockWithPassword($0) }
+        var report = [
+            "PDFKit output encrypted=\(wrong.isEncrypted) initiallyLocked=\(initiallyLocked) wrongAccepted=\(wrongAccepted) lockedAfterWrong=\(wrong.isLocked)",
+            "PDFKit synthetic user accepted=\(userAccepted) unlocked=\(!userPDF.isLocked) userRole=\(userPDF.permissionsStatus == .user)",
+            "PDFKit synthetic owner accepted=\(ownerAccepted) unlocked=\(!ownerPDF.isLocked) ownerRole=\(ownerPDF.permissionsStatus == .owner)",
+            "Core Graphics output encrypted=\(cg.isEncrypted) initiallyLocked=\(cgInitiallyLocked) syntheticOwnerAccepted=\(cgOwnerAccepted) unlocked=\(cg.isUnlocked)"
+        ]
+        XCTAssertTrue(wrong.isEncrypted && initiallyLocked && cg.isEncrypted && cgInitiallyLocked,
+                      "Expected a fresh encrypted reproduction in both readers")
+        XCTAssertTrue(ownerAccepted && !ownerPDF.isLocked && cgOwnerAccepted && cg.isUnlocked,
+                      "Expected readable output under the known synthetic owner credential")
+
+        let left = before.documentAttributes ?? [:]
+        if pages == 2 {
+            XCTAssertEqual(left[PDFDocumentAttribute.titleAttribute] as? String, "E2 platform synthetic")
+            XCTAssertEqual(left[PDFDocumentAttribute.authorAttribute] as? String, "Fixture generator")
+        }
+        guard !ownerPDF.isLocked else { return report + ["PDFKit metadata comparison unavailable"] }
+        let right = ownerPDF.documentAttributes ?? [:]
+        let keys = Set(left.keys).union(right.keys).sorted { String(describing: $0) < String(describing: $1) }
+        report.append("PDFKit document attributes before=\(left.count) after=\(right.count)")
+        for key in keys {
+            let old = describeAttribute(left[key]), new = describeAttribute(right[key])
+            let typesMatch = old.type == new.type
+            let valuesMatch = (left[key] as? NSObject)?.isEqual(right[key]) == true && old.value == new.value
+            report.append("  \(key) typeMatch=\(typesMatch) valueMatch=\(valuesMatch) " +
+                          "before=\(old.type) \(old.value) after=\(new.type) \(new.value)")
+        }
+        return report
+    }
+
+    private static func describeAttribute(_ value: Any?) -> (type: String, value: String) {
+        guard let value else { return ("absent", "") }
+        let type = String(reflecting: Swift.type(of: value))
+        if let date = value as? Date { return (type, "\(date.timeIntervalSinceReferenceDate) seconds since reference date") }
+        if let number = value as? NSNumber { return ("\(type) (\(String(cString: number.objCType)))", number.stringValue) }
+        return (type, String(reflecting: value))
+    }
+
+    static func graphChanges(_ before: Data, _ after: Data) throws -> [String] {
+        func roots(_ inventory: Data) throws -> [String: Data] {
+            var result: [String: Data] = [:]
+            for row in try XCTUnwrap(JSONSerialization.jsonObject(with: inventory) as? [[Any]]) {
+                let key = try XCTUnwrap(row.first as? String)
+                let label = row.count == 3 ? "\(key) page \(row[1])" : key
+                result[label] = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+            }
+            return result
+        }
+        let left = try roots(before), right = try roots(after)
+        let changes = Set(left.keys).union(right.keys).sorted().filter { left[$0] != right[$0] }
+        let oldInfo = String(decoding: try XCTUnwrap(left["Info"]), as: UTF8.self)
+        let newInfo = String(decoding: try XCTUnwrap(right["Info"]), as: UTF8.self)
+        let other = changes.filter { $0 != "Info" }
+        return ["Independent full inventory bytes equal=\(before == after)",
+                "Independent Info changed=\(changes.contains("Info"))",
+                "  before \(oldInfo)", "  after  \(newInfo)",
+                "Other changed independent roots: \(other.isEmpty ? "none" : other.joined(separator: ", "))"]
+    }
+
+    private static func coreGraphics(_ bytes: Data) throws -> CGPDFDocument {
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        return try XCTUnwrap(CGPDFDocument(provider))
+    }
+}
+
+private nonisolated enum T077SerializationCalibration {
+    static func serialize(_ input: Data, calibrant: Data) throws -> Data? {
+        let clear = try PDFKitStage.authenticated(calibrant, credential: nil)
+        let clearAudit = try E2PlatformAudit(calibrant)
+        let clearFacts = try LDUPdfNativeStage.inspect(calibrant, password: nil)
+        guard !clear.isEncrypted, !clearAudit.document.isEncrypted,
+              (clearFacts["securityRevision"] as? NSNumber)?.intValue == -1,
+              (clearFacts["signatureCount"] as? NSNumber)?.intValue == 0 else {
+            throw OperationError(code: .verificationFailed)
+        }
+        try requireCanaries(clear, clearAudit)
+
+        guard try isLockedProtected(input) else { throw OperationError(code: .verificationFailed) }
+        for (password, expected) in [(nil as String?, OperationErrorCode.passwordRequired),
+                                     ("e2-wrong", .authenticationFailed)] {
+            let credential = try password.map(EphemeralPDFCredential.init(password:))
+            do {
+                _ = try PDFKitStage.authenticated(input, credential: credential)
+            } catch let error as OperationError where error.code == expected {
+                continue
+            }
+            throw OperationError(code: .verificationFailed)
+        }
+        let user = try PDFKitStage.authenticated(input, credential: EphemeralPDFCredential(password: E2PlatformPDF.user))
+        let owner = try PDFKitStage.authenticated(input, credential: EphemeralPDFCredential(password: E2PlatformPDF.owner))
+        let source = try E2PlatformAudit(input, password: E2PlatformPDF.owner)
+        let facts = try LDUPdfNativeStage.inspect(input, password: E2PlatformPDF.owner)
+        let revision = try XCTUnwrap((facts["securityRevision"] as? NSNumber)?.intValue)
+        let bits = try XCTUnwrap((facts["authoredPermissions"] as? NSNumber)?.uint32Value)
+        // Unlocking as a user is valid authentication but must never reach this writer.
+        guard user.permissionsStatus == .user, user.isEncrypted, !user.isLocked, !isOwnerAuthenticated(user),
+              user.allowsDocumentChanges, !user.allowsCopying, !user.allowsPrinting,
+              isOwnerAuthenticated(owner), source.document.isEncrypted, (2...6).contains(revision),
+              (bits & 0x1c) == 0x08,
+              (facts["signatureCount"] as? NSNumber)?.intValue == 0 else {
+            throw OperationError(code: .verificationFailed)
+        }
+        try requireCanaries(owner, source)
+        return owner.dataRepresentation()
+    }
+
+    static func observe(_ input: Data, output: Data?, calibrant: Data) throws -> [String] {
+        let sourceStillProtected = try isLockedProtected(input)
+        XCTAssertTrue(sourceStillProtected, "Original fixture must still require a password on fresh reopen")
+        var report = ["Method: PDFDocument.dataRepresentation() after fresh owner authentication",
+                      "Source still encrypted and locked on fresh reopen: \(sourceStillProtected)"]
+        report += preservation(calibrant, password: nil, input, password: E2PlatformPDF.owner,
+                               label: "Cleartext calibrant to protected source")
+        guard let output else { return report + ["Serialization returned nil"] }
+        guard let pdf = PDFDocument(data: output),
+              let provider = CGDataProvider(data: output as CFData),
+              let cg = CGPDFDocument(provider) else {
+            return report + ["Serialization output could not be reopened by both readers"]
+        }
+        report.append("No-password reopen: PDFKit encrypted=\(pdf.isEncrypted) locked=\(pdf.isLocked); " +
+                      "Core Graphics encrypted=\(cg.isEncrypted) unlocked=\(cg.isUnlocked)")
+        let agreement = pdf.isEncrypted == cg.isEncrypted && pdf.isLocked == !cg.isUnlocked
+        let cleartext = agreement && !cg.isEncrypted && cg.isUnlocked
+        let password = cg.isEncrypted && !cg.isUnlocked ? E2PlatformPDF.owner : nil
+        let facts = try? LDUPdfNativeStage.inspect(output, password: password)
+        let revision = (facts?["securityRevision"] as? NSNumber)?.intValue
+        let bits = (facts?["authoredPermissions"] as? NSNumber)?.uint32Value
+        let signatures = (facts?["signatureCount"] as? NSNumber)?.intValue
+        report.append("PDFium readback (\(password == nil ? "no password" : "fixture owner")): " +
+                      "revision=\(revision.map { String($0) } ?? "unavailable"), " +
+                      "permission bits=\(bits.map { String($0) } ?? "unavailable"), " +
+                      "populated signatures=\(signatures.map { String($0) } ?? "unavailable")")
+        if cg.isEncrypted || pdf.isEncrypted {
+            report.append("Encryption remains according to at least one fresh reader")
+        } else if cleartext && revision == -1 {
+            report.append("Cleartext confirmed by passwordless reopen and independent security revision")
+        } else {
+            report.append("Cleartext unconfirmed")
+        }
+        if !agreement { report.append("Reader security states disagree") }
+        if let signatures, signatures != 0 { report.append("Unexpected populated signature inventory") }
+        report += preservation(input, password: E2PlatformPDF.owner, output, password: password,
+                               label: "Protected source to no-options output")
+        return report
+    }
+
+    private static func isOwnerAuthenticated(_ document: PDFDocument) -> Bool {
+        document.isEncrypted && !document.isLocked && document.permissionsStatus == .owner
+    }
+
+    private static func isLockedProtected(_ bytes: Data) throws -> Bool {
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        let cg = try XCTUnwrap(CGPDFDocument(provider))
+        return pdf.isEncrypted && pdf.isLocked && cg.isEncrypted && !cg.isUnlocked
+    }
+
+    private static func requireCanaries(_ pdf: PDFDocument, _ audit: E2PlatformAudit) throws {
+        guard pdf.pageCount == 2 else { throw OperationError(code: .verificationFailed) }
+        for (index, token) in ["E2 ORIGINAL FIRST", "E2 ORIGINAL SECOND"].enumerated() {
+            let page = try XCTUnwrap(pdf.page(at: index))
+            guard page.string?.contains(token) == true, page.rotation == 0,
+                  page.bounds(for: .mediaBox) == CGRect(x: 0, y: 0, width: 300, height: 300) else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
+        let first = try audit.basePixels(page: 0), second = try audit.basePixels(page: 1)
+        let info = try XCTUnwrap(audit.document.info)
+        let link = try XCTUnwrap(audit.dictionary(try audit.annotation("keep-link"), "A"))
+        try audit.requireField(named: "keep-field", type: "Tx")
+        guard first != second, first.contains(where: { $0 != 255 }), second.contains(where: { $0 != 255 }),
+              audit.string(info, "Title") == "E2 platform synthetic", audit.name(link, "S") == "URI",
+              audit.string(link, "URI") == "https://example.invalid/e2-kept",
+              try audit.text("keep-field", "V") == "kept" else {
+            throw OperationError(code: .verificationFailed)
+        }
+        for name in ["keep-field", "keep-stamp"] {
+            let appearances = try audit.appearance(name)
+            guard !appearances.isEmpty, appearances.values.allSatisfy({ !$0.isEmpty }) else {
+                throw OperationError(code: .verificationFailed)
+            }
+        }
+    }
+
+    private static func preservation(_ before: Data, password beforePassword: String?, _ after: Data,
+                                     password afterPassword: String?, label: String) -> [String] {
+        var records = [label]
+        func record(_ probe: String, _ compare: () throws -> Bool) {
+            do { records.append("  \(probe): \(try compare() ? "match" : "drift")") }
+            catch { records.append("  \(probe): readback unavailable") }
+        }
+        do {
+            let left = try E2PlatformAudit(before, password: beforePassword)
+            let right = try E2PlatformAudit(after, password: afterPassword)
+            let lhs = try PDFKitStage.authenticated(before, credential: beforePassword.map(EphemeralPDFCredential.init(password:)))
+            let rhs = try PDFKitStage.authenticated(after, credential: afterPassword.map(EphemeralPDFCredential.init(password:)))
+            record("PDFKit page count") { lhs.pageCount == rhs.pageCount }
+            for index in 0..<2 {
+                let a = try XCTUnwrap(lhs.page(at: index)), b = try XCTUnwrap(rhs.page(at: index))
+                let page = "page \(index + 1)"
+                record("\(page) text/order") { a.string == b.string }
+                record("\(page) media/crop/rotation") {
+                    a.rotation == b.rotation && a.bounds(for: .mediaBox) == b.bounds(for: .mediaBox) &&
+                        a.bounds(for: .cropBox) == b.bounds(for: .cropBox)
+                }
+                record("\(page) Core Graphics base pixels") {
+                    try left.basePixels(page: index) == right.basePixels(page: index)
+                }
+                record("\(page) PDFKit pixels with annotations") {
+                    a.displaysAnnotations = true
+                    b.displaysAnnotations = true
+                    return try E2PlatformPDF.raster { a.draw(with: .mediaBox, to: $0) } ==
+                        E2PlatformPDF.raster { b.draw(with: .mediaBox, to: $0) }
+                }
+            }
+            record("Retained link action") {
+                guard let a = left.optionalAnnotation("keep-link"), let b = right.optionalAnnotation("keep-link"),
+                      let x = left.dictionary(a, "A"), let y = right.dictionary(b, "A") else { return false }
+                return left.name(x, "S") == right.name(y, "S") && left.string(x, "URI") == right.string(y, "URI")
+            }
+            record("Registered field names") { try left.fieldNames() == right.fieldNames() }
+        } catch {
+            records.append("  Page comparisons incomplete")
+        }
+        do {
+            func roots(_ bytes: Data, _ password: String?) throws -> [[Any]] {
+                let inventory = try LDUPdfNativeStage.preservation(bytes, password: password)
+                return try XCTUnwrap(JSONSerialization.jsonObject(with: inventory) as? [[Any]])
+            }
+            let left = try roots(before, beforePassword), right = try roots(after, afterPassword)
+            let families = ["Info", "AcroForm", "Annots", "Resources"]
+            for key in families {
+                record(key) {
+                    NSArray(array: left.filter { ($0.first as? String) == key })
+                        .isEqual(to: right.filter { ($0.first as? String) == key })
+                }
+            }
+            record("Other catalog entries") {
+                NSArray(array: left.filter { !families.contains($0.first as? String ?? "") })
+                    .isEqual(to: right.filter { !families.contains($0.first as? String ?? "") })
+            }
+        } catch {
+            records.append("  Independent structural inventory unavailable")
+        }
+        return records
+    }
+}
+
+nonisolated func t077AuthoredInfoControlPDF() -> Data {
+    E2PlatformPDF.registeredFlattenInput()
+}
+
+nonisolated func t077SeparateTerminalControlPDF() -> Data {
+    E2PlatformPDF.structuralInput(separateTerminal: true)
+}
 
 private nonisolated enum E2PlatformPDF {
     // Deliberately public synthetic fixture credentials, never account material.
@@ -1470,8 +1856,8 @@ private nonisolated enum E2PlatformPDF {
     }
     static func seed() throws -> Data { try edit(assemble(objects())) { _ in } }
 
-    static func protected(edit: Bool) throws -> Data {
-        let document = try XCTUnwrap(PDFDocument(data: seed()))
+    static func protected(edit: Bool, cleartext: Data? = nil) throws -> Data {
+        let document = try XCTUnwrap(PDFDocument(data: cleartext ?? seed()))
         return try XCTUnwrap(document.dataRepresentation(options: [
             PDFDocumentWriteOption.userPasswordOption.rawValue: user,
             PDFDocumentWriteOption.ownerPasswordOption.rawValue: owner,
