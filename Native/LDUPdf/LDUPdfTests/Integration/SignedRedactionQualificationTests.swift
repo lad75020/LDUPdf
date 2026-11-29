@@ -521,8 +521,27 @@ import XCTest
                     try await Task.sleep(for: .milliseconds(25))
                 }
                 XCTAssertTrue(dead); XCTAssertFalse(client.foundationDrained)
-                try await client.recover()
+                let submitted = try client.qualificationSnapshot().submittedJobs
+                // launchd may delay restarting a just-killed XPC service. An explicit
+                // recovery attempt may refuse until the signed receiver is available.
+                // No work is retried here: each attempt is the same control-only RPC.
+                let recoveryDeadline = ContinuousClock.now + .seconds(20)
+                while true {
+                    do {
+                        try await client.recover()
+                        break
+                    } catch let error as OperationError where error.code == .recoveryRequired {
+                        XCTAssertFalse(client.foundationDrained)
+                        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, submitted)
+                        let stageDuringRecovery = try await files.stageBytes()
+                        XCTAssertEqual(stageDuringRecovery, Data())
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: files.destination.path))
+                        guard ContinuousClock.now < recoveryDeadline else { throw error }
+                        try await Task.sleep(for: .milliseconds(500))
+                    }
+                }
                 XCTAssertTrue(client.foundationDrained)
+                XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, submitted)
                 do {
                     _ = try await client.execute(request, credential: nil, sources: [files.source], stages: [files.stage])
                     XCTFail("Pre-recovery operation replayed")
