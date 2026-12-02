@@ -23,6 +23,11 @@ nonisolated enum ReaderBookmarkVerifier {
         _ = try Tree(source, manifest: manifest, safePoint: safePoint)
     }
 
+    static func validateReadOnlyOpen(_ source: Data, manifest: PageManifest, safePoint: () throws -> Void) throws {
+        dispatchPrecondition(condition: .onQueue(NativeExecutionLane.queue))
+        _ = try Tree(source, manifest: manifest, allowMissingRootCount: true, safePoint: safePoint)
+    }
+
     static func verify(source: Data, candidate: Data, request: FoundationStageRequest,
         returnedBookmarks: [ReaderBookmark], baseline: FoundationStageInspection,
         safePoint: () throws -> Void) throws -> [ReaderBookmark] {
@@ -457,7 +462,8 @@ nonisolated enum ReaderBookmarkVerifier {
     private struct Tree {
         let document: CGPDFDocument // Owns all borrowed refs for the entire proof.
         var nodes: [Node] = []
-        init(_ bytes: Data, manifest: PageManifest, safePoint: () throws -> Void) throws {
+        init(_ bytes: Data, manifest: PageManifest, allowMissingRootCount: Bool = false,
+             safePoint: () throws -> Void) throws {
             guard bytes.count <= WorkerTransportCodec.maximumStageBytes,
                   let provider = CGDataProvider(data: bytes as CFData), let document = CGPDFDocument(provider),
                   !document.isEncrypted, let catalog = document.catalog,
@@ -513,6 +519,9 @@ nonisolated enum ReaderBookmarkVerifier {
                 return total
             }
             let total = try visible(roots), count = try ReaderBookmarkVerifier.count(root)
+            // Read-only import has already proved the tree and computed its visible count.
+            // A present but invalid count, including the wrong type, is still refused.
+            if allowMissingRootCount, count == nil { return }
             guard (total == 0 && (count == nil || count == 0)) || count == total else { throw OperationError(code: .unsupportedContent) }
         }
     }

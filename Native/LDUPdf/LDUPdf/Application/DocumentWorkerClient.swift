@@ -207,6 +207,11 @@ import Foundation
         return active.request.operation.operationID
     }
 
+    var activePDFCreationOperationForQualification: UUID? {
+        guard let active, active.foundation?.phase == .pdfCreation else { return nil }
+        return active.request.operation.operationID
+    }
+
     /// Bounded sideband on the same signed, operation-owned DEBUG control
     /// selector. Observations never certify production drain/admission.
     func controlFoundationForQualification(_ id: UUID, action: String) async throws -> FoundationQualificationObservation? {
@@ -549,9 +554,7 @@ import Foundation
             sendT101Cancellation(job, id: id)
             return
         }
-        // Creation owns a writable workspace slot until the worker's verified
-        // drain. Its coordinator observes cancellation before review/publication.
-        if job.foundation?.phase == .pdfCreation { return }
+
         resume(job, .failure(OperationError(code: .cancelled)))
         #if DEBUG
         if job.qualification {

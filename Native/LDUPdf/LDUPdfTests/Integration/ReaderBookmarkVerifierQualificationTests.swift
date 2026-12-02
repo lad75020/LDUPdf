@@ -215,6 +215,26 @@ import XCTest
         }
     }
 
+    func testSignedReadAcceptsMissingRootCountButNotIncorrectCountOrEdit() async throws {
+        let fixtures = try await fixture()
+        let manifest = PageManifest(pageIDs: (0..<2).map { _ in PageID(rawValue: UUID()) })
+        let source = ReaderVerifierAudit.nestedPDF(rootCount: "")
+        let known = try await inspect(source, manifest, [], fixtures)
+        XCTAssertEqual(known.map(\.title), ["Parent", "Child", "Sibling"])
+        let id = try XCTUnwrap(known.first?.id)
+        try await refuse(source, manifest, known, .renameBookmark(id: id, title: "Refused"),
+                         fixtures, expected: .unsupportedContent)
+        for invalid in [ReaderVerifierAudit.nestedPDF(rootCount: " /Count 2"),
+                        ReaderVerifierAudit.nestedPDF(cycle: true, rootCount: "")] {
+            do {
+                _ = try await inspect(invalid, manifest, [], fixtures)
+                XCTFail("Expected invalid outline to be refused")
+            } catch let error as OperationError {
+                XCTAssertEqual(error.code, .unsupportedContent)
+            }
+        }
+    }
+
     func testSignedMalformedAndRemoteOutlineRefusalsClearEveryResult() async throws {
         let fixtures = try await fixture()
         let manifest = PageManifest(pageIDs: (0..<2).map { _ in PageID(rawValue: UUID()) })
@@ -315,7 +335,8 @@ import XCTest
         let client = DocumentWorkerClient()
         do {
             let reply = try await client.execute(files.request, credential: nil, sources: [files.source], stages: [])
-            XCTAssertNil(reply.error); XCTAssertNil(reply.stage)
+            if let error = reply.error { throw error }
+            XCTAssertNil(reply.stage)
             let bookmarks = try XCTUnwrap(reply.readerBookmarks)
             let result = try await files.read(); XCTAssertTrue(result.stage.isEmpty); XCTAssertEqual(result.source, bytes)
             XCTAssertTrue(client.foundationDrained)
@@ -627,7 +648,7 @@ private nonisolated enum ReaderVerifierAudit {
         return text as String
     }
     static func nestedPDF(remote: Bool = false, cycle: Bool = false, oversizedTitle: Bool = false,
-                          includeOutlines: Bool = true) -> Data {
+                          includeOutlines: Bool = true, rootCount: String = " /Count 3") -> Data {
         let first = "BT /F1 14 Tf 20 120 Td (nested first) Tj ET\n"
         let second = "BT /F1 14 Tf 20 120 Td (nested second) Tj ET\n"
         let destination = remote ? "/A << /S /URI /URI (https://example.invalid/never-open) >>" : "/Dest [3 0 R /XYZ 20 100 null]"
@@ -642,7 +663,7 @@ private nonisolated enum ReaderVerifierAudit {
             "<< /Length \(second.utf8.count) >>\nstream\n\(second)endstream",
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
             "<< /Title (Bookmark fixture) /Author (Synthetic) /Subject (Preserve) >>",
-            "<< /Type /Outlines /First 10 0 R /Last 12 0 R /Count 3 >>",
+            "<< /Type /Outlines /First 10 0 R /Last 12 0 R\(rootCount) >>",
             "<< /Title (\(parentTitle)) /Parent 9 0 R /First 11 0 R /Last 11 0 R /Next 12 0 R /Count 1 \(destination) >>",
             "<< /Title (Child) /Parent 10 0 R\(childNext) /Dest [4 0 R /XYZ 40 80 null] >>",
             "<< /Title (Sibling) /F 2 /C [0.2 0.4 0.6] /FixturePrivate << /Value (retain me) >> /Parent 9 0 R /Prev 10 0 R /Dest [3 0 R /XYZ 30 70 null] >>",

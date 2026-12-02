@@ -41,6 +41,8 @@ nonisolated struct OutputPublicationReceipt: Sendable, Equatable {
     // Legacy receipt compatibility; always nil for new-copy saves.
     let backupURL: URL?
     var cleanupWarning: OperationErrorCode? = nil
+    var destinationSelectionID: UUID? = nil
+    var outputResourceIdentity: FileAccessResourceIdentity? = nil
 }
 
 /// One app-side new-copy save at a time, including across every suspension.
@@ -102,9 +104,10 @@ actor OutputPublisher {
     }
 
     func publishCreated(transactionID: UUID, destination: FileAccessSelection,
-                        artifact: OutputVerifiedFileArtifact) async throws -> OutputPublicationReceipt {
+                        artifact: OutputVerifiedFileArtifact,
+                        reportCleanupWarning: Bool = false) async throws -> OutputPublicationReceipt {
         try await publish(transactionID: transactionID, destination: destination, artifact: artifact,
-            intent: .newCopy, source: nil)
+            intent: .newCopy, source: nil, reportCleanupWarning: reportCleanupWarning)
     }
 
     private func publish(transactionID: UUID, destination: FileAccessSelection, artifact: OutputVerifiedFileArtifact,
@@ -193,7 +196,8 @@ actor OutputPublisher {
             stage = nil
             return OutputPublicationReceipt(transactionID: transactionID,
                 outputSHA256: ready.fingerprint.sha256, byteCount: ready.fingerprint.byteCount, backupURL: nil,
-                cleanupWarning: cleanupWarning)
+                cleanupWarning: cleanupWarning, destinationSelectionID: selection.id,
+                outputResourceIdentity: ready.fingerprint.identity)
         } catch {
             // Only the current call's owned temp is removed, never the input artifact
             // or a selected user file. Cleanup and close failures remain uncertain.

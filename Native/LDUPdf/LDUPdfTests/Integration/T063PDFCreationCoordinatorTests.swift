@@ -221,6 +221,132 @@ final class T063PDFCreationCoordinatorTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+    func testSignedInFlightCreateCancellationSignalsWorkerAndDrains() async throws {
+        try await checkInFlightCreateCancellation(removeAcknowledgement: false)
+    }
+
+    func testSignedInFlightCreateCancellationWithoutAcknowledgementRetainsStage() async throws {
+        try await checkInFlightCreateCancellation(removeAcknowledgement: true)
+    }
+
+    private func checkInFlightCreateCancellation(removeAcknowledgement: Bool) async throws {
+        try await withFixture { fixture in
+            let client = fixture.client
+            let destination = fixture.destination("cancelled-in-flight.pdf")
+            let output = try XCTUnwrap(destination.selectedURL)
+            var realReply: FoundationStageReply?
+            client.alterNextFoundationReplyForQualification { bytes in
+                let reply = try JSONDecoder().decode(FoundationStageReply.self, from: bytes)
+                realReply = reply
+                guard removeAcknowledgement, reply.error?.code == .cancelled else { return bytes }
+                var document = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                XCTAssertNotNil(document.removeValue(forKey: "cleanup"))
+                return try JSONSerialization.data(withJSONObject: document)
+            }
+            client.armFoundationForQualification(.afterWrite)
+            let job = Task {
+                try await fixture.coordinator.create([.blank(width: 144, height: 216)], combination: .combined,
+                    destinations: [destination], requireReview: true, review: { _ in
+                        XCTFail("Cancelled in-flight Create reached review")
+                        return false
+                    })
+            }
+
+            let clock = ContinuousClock()
+            let holdDeadline = clock.now.advanced(by: .seconds(5))
+            var held: FoundationQualificationObservation?
+            while clock.now < holdDeadline, held == nil, realReply == nil {
+                if let id = client.activePDFCreationOperationForQualification,
+                   let observation = try? await client.controlFoundationForQualification(id, action: "observe"),
+                   observation.phase == .writeHeld {
+                    held = observation
+                } else {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+            }
+
+            if let held {
+                XCTAssertEqual(client.activePDFCreationOperationForQualification, held.operationID)
+                XCTAssertTrue(held.wrote)
+                XCTAssertFalse(held.cleanupComplete)
+                XCTAssertEqual(held.cancellationRequested, false)
+                XCTAssertFalse(client.foundationDrained)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+            } else {
+                XCTFail("Create never reached the worker afterWrite hold")
+            }
+
+            // Only the ordinary Task cancellation path may signal the held worker.
+            job.cancel()
+            let replyDeadline = clock.now.advanced(by: .seconds(5))
+            while held != nil, realReply == nil, client.activePDFCreationOperationForQualification != nil,
+                  clock.now < replyDeadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let repliedWithoutRelease = held != nil && realReply != nil
+            if !repliedWithoutRelease {
+                if held != nil { XCTFail("Cancelled Create did not return its real worker reply before DEBUG release") }
+                if let id = client.activePDFCreationOperationForQualification,
+                   let token = client.deadlineTokenForQualification(id),
+                   (try? await client.controlFoundationForQualification(id, action: "release")) == nil {
+                    client.expireHostDeadlineForQualification(id, token: token)
+                }
+            }
+            let result = await job.result
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+            guard repliedWithoutRelease else {
+                if held != nil, realReply?.error == nil, realReply?.cleanup != nil {
+                    await assertRefusal(.cancelled) { _ = try result.get() }
+                    XCTAssertTrue(client.foundationDrained)
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path), [])
+                }
+                return
+            }
+
+            let operation = try XCTUnwrap(held?.operationID)
+            let reply = try XCTUnwrap(realReply)
+            XCTAssertEqual(reply.operationID, operation)
+            XCTAssertEqual(reply.error?.code, .cancelled)
+            XCTAssertNil(reply.stage)
+            let acknowledgement = try XCTUnwrap(reply.cleanup)
+            XCTAssertEqual(acknowledgement.operationID, operation)
+            XCTAssertEqual(acknowledgement.stageID, destination.id)
+            XCTAssertEqual(acknowledgement.received, 1)
+            XCTAssertEqual(acknowledgement.closed, 1)
+            let end = try XCTUnwrap(client.lastFoundationObservationForQualification)
+            XCTAssertEqual(end.operationID, operation)
+            XCTAssertEqual(end.phase, .finished)
+            XCTAssertEqual(end.rollbackAttempts, 1)
+            XCTAssertEqual(end.closePasses, 1)
+            XCTAssertEqual(end.closedHandles, 1)
+            XCTAssertTrue(end.cleanupComplete)
+
+            let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+            if removeAcknowledgement {
+                let outcome = try result.get()
+                XCTAssertEqual(outcome.failure?.code, .recoveryRequired)
+                XCTAssertTrue(outcome.published.isEmpty)
+                XCTAssertFalse(client.foundationDrained)
+                try await client.recover()
+                XCTAssertTrue(client.foundationDrained)
+                XCTAssertEqual(entries.count, 1)
+                let workspaceName = try XCTUnwrap(entries.first)
+                XCTAssertTrue(workspaceName.hasPrefix(".ldupdf-"))
+                let retained = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+                XCTAssertEqual(retained, entries)
+                let stage = fixture.root.appendingPathComponent(workspaceName, isDirectory: true)
+                    .appendingPathComponent(PrivateWorkspaceArtifact.candidate.rawValue)
+                XCTAssertEqual(try Data(contentsOf: stage), Data())
+            } else {
+                await assertRefusal(.cancelled) { _ = try result.get() }
+                XCTAssertTrue(client.foundationDrained)
+                XCTAssertTrue(entries.isEmpty)
+            }
+        }
+    }
+    #endif
+
     func testSignedRepeatedSelectionKeepsEachRange() async throws {
         try await withFixture { fixture in
             let bytes = Self.orderedPDF()

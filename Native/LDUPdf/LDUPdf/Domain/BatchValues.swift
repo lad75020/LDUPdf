@@ -400,6 +400,15 @@ nonisolated struct BatchPrintAcceptance: Sendable, Equatable {
 }
 
 nonisolated struct FileResult: Sendable, Equatable {
+    nonisolated struct HTMLFolderResidue: Sendable, Equatable {
+        enum Disposition: Sendable, Equatable {
+            case confirmedInstalled, possiblyRetained
+        }
+
+        let name: String
+        let disposition: Disposition
+    }
+
     enum Completion: Sendable, Equatable {
         case published([BatchOutputReceipt])
         case printAccepted(BatchPrintAcceptance)
@@ -419,14 +428,16 @@ nonisolated struct FileResult: Sendable, Equatable {
     let outcome: Outcome
     let warnings: [OperationErrorCode]
     let moveEvidence: BatchMoveEvidence?
+    let htmlFolderResidue: HTMLFolderResidue?
 
     init(jobID: UUID, inputID: UUID, outcome: Outcome, warnings: [OperationErrorCode] = [],
-         moveEvidence: BatchMoveEvidence? = nil) {
+         moveEvidence: BatchMoveEvidence? = nil, htmlFolderResidue: HTMLFolderResidue? = nil) {
         self.jobID = jobID
         self.inputID = inputID
         self.outcome = outcome
         self.warnings = warnings
         self.moveEvidence = moveEvidence
+        self.htmlFolderResidue = htmlFolderResidue
     }
 
     var committedOutputs: [BatchOutputReceipt] {
@@ -467,8 +478,13 @@ nonisolated struct BatchLedger: Sendable, Equatable {
             var receiptIDs = Set<UUID>()
             var resources = Set<Data>()
             var printIDs = Set<UUID>()
+            var expectedTarget = job.intent.operation.destination
             for (input, result) in zip(job.inputs, results) {
-                try Self.validateEvidence(result, input: input, intent: job.intent, printIDs: &printIDs)
+                try Self.validateEvidence(result, input: input, intent: job.intent,
+                                          expectedTarget: expectedTarget, printIDs: &printIDs)
+                if case .completed = result.outcome, let move = result.moveEvidence {
+                    expectedTarget = move.destination.binding
+                }
                 for receipt in result.committedOutputs {
                     guard receipt.jobID == job.jobID, receipt.inputIDs == [input.inputID],
                           receiptIDs.insert(receipt.receiptID).inserted,
@@ -481,23 +497,26 @@ nonisolated struct BatchLedger: Sendable, Equatable {
         }
         aggregate = try Self.summarize(results, hasCommittedWork: !outputs.isEmpty || results.contains {
             $0.printAcceptance != nil || $0.moveEvidence != nil
-        }, isMerge: job.intent.operation == .merge)
+        }, isMerge: job.intent.operation == .merge,
+           requiresTargetChain: job.inputs.count > 1 && job.intent.operation.destination != nil)
         self.job = job
         self.results = results
         committedOutputs = outputs
     }
 
     private static func validateEvidence(_ result: FileResult, input: JobInput, intent: BatchRequest,
+                                         expectedTarget: OperationSourceBinding?,
                                          printIDs: inout Set<UUID>) throws(OperationError) {
         let outputs = result.committedOutputs
         let selection = input.selection ?? intent.operation.legacySelection
         let completed: Bool
         if case .completed = result.outcome { completed = true } else { completed = false }
 
-        if case .move(_, let destination, let at) = intent.operation {
+        if case .move(_, _, let at) = intent.operation {
             if let evidence = result.moveEvidence, case .pages(let pages) = selection {
                 if case .skipped = result.outcome { throw OperationError(code: .verificationFailed) }
-                try evidence.validate(input: input, destination: destination, at: at, pages: pages,
+                guard let expectedTarget else { throw OperationError(code: .verificationFailed) }
+                try evidence.validate(input: input, destination: expectedTarget, at: at, pages: pages,
                                       outputs: outputs, completed: completed)
             } else if completed || !outputs.isEmpty {
                 throw OperationError(code: .verificationFailed)
@@ -600,7 +619,8 @@ nonisolated struct BatchLedger: Sendable, Equatable {
         return outputs
     }
 
-    private static func summarize(_ results: [FileResult], hasCommittedWork: Bool, isMerge: Bool) throws(OperationError) -> Aggregate {
+    private static func summarize(_ results: [FileResult], hasCommittedWork: Bool, isMerge: Bool,
+                                  requiresTargetChain: Bool) throws(OperationError) -> Aggregate {
         var stop: OperationErrorCode?
         var completed = 0
         for result in results {
@@ -623,6 +643,7 @@ nonisolated struct BatchLedger: Sendable, Equatable {
             case .failed(let reason, _, _):
                 guard reason != .cancelled else { throw OperationError(code: .verificationFailed) }
                 if reason == .workerCrashed || reason == .recoveryRequired { stop = .recoveryRequired }
+                else if requiresTargetChain { stop = reason }
             case .skipped(let reason, .notStarted):
                 // Cancellation may occur before the first input or between inputs.
                 guard reason == .cancelled else { throw OperationError(code: .verificationFailed) }
@@ -631,6 +652,7 @@ nonisolated struct BatchLedger: Sendable, Equatable {
                 guard reason != .cancelled, reason != .workerCrashed, reason != .recoveryRequired else {
                     throw OperationError(code: .verificationFailed)
                 }
+                if requiresTargetChain { stop = reason }
             }
         }
         if stop == .cancelled { return .cancelled }

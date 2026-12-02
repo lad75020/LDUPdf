@@ -36,6 +36,8 @@ nonisolated struct FileAccessSelection: Sendable {
 nonisolated struct FileAccessResourceIdentity: Sendable, Equatable {
     let volumeID: UInt64
     let fileID: UInt64
+
+    var resourceIdentifier: Data { FileAccessNative.identityData(self) }
 }
 
 nonisolated struct FileAccessFingerprint: Sendable, Equatable {
@@ -167,7 +169,7 @@ nonisolated struct FileAccessSourceSnapshot: Sendable {
     /// A hash binds bytes; it does not certify PDF validity or future immutability.
     var sourceIdentity: SourceIdentity {
         get throws {
-            let value = SourceIdentity(resourceIdentifier: FileAccessNative.identityData(fingerprint.identity),
+            let value = SourceIdentity(resourceIdentifier: fingerprint.identity.resourceIdentifier,
                                        contentHash: fingerprint.sha256)
             try value.validate()
             return value

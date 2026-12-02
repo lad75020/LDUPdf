@@ -83,6 +83,9 @@ import Observation
         return nil
     }
     func beginCommand() -> Bool { !isBusy && admission.begin() }
+    // T087 RED seam. Both submission paths will expose their terminal rows here.
+    func batchResults(jobID: UUID) -> [FileResult]? { nil }
+
     var requiresRecovery: Bool {
         needsWorkerRecovery || liveWindows.contains { $0.documents.contains { $0.model.presentation.requiresRecovery || $0.requiresWorkerRecovery } }
     }

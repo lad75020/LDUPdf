@@ -123,6 +123,7 @@ nonisolated struct ReaderMoveReservation: Sendable {
     // Preserve close-ticket idempotency without retaining scheduler payloads.
     private var completedCloseTickets: [UUID: SessionID] = [:]
     let exporter: ExportCoordinator
+    let pdfCreation: PDFCreationCoordinator
     private var recovery: (UUID, Task<Void, any Error>)?
     /// At most one current-call receipt needing inspection/refresh. Never replay.
     private(set) var publicationRequiringInspection: ReaderPublishedOutput?
@@ -164,8 +165,11 @@ nonisolated struct ReaderMoveReservation: Sendable {
          ioObserver: any FileAccessIOObserver = FileAccessNoopIOObserver(),
          diagnostics: any OutputPublicationDiagnosticSink = ReaderPublicationDiagnostics()) throws {
         self.store = store; self.workspaceURL = workspaceURL; self.client = client; self.grants = grants
-        exporter = ExportCoordinator(publisher: OutputPublisher(grants: grants, privateWorkspaceURL: workspaceURL,
-            ioObserver: ioObserver, diagnostics: diagnostics))
+        let publisher = OutputPublisher(grants: grants, privateWorkspaceURL: workspaceURL,
+            ioObserver: ioObserver, diagnostics: diagnostics)
+        exporter = ExportCoordinator(publisher: publisher)
+        pdfCreation = PDFCreationCoordinator(client: client, grants: grants, publisher: publisher,
+            privateWorkspaceURL: workspaceURL, diagnostics: diagnostics)
         scheduler = try OperationScheduler { [weak self] request, reporter in
             guard let self else {
                 return SchedulerCompletion(result: .failure(OperationError(code: .cancelled)), drain: .drained)
@@ -1422,8 +1426,7 @@ nonisolated struct ReaderPrivateFile: Sendable {
         return value
     }
 
-    static func create(root url: URL, name: String, flags: Int32,
-                       checkpoint: ((ReaderFileIOCheckpoint, URL) throws -> Void)? = nil) throws -> (Self, FileHandle) {
+    private static func openOrCreateRoot(_ url: URL) throws -> Int32 {
         guard url.isFileURL, url.baseURL == nil, url.host == nil || url.host == "",
               !url.path.utf8.contains(0), url.path.hasPrefix("/"),
               !url.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
@@ -1444,6 +1447,19 @@ nonisolated struct ReaderPrivateFile: Sendable {
             fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
         }
         guard fd >= 0 else { throw OperationError(code: .permissionDenied) }
+        return fd
+    }
+
+    static func prepareRoot(_ url: URL) throws {
+        let fd = try openOrCreateRoot(url)
+        let validation = Result { _ = try status(fd, directory: true) }
+        guard Darwin.close(fd) == 0 else { throw OperationError(code: .recoveryRequired) }
+        try validation.get()
+    }
+
+    static func create(root url: URL, name: String, flags: Int32,
+                       checkpoint: ((ReaderFileIOCheckpoint, URL) throws -> Void)? = nil) throws -> (Self, FileHandle) {
+        let fd = try openOrCreateRoot(url)
         let root = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         var leaf: FileHandle?
         var owned: Self?

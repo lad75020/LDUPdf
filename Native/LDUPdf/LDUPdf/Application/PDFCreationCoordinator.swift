@@ -41,6 +41,7 @@ final class PDFCreationCoordinator {
     }
 
     nonisolated struct Published: Sendable {
+        let operationID: UUID
         let destinationID: UUID
         let receipt: OutputPublicationReceipt
         let candidate: PDFCreationStageResult
@@ -87,7 +88,8 @@ final class PDFCreationCoordinator {
         self.privateWorkspaceURL = privateWorkspaceURL; self.diagnostics = diagnostics
     }
 
-    func inspectPDF(_ selection: FileAccessSelection) async throws -> InspectedPDF {
+    func inspectPDF(_ selection: FileAccessSelection,
+                    expected: (revision: RevisionBinding, identity: SourceIdentity)? = nil) async throws -> InspectedPDF {
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         guard !active else { throw OperationError(code: .resourceLimit) }
         active = true
@@ -96,8 +98,13 @@ final class PDFCreationCoordinator {
         var owner: Source?
         let result: Result<InspectedPDF, OperationError>
         do {
-            let source = try await prepareSource(selection, operationID: id)
+            let source = try await prepareSource(selection, operationID: id, revisionID: expected?.revision.revisionID)
             owner = source
+            if let expected {
+                guard source.wire.revision == expected.revision, source.wire.identity == expected.identity else {
+                    throw OperationError(code: .sourceChanged)
+                }
+            }
             let op = OperationRequest(operationID: id, sessionID: source.wire.sessionID,
                 expectedRevisionID: source.wire.revision.revisionID, command: .reader(command: .describe), idempotencyKey: id)
             let request = FoundationStageRequest(transport: .init(schemaVersion: 1, operation: op, sources: [source.wire],
@@ -119,6 +126,7 @@ final class PDFCreationCoordinator {
     }
 
     func create(_ inputs: [Input], combination: ConversionCombination, destinations: [FileAccessSelection],
+                requireReview: Bool = false, reportCleanupWarning: Bool = false,
                 review: @MainActor ([Review]) async throws -> Bool) async throws -> Outcome {
         guard !Task.isCancelled else { throw OperationError(code: .cancelled) }
         guard !active, (1...WorkerTransportCodec.maximumSources).contains(inputs.count) else {
@@ -144,7 +152,7 @@ final class PDFCreationCoordinator {
             }
             try Task.checkCancellation()
             let disclosures = candidates.map { Review(destinationID: $0.destination.id, candidate: $0.verification) }
-            if disclosures.contains(where: { $0.candidate.fidelity.joined().contains { $0.state != .observed } }) {
+            if requireReview || disclosures.contains(where: { $0.candidate.fidelity.joined().contains { $0.state != .observed } }) {
                 let accepted = try await review(disclosures)
                 try Task.checkCancellation()
                 guard accepted else { throw OperationError(code: .fidelityRequiresReview) }
@@ -160,12 +168,14 @@ final class PDFCreationCoordinator {
                     }
                     receipt = try await publisher.publish(.init(transactionID: candidate.operationID,
                         source: primary.selection, expectedSource: primary.fingerprint, destination: candidate.destination,
-                        artifact: candidate.artifact, intent: .newCopy))
+                        artifact: candidate.artifact, intent: .newCopy, reportCleanupWarning: reportCleanupWarning))
                 } else {
                     receipt = try await publisher.publishCreated(transactionID: candidate.operationID,
-                        destination: candidate.destination, artifact: candidate.artifact)
+                        destination: candidate.destination, artifact: candidate.artifact,
+                        reportCleanupWarning: reportCleanupWarning)
                 }
-                published.append(.init(destinationID: candidate.destination.id, receipt: receipt, candidate: candidate.verification))
+                published.append(.init(operationID: candidate.operationID, destinationID: candidate.destination.id,
+                    receipt: receipt, candidate: candidate.verification))
                 failedDestination = nil
             }
         } catch { failure = Self.mapped(error) }

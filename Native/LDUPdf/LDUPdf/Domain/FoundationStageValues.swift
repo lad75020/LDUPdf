@@ -359,7 +359,7 @@ nonisolated struct FoundationStageRequest: Codable, Sendable, Equatable {
     }
 
     var usesT101Cancellation: Bool {
-        phase == .formInventory || phase == .formSigningPreparation || phase.isConversionStage ||
+        phase == .pdfCreation || phase == .formInventory || phase == .formSigningPreparation || phase.isConversionStage ||
             phase == .protection || phase == .rasterRedaction || phase == .metadataSanitization || phase == .compression ||
             (t101OCRReaderPass == true && (phase == .readerInspect || phase == .readerRender))
     }

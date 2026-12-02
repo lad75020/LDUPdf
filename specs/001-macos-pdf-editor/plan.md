@@ -1,3 +1,5 @@
+**Propagated**: 2026-12-02 — T086 / FR-034 — Owner-approved sequential target-revision chaining and standalone-equivalent batch Create. No change to task status or dependency topology.
+
 **Propagated**: 2026-11-26 — T072 / FR-028 — Owner-approved extension of the T017 selected-flatten text-appearance profile. An existing `/Tx` widget's stored normal appearance may contain ONE solid background fill under the text: one `g`/`rg` colour and one in-BBox `re` painted with `f`, before the single text object, outside any clip. Text must remain unoccluded and every nonspace glyph distinguishable from the background. Strokes/borders, other paint operators, several fills, patterns, shadings, images, ExtGState/alpha and colour spaces remain refused. Exact stored-appearance reuse, value-match and measured-visibility checks, all existing refusals, checkbox/radio/annotation profiles, private staging and Save As new copy are unchanged. Added T105 (next ID after T104), which depends on T072; T074 now also depends on T105. T072 stays [X] and its run-1 FAIL label is unchanged. Approval: `Documentation/Evidence/T072/owner-background-fill-approval.md`.
 
 **Propagated**: 2026-11-29 — T077 closed by owner for the tested hosted Apply-only milestone. Remaining Medium findings and deferred capabilities are tracked in `technical-debt.md`; US7/Q7 and release are not accepted.
@@ -209,6 +211,8 @@ Design work packages only; speckit-tasks must produce actionable tasks with chec
 | WP7 Forms | WP1+4 and form qualification; US6 | Existing field definitions/values/appearance/groups, selective flatten, signature clarity; new/structural authoring deferred |
 | WP8 Security | WP1+3+7 and protection/redaction qualification; US7 | Password permissions, raster reconstruction, forensic absence, selected sanitization |
 | WP9 Batch/print | Relevant single-operation packages; US8 | Every named batch tool, 20-file ledger, collision/cancel/low disk, preview/spool |
+
+T086 serializes Insert/Move against the exact initial target and then only this job’s preceding successful target commit; revision conflicts stop dispatch. Batch Create shares the standalone coordinator’s supported explicit selections and blank-page inputs. Reuse qualified single-operation conversion and publication routes, including local HTML assets and multi-table CSV. No extra worker, file authority, overwrite, or crash recovery.
 | WP10 Release | All active packages | Active SC criteria except retired SC-006, macOS 27+ arm64 support matrix, independent security review, signing/notarization; accessibility acceptance non-gating |
 
 ## Requirement-to-design and verification index

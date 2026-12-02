@@ -280,6 +280,29 @@ import XCTest
         try await verifyInterruptedHTMLExport(.destinationUnavailable)
     }
 
+    func testSignedHTMLFolderReplacementBeforeMarkupReportsUncertainResidue() async throws {
+        let observer = ReplaceInstalledT101Folder()
+        let fixture = try await T101HostedFixture.open(ioObserver: observer)
+        defer { fixture.remove() }
+        let folder = fixture.root.appendingPathComponent("out_files", isDirectory: true)
+        let displaced = fixture.root.appendingPathComponent("displaced_files", isDirectory: true)
+        await observer.arm(folder: folder, displaced: displaced)
+
+        let outcome = try await fixture.export(.html, pages: [0])
+        XCTAssertEqual(outcome.failure, .recoveryRequired)
+        XCTAssertEqual(outcome.failedName, "out.html")
+        XCTAssertTrue(outcome.saved.isEmpty)
+        XCTAssertEqual(outcome.htmlFolderResidue, .init(name: "out_files", disposition: .possiblyRetained))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("out.html").path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: displaced.path), [])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("sentinel")), Data("replacement".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["sentinel"])
+        XCTAssertTrue(fixture.reader.client.foundationDrained)
+        XCTAssertTrue(fixture.reader.cleanupUncertain)
+        XCTAssertTrue(try stageNames(fixture).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fixture.source), fixture.bytes)
+    }
+
     func testHTMLUnconfirmedFolderStatusDoesNotClaimIdentity() {
         let outcome = ConversionCoordinator.Outcome(failure: .recoveryRequired,
             htmlFolderResidue: .init(name: "selected_files", disposition: .possiblyRetained))
@@ -415,6 +438,23 @@ import XCTest
 private nonisolated struct CancelAfterT101Publish: FileAccessIOObserver {
     func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
         if checkpoint == .afterAtomicPublishBeforeReceipt { withUnsafeCurrentTask { $0?.cancel() } }
+    }
+}
+
+private actor ReplaceInstalledT101Folder: FileAccessIOObserver {
+    private var target: (folder: URL, displaced: URL)?
+
+    func arm(folder: URL, displaced: URL) {
+        target = (folder, displaced)
+    }
+
+    func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
+        guard checkpoint == .beforeAtomicPublish, let (folder, displaced) = target else { return }
+        target = nil
+        let files = FileManager.default
+        try files.moveItem(at: folder, to: displaced)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("replacement".utf8).write(to: folder.appendingPathComponent("sentinel"), options: .withoutOverwriting)
     }
 }
 

@@ -666,7 +666,8 @@ private nonisolated final class FoundationStageJob: Sendable {
                     // side-map grammar. Ordinary queries do not consume it.
                     let outlines = needsOutlines ? try BookmarkService.inspect(bytes, manifest: described.1.manifest,
                         knownBookmarks: request.readerBookmarks ?? [],
-                        credential: request.phase == .readerInspect ? secret : nil, safePoint: safePoint) : []
+                        credential: request.phase == .readerInspect ? secret : nil,
+                        readOnlyOpen: request.phase == .readerInspect, safePoint: safePoint) : []
                     try ReaderWireAdmission.bookmarks(outlines, manifest: described.1.manifest)
                     if request.phase == .readerInspect {
                         var value = FoundationStageProduct(bytes: nil, inspection: described.0)

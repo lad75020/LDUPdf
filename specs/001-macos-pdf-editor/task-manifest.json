@@ -1616,7 +1616,7 @@
     {
       "id": "T086",
       "key": "u8Batch",
-      "text": "Implement a sequential batch dispatcher reusing the sole worker and existing single-operation APIs for convert, merge/combine, split, insert, page move, create, OCR, compress, print, encrypt, authorized decrypt, watermark/background/header/footer/Bates and supported-element removal; bind each to qualification/authorization, no parallel engine or worker pool in `LDUPdf/Application/BatchCoordinator.swift`.",
+      "text": "Implement a sequential batch dispatcher reusing the sole worker and existing single-operation APIs for convert, merge/combine, split, insert, page move, create, OCR, compress, print, encrypt, authorized decrypt, watermark/background/header/footer/Bates and supported-element removal; bind each to qualification/authorization, no parallel engine or worker pool in `LDUPdf/Application/BatchCoordinator.swift`. Chain the target revision only from the preceding successful Insert/Move row and stop on conflict. Route standalone-supported explicit inputs and blank pages through batch Create, and reuse qualified HTML-asset and multi-table CSV publication with exact destination receipts.",
       "paths": [
         "LDUPdf/Application/BatchCoordinator.swift"
       ],

@@ -15,7 +15,8 @@ import Foundation
     }
 
     nonisolated enum Work: Sendable {
-        case prepare, confirmedTable(RevisionBinding, String), publish(Prepared)
+        case prepare, confirmedTable(RevisionBinding, String)
+        case publish(Prepared, captureHTMLReceipts: Bool = false)
     }
 
     nonisolated enum Progress: Sendable {
@@ -30,14 +31,7 @@ import Foundation
         var work: Work = .prepare
     }
 
-    nonisolated struct HTMLFolderResidue: Sendable, Equatable {
-        enum Disposition: Sendable, Equatable {
-            case confirmedInstalled, possiblyRetained
-        }
-
-        let name: String
-        let disposition: Disposition
-    }
+    typealias HTMLFolderResidue = FileResult.HTMLFolderResidue
 
     nonisolated struct Outcome: Sendable {
         var saved: [URL] = []
@@ -45,6 +39,15 @@ import Foundation
         var failedName: String? = nil
         var cleanupWarning: OperationErrorCode? = nil
         var htmlFolderResidue: HTMLFolderResidue? = nil
+        var htmlPublications: [HTMLPublication] = []
+    }
+
+    nonisolated struct HTMLPublication: Sendable {
+        // The folder target determines the leaf. The receipt still belongs to
+        // the original markup selection that authorized that target.
+        let name: String
+        let operationID: UUID
+        let receipt: OutputPublicationReceipt
     }
 
     let reader: ReaderDocumentService
@@ -215,11 +218,16 @@ extension ReaderDocumentService {
         }
         let progress: ConversionCoordinator.Progress = try await withT101Source(request, permissions: [.convert]) { session, source in
             _ = try await selectedSource(session, operationID: request.operationID)
-            if case .publish(let prepared) = input.work {
+            if case .publish(let prepared, let captureHTMLReceipts) = input.work {
                 guard prepared.binding == source.source.revision else { throw OperationError(code: .revisionConflict) }
+                if captureHTMLReceipts {
+                    guard format == .html, prepared.artifacts.count == input.pages.count + 1 else {
+                        throw OperationError(code: .verificationFailed)
+                    }
+                }
                 _ = await reporter.report(.phaseStarted(.publication))
                 return .finished(await publishT101(prepared.artifacts, format: format, chosen: chosen, selection: input.destination,
-                    request: request, session: session, binding: source.source.revision))
+                    request: request, session: session, binding: source.source.revision, captureHTMLReceipts: captureHTMLReceipts))
             }
             let selection = try t101Selection(source, ordinals: input.pages, limit: 100)
             let command = ConvertCommand(selection: selection, targetFormat: format, profile: ConversionRegistry.profile(format),
@@ -252,7 +260,8 @@ extension ReaderDocumentService {
     }
 
     private func publishT101(_ artifacts: [Data], format: ConversionFormat, chosen: URL, selection: FileAccessSelection,
-                             request: OperationRequest, session: DocumentSession, binding: RevisionBinding) async -> ConversionCoordinator.Outcome {
+                             request: OperationRequest, session: DocumentSession, binding: RevisionBinding,
+                             captureHTMLReceipts: Bool) async -> ConversionCoordinator.Outcome {
         var outcome = ConversionCoordinator.Outcome()
         let base = chosen.deletingPathExtension().lastPathComponent
         let parent = chosen.deletingLastPathComponent()
@@ -277,6 +286,9 @@ extension ReaderDocumentService {
                 }.value
                 failedName = directory.lastPathComponent
                 try Task.checkCancellation()
+                if captureHTMLReceipts, try await current(request) != session {
+                    throw OperationError(code: .revisionConflict)
+                }
                 folder = try await exporter.prepareHTMLFolder(selection, operationID: request.operationID)
                 items = [(chosen, rewritten)] + localImages
             } else if artifacts.count == 1 {
@@ -290,15 +302,20 @@ extension ReaderDocumentService {
                 let (url, bytes) = item
                 failedName = url.lastPathComponent
                 try Task.checkCancellation()
-                let selected = try await selectedSource(session, operationID: request.operationID)
+                let operationID = captureHTMLReceipts ? UUID() : request.operationID
+                let selected = try await selectedSource(session, operationID: operationID)
                 let hash = await Task.detached { FoundationStageHostIO.hash(bytes) }.value
                 let stage = try await stageT101Artifact(bytes, hash: hash)
                 let result: Result<Void, any Error>
                 do {
+                    if captureHTMLReceipts, try await current(request) != session {
+                        throw OperationError(code: .revisionConflict)
+                    }
                     try Task.checkCancellation()
-                    let receipt = try await exporter.publish(.init(transactionID: UUID(), source: selected.0,
+                    let transactionID = captureHTMLReceipts ? operationID : UUID()
+                    let receipt = try await exporter.publish(.init(transactionID: transactionID, source: selected.0,
                         expectedSource: selected.1, destination: folder != nil || url == chosen ? selection : .init(id: UUID(), selectedURL: url, role: .outputWrite),
-                        artifact: .init(url: stage.url, sha256: hash, byteCount: Int64(bytes.count), verificationID: request.operationID),
+                        artifact: .init(url: stage.url, sha256: hash, byteCount: Int64(bytes.count), verificationID: operationID),
                         intent: .newCopy, reportCleanupWarning: true,
                         htmlTarget: folder.map { .init(folder: $0, page: index == 0 ? nil : index) }))
                     if receipt.cleanupWarning != nil { cleanupUncertain = true }
@@ -306,6 +323,14 @@ extension ReaderDocumentService {
                         if folder != nil {
                             guard receipt.outputSHA256 == hash, receipt.byteCount == Int64(bytes.count) else {
                                 throw OperationError(code: .verificationFailed)
+                            }
+                            if captureHTMLReceipts {
+                                guard receipt.transactionID == transactionID, receipt.destinationSelectionID == selection.id,
+                                      receipt.outputResourceIdentity != nil, receipt.backupURL == nil else {
+                                    throw OperationError(code: .verificationFailed)
+                                }
+                                outcome.htmlPublications.append(.init(name: url.lastPathComponent,
+                                    operationID: transactionID, receipt: receipt))
                             }
                         } else {
                             try await Task.detached { try T101Publication.readback(url, bytes: bytes, receipt: receipt) }.value

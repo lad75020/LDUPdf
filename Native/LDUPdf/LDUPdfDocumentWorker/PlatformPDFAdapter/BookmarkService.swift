@@ -18,6 +18,7 @@ nonisolated enum BookmarkService {
 
     static func inspect(_ bytes: Data, manifest: PageManifest, knownBookmarks: [ReaderBookmark] = [],
         credential: EphemeralPDFCredential? = nil,
+        readOnlyOpen: Bool = false,
         safePoint: () throws -> Void) throws -> [ReaderBookmark] {
         dispatchPrecondition(condition: .onQueue(NativeExecutionLane.queue))
         return try autoreleasepool {
@@ -32,7 +33,11 @@ nonisolated enum BookmarkService {
                 return []
             }
             let document = try open(bytes, manifest: manifest)
-            try ReaderBookmarkVerifier.validateInput(bytes, manifest: manifest, safePoint: safePoint)
+            if readOnlyOpen {
+                try ReaderBookmarkVerifier.validateReadOnlyOpen(bytes, manifest: manifest, safePoint: safePoint)
+            } else {
+                try ReaderBookmarkVerifier.validateInput(bytes, manifest: manifest, safePoint: safePoint)
+            }
             let entries = try inventory(document, bytes: bytes, manifest: manifest, safePoint: safePoint)
             let result = try bind(entries, known: knownBookmarks, allowImport: true)
             try safePoint()
