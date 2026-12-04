@@ -54,6 +54,208 @@ import XCTest
         XCTAssertEqual(FoundationStageHostIO.hash(try Data(contentsOf: otherURL)), FoundationStageHostIO.hash(fixture.bytes))
     }
 
+    #if DEBUG
+    func testSessionBatchContinuesUndispatchedLosslessCompressionWithFreshCopy() async throws {
+        let arrived = expectation(description: "First compression reached durable publication")
+        let gate = BatchPublicationGate(arrived)
+        let (fixture, application) = try await losslessBatchFixture(observer: gate)
+        let coordinator = try BatchCoordinator(application: application)
+        let otherURL = fixture.root.appendingPathComponent("other-source.pdf")
+        try fixture.bytes.write(to: otherURL, options: .withoutOverwriting)
+        let other = try await fixture.reader.open(.init(id: UUID(), selectedURL: otherURL, role: .sourceRead))
+        let first = try row(fixture.session, sequence: 1, name: "first-compressed.pdf")
+        let pending = try row(other, sequence: 2, name: "pending-compressed.pdf")
+        let originalJob = try job([first, pending], .compress(.lossless))
+        let firstOutput = fixture.output(first.outputName)
+        let pendingOutput = fixture.output(pending.outputName)
+        let firstURL = try XCTUnwrap(firstOutput.selectedOutputURL)
+        let pendingURL = try XCTUnwrap(pendingOutput.selectedOutputURL)
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let work = Task {
+            try await coordinator.submit(originalJob, selections: .init(outputs: [
+                first.inputID: [firstOutput], pending.inputID: [pendingOutput]
+            ]))
+        }
+        await fulfillment(of: [arrived], timeout: 25)
+        work.cancel()
+        await gate.release()
+        let original = try await work.value
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before + 1)
+        XCTAssertEqual(original.aggregate, .cancelled)
+        XCTAssertEqual(original.results.map(\.inputID), [first.inputID, pending.inputID])
+        let firstReceipt = try XCTUnwrap(original.committedOutputs.first)
+        XCTAssertEqual(original.results.map(\.outcome), [
+            .completed(.published([firstReceipt])), .skipped(.cancelled, disposition: .notStarted)
+        ])
+        try checkBatchPDF(firstReceipt, job: originalJob, input: first, output: firstOutput, labels: ["First", "Second"])
+        let firstBytes = try Data(contentsOf: firstURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingURL.path))
+
+        let resumed = try BatchCoordinator(application: application)
+        try await assertContinuationRefused(.permissionDenied, by: resumed,
+            job: originalJob, input: pending, destination: pendingOutput)
+        let receipt = try await continueLosslessBatch(originalJob, input: pending,
+            destination: fixture.output("continued.pdf"), by: resumed, application: application)
+        XCTAssertNotEqual(receipt.receiptID, firstReceipt.receiptID)
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: first, destination: fixture.output("duplicate-first.pdf"))
+        XCTAssertEqual(application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(try readBatchArtifact(firstReceipt, job: originalJob, input: first, at: firstURL), firstBytes)
+        XCTAssertEqual(try Data(contentsOf: otherURL), fixture.bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingURL.path))
+    }
+
+    func testSessionBatchRetriesKnownPreflightLosslessCompressionCollisionWithFreshCopy() async throws {
+        let (fixture, application) = try await losslessBatchFixture()
+        let coordinator = try BatchCoordinator(application: application)
+        let input = try row(fixture.session, sequence: 1, name: "occupied.pdf")
+        let originalJob = try job([input], .compress(.lossless))
+        let occupied = fixture.output(input.outputName)
+        let occupiedURL = try XCTUnwrap(occupied.selectedOutputURL)
+        let sentinel = Data("Already here".utf8)
+        try sentinel.write(to: occupiedURL, options: .withoutOverwriting)
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let original = try await coordinator.submit(originalJob,
+            selections: .init(outputs: [input.inputID: [occupied]]))
+        XCTAssertEqual(original.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertTrue(original.committedOutputs.isEmpty)
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+
+        _ = try await continueLosslessBatch(originalJob, input: input,
+            destination: fixture.output("retried.pdf"), by: BatchCoordinator(application: application),
+            application: application)
+        XCTAssertEqual(application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+    }
+
+    func testSessionBatchRejectsSubstitutedSourceForLosslessCompressionRetry() async throws {
+        let (fixture, application) = try await losslessBatchFixture()
+        let coordinator = try BatchCoordinator(application: application)
+        let selected = fixture.root.appendingPathComponent("retry-source.pdf")
+        try fixture.bytes.write(to: selected, options: .withoutOverwriting)
+        let session = try await fixture.reader.open(.init(id: UUID(), selectedURL: selected, role: .sourceRead))
+        let input = try row(session, sequence: 1, name: "occupied.pdf")
+        let originalJob = try job([input], .compress(.lossless))
+        let occupied = fixture.output(input.outputName)
+        let occupiedURL = try XCTUnwrap(occupied.selectedOutputURL)
+        let sentinel = Data("Already here".utf8)
+        try sentinel.write(to: occupiedURL, options: .withoutOverwriting)
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let original = try await coordinator.submit(originalJob,
+            selections: .init(outputs: [input.inputID: [occupied]]))
+        XCTAssertEqual(original.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+
+        // Keep the original inode alive while presenting the same PDF bytes at the selected path.
+        let displaced = fixture.root.appendingPathComponent("displaced-source.pdf")
+        try FileManager.default.moveItem(at: selected, to: displaced)
+        try fixture.bytes.write(to: selected, options: .withoutOverwriting)
+        let destination = fixture.output("substituted-retry.pdf")
+        let url = try XCTUnwrap(destination.selectedOutputURL)
+        let newJobID = UUID()
+        do {
+            let retry = try await coordinator.continueBatch(jobID: originalJob.jobID, inputID: input.inputID,
+                newJobID: newJobID, newInputID: UUID(), idempotencyKey: UUID(), destination: destination)
+            XCTAssertEqual(retry.results.map(\.outcome), [.failed(.sourceChanged, committed: [])])
+            XCTAssertTrue(retry.committedOutputs.isEmpty)
+        } catch {
+            XCTAssertEqual((error as? OperationError)?.code, .sourceChanged)
+            XCTAssertNil(application.batchResults(jobID: newJobID))
+        }
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(try Data(contentsOf: selected), fixture.bytes)
+        XCTAssertEqual(try Data(contentsOf: displaced), fixture.bytes)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+    }
+
+    func testSessionBatchRefusesLosslessCompressionRetryAfterLatePublicationCollision() async throws {
+        let observer = BatchLateCollisionObserver(checkpoint: .beforeAtomicPublish)
+        let (fixture, application) = try await losslessBatchFixture(observer: observer)
+        let coordinator = try BatchCoordinator(application: application)
+        let input = try row(fixture.session, sequence: 1, name: "late-collision.pdf")
+        let originalJob = try job([input], .compress(.lossless))
+        let occupied = fixture.output(input.outputName)
+        let occupiedURL = try XCTUnwrap(occupied.selectedOutputURL)
+        let sentinel = Data("Arrived at atomic publication".utf8)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: occupiedURL.path))
+        await observer.arm(destination: occupiedURL, contents: sentinel)
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let original = try await coordinator.submit(originalJob,
+            selections: .init(outputs: [input.inputID: [occupied]]))
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before + 1)
+        XCTAssertEqual(original.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertTrue(original.committedOutputs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+
+        let retryJobID = UUID()
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: input, destination: fixture.output("late-retry.pdf"), newJobID: retryJobID)
+        XCTAssertNil(application.batchResults(jobID: retryJobID))
+        XCTAssertEqual(application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+    }
+
+    private func losslessBatchFixture(observer: any FileAccessIOObserver = FileAccessNoopIOObserver())
+        async throws -> (T101HostedFixture, ReaderApplicationState) {
+        let fixture = try await T101HostedFixture.open(ioObserver: observer)
+        addTeardownBlock {
+            do {
+                try await fixture.reader.finish()
+                XCTAssertEqual(try Data(contentsOf: fixture.source), fixture.bytes)
+            } catch {
+                await fixture.remove()
+                throw error
+            }
+            await fixture.remove()
+        }
+        return (fixture, ReaderApplicationState(service: fixture.reader))
+    }
+
+    private func continueLosslessBatch(_ original: BatchJob, input: JobInput, destination: FileAccessSelection,
+                                       by coordinator: BatchCoordinator,
+                                       application: ReaderApplicationState) async throws -> BatchOutputReceipt {
+        let url = try XCTUnwrap(destination.selectedOutputURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let newJobID = UUID(), newInputID = UUID(), newKey = UUID()
+        let client = coordinator.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let continued = try await coordinator.continueBatch(jobID: original.jobID, inputID: input.inputID,
+            newJobID: newJobID, newInputID: newInputID, idempotencyKey: newKey, destination: destination)
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before + 1)
+        XCTAssertEqual(continued.job.jobID, newJobID)
+        XCTAssertEqual(continued.job.request.idempotencyKey, newKey)
+        XCTAssertEqual(continued.job.intent.operation, .compress(.lossless))
+        XCTAssertEqual(continued.results.map(\.inputID), [newInputID])
+        let successor = try XCTUnwrap(continued.job.inputs.first)
+        XCTAssertEqual(successor.inputID, newInputID)
+        XCTAssertEqual(successor.source, input.source)
+        XCTAssertEqual(successor.selection, input.selection)
+        XCTAssertEqual(successor.outputName, url.lastPathComponent)
+        XCTAssertEqual(continued.aggregate, .success)
+        let receipt = try XCTUnwrap(continued.committedOutputs.first)
+        XCTAssertEqual(continued.results.map(\.outcome), [.completed(.published([receipt]))])
+        try checkBatchPDF(receipt, job: continued.job, input: successor, output: destination, labels: ["First", "Second"])
+        let bytes = try Data(contentsOf: url)
+
+        let replay = try BatchCoordinator(application: application)
+        let replayJobID = UUID()
+        let duplicate = FileAccessSelection(id: UUID(), selectedOutputURL: url.deletingLastPathComponent()
+            .appendingPathComponent("duplicate-predecessor.pdf"))
+        try await assertContinuationRefused(.revisionConflict, by: replay,
+            job: original, input: input, destination: duplicate, newJobID: replayJobID)
+        XCTAssertNil(application.batchResults(jobID: replayJobID))
+        XCTAssertEqual(application.batchResults(jobID: newJobID), continued.results)
+        XCTAssertEqual(try readBatchArtifact(receipt, job: continued.job, input: successor, at: url), bytes)
+        return receipt
+    }
+    #endif
+
     func testGroupedMergeUsesInputOrderAndOneSharedReceipt() async throws {
         let fixture = try await pageFixture()
         let rows = [try row(fixture.b, sequence: 1, name: "merged.pdf"),
@@ -1398,6 +1600,81 @@ import XCTest
         }
     }
 
+    func testSessionBatchRejectsOversizedDestinationsWithoutReservingIDs() async throws {
+        let fixture = try await pageFixture()
+        let input = try row(fixture.a, sequence: 1, name: "bounded.pdf",
+                            selection: .ranges([[fixture.a.pageIDs[0]]]))
+        let request = try job([input], .split())
+        let valid = fixture.output(input.outputName)
+        let excess = (0...PageOperationLimits.maximumPages).map { fixture.output("excess-\($0).pdf") }
+        let submitted = try fixture.reader.client.qualificationSnapshot().submittedJobs
+        do {
+            _ = try await fixture.coordinator.submit(request, selections: .init(outputs: [input.inputID: excess]))
+            XCTFail("Oversized selection must fail before admission")
+        } catch { XCTAssertEqual((error as? OperationError)?.code, .resourceLimit) }
+        XCTAssertEqual(try fixture.reader.client.qualificationSnapshot().submittedJobs, submitted)
+        XCTAssertNil(fixture.application.batchResults(jobID: request.jobID))
+        XCTAssertFalse(fixture.application.hasBatchDestination(excess[0].id))
+        XCTAssertFalse(fixture.application.hasBatchInput(input.inputID))
+        let corrected = try await fixture.coordinator.submit(request,
+            selections: .init(outputs: [input.inputID: [valid]]))
+        XCTAssertEqual(corrected.aggregate, .success)
+        let receipt = try XCTUnwrap(corrected.committedOutputs.first)
+        try checkBatchPDF(receipt, job: request, input: input, output: valid, labels: [T048SyntheticPDF.a1.label])
+    }
+
+    func testSessionBatchDestinationBudgetDoesNotEvictOrPartiallyReserve() throws {
+        let application = ReaderApplicationState(service: try XCTUnwrap(ReaderApplicationState().service))
+        let accepted = (0..<65_536).map { _ in UUID() }
+        try application.reserveBatch(jobID: UUID(), idempotencyKey: UUID(), inputIDs: [], destinationIDs: accepted)
+        let jobID = UUID(), key = UUID(), inputID = UUID(), newDestination = UUID()
+        XCTAssertThrowsError(try application.reserveBatch(jobID: jobID, idempotencyKey: key,
+            inputIDs: [inputID], destinationIDs: [accepted[0], newDestination])) {
+            XCTAssertEqual(($0 as? OperationError)?.code, .resourceLimit)
+        }
+        XCTAssertTrue(application.hasBatchDestination(accepted[0]))
+        XCTAssertTrue(application.hasBatchDestination(try XCTUnwrap(accepted.last)))
+        XCTAssertFalse(application.hasBatchDestination(newDestination))
+        XCTAssertFalse(application.hasBatchInput(inputID))
+        try application.reserveBatch(jobID: jobID, idempotencyKey: key,
+            inputIDs: [inputID], destinationIDs: [accepted[0]])
+        XCTAssertTrue(application.hasBatchInput(inputID))
+    }
+
+    func testSessionBatchRejectsOldSaveAsFromUnstartedMultiOutputRow() async throws {
+        let arrived = expectation(description: "First split reached durable publication")
+        let gate = BatchPublicationGate(arrived)
+        let fixture = try await pageFixture(observer: gate)
+        let third = try await openBatchPageSource(T048SyntheticPDF.a, named: "third-source.pdf", in: fixture)
+        let first = try row(fixture.a, sequence: 1, name: "first.pdf", selection: .ranges([[fixture.a.pageIDs[0]]]))
+        let pending = try row(fixture.b, sequence: 2, name: "pending.pdf", selection: .ranges([[fixture.b.pageIDs[0]]]))
+        let multiple = try row(third, sequence: 3, name: "multiple.pdf",
+                               selection: .ranges([[third.pageIDs[0]], [third.pageIDs[1]]]))
+        let original = try job([first, pending, multiple], .split())
+        let firstOutput = fixture.output(first.outputName)
+        let oldOutputs = [fixture.output("multiple-1.pdf"), fixture.output("multiple-2.pdf")]
+        let selections = BatchCoordinator.Selections(outputs: [first.inputID: [firstOutput],
+            pending.inputID: [fixture.output(pending.outputName)], multiple.inputID: oldOutputs])
+        let work = Task { try await fixture.coordinator.submit(original, selections: selections) }
+        await fulfillment(of: [arrived], timeout: 25)
+        work.cancel()
+        await gate.release()
+        let ledger = try await work.value
+        XCTAssertEqual(ledger.results.dropFirst().map(\.outcome), [
+            .skipped(.cancelled, disposition: .notStarted), .skipped(.cancelled, disposition: .notStarted)
+        ])
+        let receipt = try XCTUnwrap(ledger.committedOutputs.first)
+        let firstURL = try XCTUnwrap(firstOutput.selectedOutputURL)
+        let bytes = try readBatchArtifact(receipt, job: original, input: first, at: firstURL)
+        let coordinator = try BatchCoordinator(application: fixture.application)
+        for output in oldOutputs {
+            try await assertContinuationRefused(.permissionDenied, by: coordinator,
+                job: original, input: pending, destination: output)
+        }
+        XCTAssertEqual(fixture.application.batchResults(jobID: original.jobID), ledger.results)
+        XCTAssertEqual(try readBatchArtifact(receipt, job: original, input: first, at: firstURL), bytes)
+    }
+
     func testSessionBatchContinuesOnlySelectedUnstartedRow() async throws {
         let arrived = expectation(description: "First split reached durable publication")
         let gate = BatchPublicationGate(arrived)
@@ -1481,6 +1758,180 @@ import XCTest
         for output in outputs.dropFirst() {
             XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(output.selectedOutputURL).path))
         }
+    }
+
+    func testSessionBatchCannotReplayOriginalRowAfterCollisionRetryPublishes() async throws {
+        let fixture = try await pageFixture()
+        let input = try row(fixture.a, sequence: 1, name: "occupied.pdf",
+                            selection: .ranges([[fixture.a.pageIDs[0]]]))
+        let originalJob = try job([input], .split())
+        let occupied = fixture.output(input.outputName)
+        let occupiedURL = try XCTUnwrap(occupied.selectedOutputURL)
+        let sentinel = Data("Already here".utf8)
+        try sentinel.write(to: occupiedURL, options: .withoutOverwriting)
+
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let original = try await fixture.coordinator.submit(originalJob,
+            selections: .init(outputs: [input.inputID: [occupied]]))
+        XCTAssertEqual(original.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+
+        let coordinator = try BatchCoordinator(application: fixture.application)
+        let failedRetry = try await coordinator.continueBatch(jobID: originalJob.jobID, inputID: input.inputID,
+            newJobID: UUID(), newInputID: UUID(), idempotencyKey: UUID(),
+            destination: fixture.output(input.outputName))
+        XCTAssertEqual(failedRetry.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+        let failedInput = try XCTUnwrap(failedRetry.job.inputs.first)
+
+        let destination = fixture.output("published-retry.pdf")
+        let destinationURL = try XCTUnwrap(destination.selectedOutputURL)
+        let published = try await fixture.coordinator.continueBatch(
+            jobID: failedRetry.job.jobID, inputID: failedInput.inputID,
+            newJobID: UUID(), newInputID: UUID(), idempotencyKey: UUID(), destination: destination)
+        XCTAssertEqual(published.aggregate, .success)
+        XCTAssertEqual(published.committedOutputs.count, 1)
+        let publishedInput = try XCTUnwrap(published.job.inputs.first)
+        let receipt = try XCTUnwrap(published.committedOutputs.first)
+        try checkBatchPDF(receipt, job: published.job, input: publishedInput,
+                          output: destination, labels: [T048SyntheticPDF.a1.label])
+        let firstCopy = try Data(contentsOf: destinationURL)
+
+        for (priorJob, priorInput, name) in [
+            (originalJob, input, "duplicate-from-original.pdf"),
+            (failedRetry.job, failedInput, "duplicate-from-retry.pdf")
+        ] {
+            let vacant = fixture.output(name)
+            let url = try XCTUnwrap(vacant.selectedOutputURL)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            let replayJobID = UUID()
+            try await assertContinuationRefused(.revisionConflict, by: coordinator,
+                job: priorJob, input: priorInput, destination: vacant, newJobID: replayJobID)
+            XCTAssertNil(fixture.application.batchResults(jobID: replayJobID))
+        }
+        XCTAssertEqual(fixture.application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(fixture.application.batchResults(jobID: failedRetry.job.jobID), failedRetry.results)
+        XCTAssertEqual(fixture.application.batchResults(jobID: published.job.jobID), published.results)
+        XCTAssertEqual(try readBatchArtifact(receipt, job: published.job, input: publishedInput,
+                                             at: destinationURL), firstCopy)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+    }
+
+    func testSessionBatchContinuationRefusesSharedIDsAndChangedLiveRevision() async throws {
+        let fixture = try await pageFixture()
+        let input = try row(fixture.a, sequence: 1, name: "occupied.pdf",
+                            selection: .ranges([[fixture.a.pageIDs[0]]]))
+        let originalJob = try job([input], .split())
+        let occupied = fixture.output(input.outputName)
+        let occupiedURL = try XCTUnwrap(occupied.selectedOutputURL)
+        let sentinel = Data("Already here".utf8)
+        try sentinel.write(to: occupiedURL, options: .withoutOverwriting)
+
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let original = try await fixture.coordinator.submit(originalJob,
+            selections: .init(outputs: [input.inputID: [occupied]]))
+        XCTAssertEqual(original.results.map(\.outcome), [.failed(.nameCollision, committed: [])])
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+
+        let coordinator = try BatchCoordinator(application: fixture.application)
+        let replay = fixture.output("occupied.pdf")
+        do {
+            _ = try await coordinator.submit(originalJob, selections: .init(outputs: [input.inputID: [replay]]))
+            XCTFail("A second coordinator admitted the same job")
+        } catch {
+            XCTAssertEqual((error as? OperationError)?.code, .revisionConflict)
+        }
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: input, destination: fixture.output("reused-job.pdf"),
+            newJobID: originalJob.jobID)
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: input, destination: fixture.output("reused-key.pdf"),
+            key: originalJob.request.idempotencyKey)
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: input, destination: fixture.output("reused-input.pdf"),
+            newInputID: input.inputID)
+
+        let source = input.source
+        let selected = PageSelection(source: source, range: .init(pageIDs: [fixture.a.pageIDs[0]]))
+        let edit = try await fixture.reader.pages(.init(operationID: UUID(), sessionID: source.sessionID,
+            expectedRevisionID: source.revisionID, command: .pages(command: .rotate(selection: selected, degrees: 90)),
+            idempotencyKey: UUID()))
+        if let failure = edit.failure { throw failure }
+        let edited = try XCTUnwrap(edit.session)
+        XCTAssertEqual(edited.sessionID, source.sessionID)
+        XCTAssertNotEqual(try XCTUnwrap(edited.currentRevisionID), source.revisionID)
+        XCTAssertTrue(edited.pageIDs.contains(fixture.a.pageIDs[0]))
+        let live = try await fixture.reader.snapshot(session: source.sessionID)
+        XCTAssertEqual(live.currentRevisionID, edited.currentRevisionID)
+
+        let freshJobID = UUID()
+        try await assertContinuationRefused(.revisionConflict, by: coordinator,
+            job: originalJob, input: input, destination: fixture.output("stale-source.pdf"), newJobID: freshJobID)
+        XCTAssertNil(fixture.application.batchResults(jobID: freshJobID))
+        XCTAssertEqual(fixture.application.batchResults(jobID: originalJob.jobID), original.results)
+        XCTAssertEqual(try Data(contentsOf: occupiedURL), sentinel)
+    }
+
+    func testSessionBatchContinuesUndispatchedRowAfterExplicitWorkerRecovery() async throws {
+        let fixture = try await pageFixture()
+        let first = try row(fixture.a, sequence: 1, name: "failed.pdf",
+                            selection: .ranges([[fixture.a.pageIDs[0]]]))
+        let pending = try row(fixture.b, sequence: 2, name: "undispatched.pdf",
+                              selection: .ranges([[fixture.b.pageIDs[0]]]))
+        let originalJob = try job([first, pending], .split())
+        let firstOutput = fixture.output(first.outputName)
+        let pendingOutput = fixture.output(pending.outputName)
+        let paths = try [firstOutput, pendingOutput].map { try XCTUnwrap($0.selectedOutputURL).path }
+        let client = fixture.reader.client
+        let before = try client.qualificationSnapshot().submittedJobs
+        let queries = client.recoveryQueryCountForQualification()
+        // Drop the reply at the client boundary after a real signed worker transfer.
+        // Leave the facade open so the existing recovery action can query that service.
+        client.alterNextFoundationReplyForQualification { _ in
+            throw OperationError(code: .workerCrashed)
+        }
+        let original = try await fixture.coordinator.submit(originalJob, selections: .init(outputs: [
+            first.inputID: [firstOutput], pending.inputID: [pendingOutput]
+        ]))
+        XCTAssertEqual(original.results.map(\.outcome), [
+            .failed(.workerCrashed, committed: []), .skipped(.recoveryRequired, disposition: .notStarted)
+        ])
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before + 1)
+        XCTAssertTrue(fixture.application.requiresRecovery)
+        XCTAssertTrue(paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+        try await assertContinuationRefused(.recoveryRequired, by: fixture.coordinator,
+            job: originalJob, input: pending, destination: fixture.output("blocked-recovery.pdf"))
+        XCTAssertEqual(client.recoveryQueryCountForQualification(), queries)
+
+        let window = ReaderWindowState(application: fixture.application)
+        window.recover()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(8))
+        while fixture.application.admission.isBusy, clock.now < deadline { await Task.yield() }
+        XCTAssertFalse(fixture.application.admission.isBusy)
+        XCTAssertFalse(fixture.application.requiresRecovery)
+        XCTAssertTrue(client.foundationDrained)
+        XCTAssertEqual(client.recoveryQueryCountForQualification(), queries + 1)
+        XCTAssertEqual(try client.qualificationSnapshot().submittedJobs, before + 1)
+        XCTAssertTrue(paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+
+        try await assertContinuationRefused(.revisionConflict, by: fixture.coordinator,
+            job: originalJob, input: first, destination: fixture.output("unsafe-retry.pdf"))
+        let destination = fixture.output("after-recovery.pdf")
+        let continued = try await fixture.coordinator.continueBatch(jobID: originalJob.jobID, inputID: pending.inputID,
+            newJobID: UUID(), newInputID: UUID(), idempotencyKey: UUID(), destination: destination)
+        XCTAssertEqual(continued.aggregate, .success)
+        XCTAssertEqual(continued.committedOutputs.count, 1)
+        try checkBatchPDF(XCTUnwrap(continued.committedOutputs.first), job: continued.job,
+                          input: XCTUnwrap(continued.job.inputs.first), output: destination,
+                          labels: [T048SyntheticPDF.b1.label])
+        XCTAssertTrue(paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+        XCTAssertEqual(fixture.application.batchResults(jobID: originalJob.jobID), original.results)
     }
 
     private func assertContinuationRefused(_ code: OperationErrorCode, by coordinator: BatchCoordinator,
@@ -1712,16 +2163,19 @@ private actor BatchHTMLBeforeMarkupObserver: FileAccessIOObserver {
 }
 
 private actor BatchLateCollisionObserver: FileAccessIOObserver {
+    private let checkpoint: FileAccessIOCheckpoint
     private var collision: (destination: URL, contents: Data)?
+
+    init(checkpoint: FileAccessIOCheckpoint = .beforeDestinationReadback) {
+        self.checkpoint = checkpoint
+    }
 
     func arm(destination: URL, contents: Data) {
         collision = (destination, contents)
     }
 
     func reached(_ checkpoint: FileAccessIOCheckpoint, operationID: UUID) async throws {
-        // The first artifact has crossed durable publication. Its readback
-        // must finish before the serial route checks the next destination.
-        guard checkpoint == .beforeDestinationReadback, let collision else { return }
+        guard checkpoint == self.checkpoint, let collision else { return }
         self.collision = nil
         try collision.contents.write(to: collision.destination, options: .withoutOverwriting)
     }

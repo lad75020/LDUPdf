@@ -202,6 +202,17 @@ nonisolated enum BatchOperation: Codable, Sendable, Equatable {
     }
 }
 
+/// Session-local intent for a row that can produce one fresh copy.
+nonisolated struct BatchContinuationIntent: Sendable {
+    enum Action: Sendable {
+        case split([PageID], legacy: Bool)
+        case losslessCompression
+    }
+
+    let source: OperationSourceBinding
+    let action: Action
+}
+
 nonisolated struct BatchRequest: Codable, Sendable, Equatable {
     let inputs: [JobInput]
     let operation: BatchOperation

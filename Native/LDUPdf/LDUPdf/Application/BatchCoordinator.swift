@@ -78,6 +78,7 @@ import Foundation
         var targetCommit: OperationSourceBinding?
         var print: BatchPrintAcceptance?
         var failure: OperationErrorCode?
+        var existingDestinationBeforeDispatch = false
 
         var outcome: FileResult.Outcome {
             if failure == .cancelled { return .cancelled(committed: outputs, printAcceptance: print) }
@@ -96,8 +97,6 @@ import Foundation
 
     let reader: ReaderDocumentService
     private let application: ReaderApplicationState
-    private var submittedIDs = Set<UUID>()
-    private var submittedKeys = Set<UUID>()
 
     init(application: ReaderApplicationState) throws {
         guard let service = application.service else { throw OperationError(code: .workerCrashed) }
@@ -105,34 +104,70 @@ import Foundation
         self.application = application
     }
 
-    // T087 RED seam. The caller selects one prior row and supplies fresh work IDs.
     func continueBatch(jobID: UUID, inputID: UUID, newJobID: UUID, newInputID: UUID,
                        idempotencyKey: UUID, destination: FileAccessSelection?) async throws -> BatchLedger {
-        throw OperationError(code: .unsupportedContent)
+        try beginSubmission()
+        defer { application.admission.end() }
+        guard let prior = application.batchContinuationIntent(jobID: jobID, inputID: inputID),
+              !application.hasBatchInput(newInputID) else {
+            throw OperationError(code: .revisionConflict)
+        }
+        try application.validateBatchIDs(jobID: newJobID, idempotencyKey: idempotencyKey)
+        guard let destination, destination.bookmark.isEmpty,
+              let url = destination.selectedOutputURL, url.isFileURL, !url.hasDirectoryPath,
+              !application.hasBatchDestination(destination.id) else {
+            throw OperationError(code: .permissionDenied)
+        }
+        let operation: BatchOperation
+        let selection: BatchPageSelection?
+        switch prior.action {
+        case .split(let pages, let legacy):
+            operation = .split(ranges: legacy ? [pages] : nil)
+            selection = legacy ? nil : .ranges([pages])
+        case .losslessCompression:
+            operation = .compress(.lossless)
+            selection = nil
+        }
+        let input = try JobInput(inputID: newInputID, sequence: 1, source: prior.source,
+                                 outputName: url.lastPathComponent, selection: selection)
+        let intent = try BatchRequest(inputs: [input], operation: operation)
+        let request = OperationRequest(operationID: newJobID, sessionID: input.source.sessionID,
+            expectedRevisionID: input.source.revisionID, command: .batch(intent), idempotencyKey: idempotencyKey)
+        let job = try BatchJob(request: request, createdAt: Date())
+        switch prior.action {
+        case .split:
+            let binding = reader.localRequest(input.source.sessionID, input.source.revisionID, job.jobID)
+            let session = try await reader.current(binding)
+            try session.permissionSnapshot.authorize(.extract)
+        case .losslessCompression:
+            // Authenticate the selected original before reserving IDs or advancing lineage.
+            let session = try await source(input.source, operationID: job.jobID)
+            try session.permissionSnapshot.authorize(.copy)
+            try session.permissionSnapshot.authorize(.edit)
+        }
+        try requireSubmissionReady()
+        try Task.checkCancellation()
+        return try await dispatch(job, selections: .init(outputs: [newInputID: [destination]]),
+                                  continuing: (jobID, inputID))
     }
 
-    private func beginSubmission(jobID: UUID, idempotencyKey: UUID) throws {
+    private func requireSubmissionReady() throws {
         guard !application.requiresRecovery, !reader.cleanupUncertain else {
             throw OperationError(code: .recoveryRequired)
         }
+    }
+
+    private func beginSubmission() throws {
+        try requireSubmissionReady()
         guard application.beginCommand() else { throw OperationError(code: .resourceLimit) }
-        do {
-            guard !submittedIDs.contains(jobID), !submittedKeys.contains(idempotencyKey) else {
-                throw OperationError(code: .revisionConflict)
-            }
-            guard submittedIDs.count < 4096 else { throw OperationError(code: .resourceLimit) }
-            submittedIDs.insert(jobID)
-            submittedKeys.insert(idempotencyKey)
-        } catch {
-            application.admission.end()
-            throw error
-        }
     }
 
     func submitCreate(_ job: CreateJob,
                       review: @MainActor (CreateRow, PDFCreationCoordinator.Review) async throws -> Bool) async throws -> [FileResult] {
-        try beginSubmission(jobID: job.jobID, idempotencyKey: job.idempotencyKey)
+        try beginSubmission()
         defer { application.admission.end() }
+        try application.reserveBatch(jobID: job.jobID, idempotencyKey: job.idempotencyKey,
+            inputIDs: job.rows.map(\.inputID), destinationIDs: job.rows.map(\.destination.id))
         var results: [FileResult] = []
         var stop: OperationErrorCode?
         for row in job.rows {
@@ -146,6 +181,7 @@ import Foundation
             results.append(.init(jobID: job.jobID, inputID: row.inputID, outcome: attempt.outcome))
             stop = stopReason(attempt.failure)
         }
+        application.recordBatchResults(jobID: job.jobID, results: results)
         return results
     }
 
@@ -192,13 +228,42 @@ import Foundation
         return attempt
     }
 
-    /// Keep one coordinator for the application command lifetime. Attempts are
-    /// exact-once within that lifetime, including interrupted calls.
     func submit(_ job: BatchJob, selections: Selections) async throws -> BatchLedger {
-        try beginSubmission(jobID: job.jobID, idempotencyKey: job.request.idempotencyKey)
+        try beginSubmission()
         defer { application.admission.end() }
+        return try await dispatch(job, selections: selections)
+    }
 
+    /// Called only with application command admission held.
+    private func dispatch(_ job: BatchJob, selections: Selections,
+                          continuing prior: (jobID: UUID, inputID: UUID)? = nil) async throws -> BatchLedger {
+        let destinationIDs: [UUID]
+        if job.intent.operation == .merge {
+            destinationIDs = selections.mergeOutput.map { [$0.id] } ?? []
+        } else {
+            var count = 0
+            for input in job.inputs {
+                let selected = selections.outputs[input.inputID]?.count ?? 0
+                guard selected <= PageOperationLimits.maximumPages,
+                      selected <= ReaderApplicationState.maximumBatchDestinationIDs - count else {
+                    throw OperationError(code: .resourceLimit)
+                }
+                count += selected
+            }
+            // A continuation needs a fresh selection even when an earlier row never started.
+            destinationIDs = job.inputs.flatMap { input in
+                (selections.outputs[input.inputID] ?? []).map(\.id)
+            }
+        }
+        try application.reserveBatch(jobID: job.jobID, idempotencyKey: job.request.idempotencyKey,
+            inputIDs: job.inputs.map(\.inputID), destinationIDs: destinationIDs)
+        // Admission advances the lineage before the first suspension. Only
+        // the successor's own proved outcome can become eligible again.
+        if let prior {
+            application.consumeBatchContinuationIntent(jobID: prior.jobID, inputID: prior.inputID)
+        }
         var results: [FileResult] = []
+        var preflightCollisions = Set<UUID>()
         if job.intent.operation == .merge {
             let attempt = await merge(job, selections: selections)
             results = job.inputs.map { .init(jobID: job.jobID, inputID: $0.inputID, outcome: attempt.outcome) }
@@ -217,6 +282,7 @@ import Foundation
                 let attempt = await execute(input, in: job, target: target, selections: selections)
                 results.append(.init(jobID: job.jobID, inputID: input.inputID,
                     outcome: attempt.outcome, moveEvidence: attempt.move, htmlFolderResidue: attempt.htmlFolderResidue))
+                if attempt.existingDestinationBeforeDispatch { preflightCollisions.insert(input.inputID) }
                 stop = stopReason(attempt.failure)
                 if target != nil {
                     if let failure = attempt.failure {
@@ -227,7 +293,33 @@ import Foundation
                 }
             }
         }
-        return try BatchLedger(job: job, results: results)
+        let ledger = try BatchLedger(job: job, results: results)
+        var continuableRows: [UUID: BatchContinuationIntent] = [:]
+        for (input, result) in zip(job.inputs, ledger.results) {
+            guard result.moveEvidence == nil, result.htmlFolderResidue == nil else { continue }
+            switch result.outcome {
+            case .skipped(_, .notStarted):
+                break
+            case .failed(.nameCollision, let committed, nil)
+                where preflightCollisions.contains(input.inputID) && committed.isEmpty:
+                break
+            default:
+                continue
+            }
+            let action: BatchContinuationIntent.Action
+            switch (job.intent.operation, input.selection ?? job.intent.operation.legacySelection) {
+            case (.split, .ranges(let ranges)) where ranges.count == 1:
+                guard let pages = ranges.first else { continue }
+                action = .split(pages, legacy: input.selection == nil)
+            case (.compress(.lossless), nil):
+                action = .losslessCompression
+            default:
+                continue
+            }
+            continuableRows[input.inputID] = .init(source: input.source, action: action)
+        }
+        application.recordBatchResults(jobID: job.jobID, results: ledger.results, continuableRows: continuableRows)
+        return ledger
     }
 
     private func stopReason(_ failure: OperationErrorCode?) -> OperationErrorCode? {

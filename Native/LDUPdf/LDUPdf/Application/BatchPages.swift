@@ -45,7 +45,13 @@ extension BatchCoordinator {
         }
         for (range, output) in zip(ranges, outputs) {
             _ = try OrderedPageRange(pageIDs: range).validated(in: .init(pageIDs: session.pageIDs))
-            try await preflight(output)
+            do {
+                try await preflight(output)
+            } catch let error as OperationError where error.code == .nameCollision {
+                // This boundary precedes every Split worker call and publication.
+                attempt.existingDestinationBeforeDispatch = ranges.count == 1
+                throw error
+            }
         }
         for (range, output) in zip(ranges, outputs) {
             try Task.checkCancellation()

@@ -25,6 +25,17 @@ import Observation
     private var windows: [UUID: WeakWindow] = [:]
     private(set) var isTerminating = false
     private(set) var needsWorkerRecovery = false
+    @ObservationIgnored private var submittedBatchIDs = Set<UUID>()
+    @ObservationIgnored private var submittedBatchKeys = Set<UUID>()
+    @ObservationIgnored private var submittedBatchInputIDs = Set<UUID>()
+    @ObservationIgnored private var batchDestinationIDs = Set<UUID>()
+    static let maximumBatchDestinationIDs = 65_536
+    @ObservationIgnored private var terminalBatches: [UUID: TerminalBatch] = [:]
+
+    private struct TerminalBatch {
+        let results: [FileResult]
+        var continuableRows: [UUID: BatchContinuationIntent]
+    }
     enum WindowRequest { case openPanel, recent(URL) }
     private var pendingWindowRequest: WindowRequest?
     private final class WeakWindow {
@@ -83,8 +94,46 @@ import Observation
         return nil
     }
     func beginCommand() -> Bool { !isBusy && admission.begin() }
-    // T087 RED seam. Both submission paths will expose their terminal rows here.
-    func batchResults(jobID: UUID) -> [FileResult]? { nil }
+    func validateBatchIDs(jobID: UUID, idempotencyKey: UUID) throws {
+        guard !submittedBatchIDs.contains(jobID), !submittedBatchKeys.contains(idempotencyKey) else {
+            throw OperationError(code: .revisionConflict)
+        }
+        guard submittedBatchIDs.count < 4096 else { throw OperationError(code: .resourceLimit) }
+    }
+
+    // Keep admitted IDs for the whole session, including calls that throw.
+    // Refuse at capacity so an old request cannot regain admission by eviction.
+    func reserveBatch(jobID: UUID, idempotencyKey: UUID, inputIDs: [UUID], destinationIDs: [UUID]) throws {
+        try validateBatchIDs(jobID: jobID, idempotencyKey: idempotencyKey)
+        guard destinationIDs.count <= Self.maximumBatchDestinationIDs else {
+            throw OperationError(code: .resourceLimit)
+        }
+        let additions = Set(destinationIDs).subtracting(batchDestinationIDs)
+        guard additions.count <= Self.maximumBatchDestinationIDs - batchDestinationIDs.count else {
+            throw OperationError(code: .resourceLimit)
+        }
+        submittedBatchIDs.insert(jobID)
+        submittedBatchKeys.insert(idempotencyKey)
+        submittedBatchInputIDs.formUnion(inputIDs)
+        batchDestinationIDs.formUnion(additions)
+    }
+
+    func hasBatchInput(_ id: UUID) -> Bool { submittedBatchInputIDs.contains(id) }
+    func hasBatchDestination(_ id: UUID) -> Bool { batchDestinationIDs.contains(id) }
+
+    func recordBatchResults(jobID: UUID, results: [FileResult], continuableRows: [UUID: BatchContinuationIntent] = [:]) {
+        terminalBatches[jobID] = .init(results: results, continuableRows: continuableRows)
+    }
+
+    func batchResults(jobID: UUID) -> [FileResult]? { terminalBatches[jobID]?.results }
+
+    func batchContinuationIntent(jobID: UUID, inputID: UUID) -> BatchContinuationIntent? {
+        terminalBatches[jobID]?.continuableRows[inputID]
+    }
+
+    func consumeBatchContinuationIntent(jobID: UUID, inputID: UUID) {
+        terminalBatches[jobID]?.continuableRows.removeValue(forKey: inputID)
+    }
 
     var requiresRecovery: Bool {
         needsWorkerRecovery || liveWindows.contains { $0.documents.contains { $0.model.presentation.requiresRecovery || $0.requiresWorkerRecovery } }

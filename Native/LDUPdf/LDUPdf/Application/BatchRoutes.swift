@@ -33,7 +33,15 @@ extension BatchCoordinator {
         }
 
         let output = try destination(outputs, named: input.outputName)
-        try await preflight(output)
+        do {
+            try await preflight(output)
+        } catch let error as OperationError where error.code == .nameCollision {
+            // At this boundary preflight has observed the selected leaf and no worker has run for this row.
+            if case .compress(.lossless) = job.intent.operation {
+                attempt.existingDestinationBeforeDispatch = true
+            }
+            throw error
+        }
         switch (job.intent.operation, selection) {
         case (.create(.singlePDF), nil):
             try await create(input, job: job, session: session, sourceSelection: selections.creationSources[input.inputID],
