@@ -37,8 +37,16 @@ extension FocusedValues {
             Button("Save As…") { window?.save() }.keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(window?.canSave != true)
             Button("Export…") { visibleWindow?.showExport() }.disabled(visibleWindow?.canConvert != true)
+            Button("Batch…") { visibleWindow?.showBatch() }
+                .keyboardShortcut("b", modifiers: [.command, .option])
+                .disabled(visibleWindow?.canShowBatch != true)
             Button("Close Document") { window?.closeActive() }.keyboardShortcut("w")
                 .disabled(window?.active == nil || application.isBusy)
+        }
+        CommandGroup(replacing: .printItem) {
+            Button("Print Preview…") { visibleWindow?.showPrintPreview() }
+                .keyboardShortcut("p")
+                .disabled(visibleWindow?.canShowPrintPreview != true && visibleWindow?.canPrintBatch != true)
         }
         CommandGroup(replacing: .undoRedo) {
             Button("Undo") { performHistory(redo: false) }.keyboardShortcut("z")

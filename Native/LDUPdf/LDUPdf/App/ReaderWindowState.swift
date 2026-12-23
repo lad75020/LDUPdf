@@ -12,6 +12,9 @@ import UniformTypeIdentifiers
     let creation = PDFCreationViewModel()
     let conversion = ExportViewModel()
     let ocr = OCRViewModel()
+    let batch = BatchViewModel()
+    private(set) var printPreview: PrintPreviewModel?
+    private(set) var printStatus: String?
     private(set) var documents: [ReaderDocumentState] = []
     private(set) var activeID: SessionID?
     private(set) var errorMessage: String?
@@ -151,20 +154,117 @@ import UniformTypeIdentifiers
         creation.visible = false; conversion.operation.visible = false
         ocr.operation.visible = true
     }
+    var canUseBatchPanels: Bool {
+        canOpen && nativeWindow?.isVisible == true
+    }
+    var canShowBatch: Bool {
+        guard !batch.visible, !application.isBusy, let nativeWindow,
+              nativeWindow.isVisible, nativeWindow.attachedSheet == nil else { return false }
+        return batch.hasResults || batch.submissionFailed || canUseBatchPanels
+    }
+    func showBatch() {
+        guard canShowBatch else { return }
+        creation.visible = false
+        conversion.operation.visible = false
+        ocr.operation.visible = false
+        if !batch.hasResults, !batch.submissionFailed, active?.canRead != true {
+            batch.operation = .create
+        }
+        batch.visible = true
+    }
+    private var activePrintInput: BatchViewModel.Input? {
+        guard !selectionFailed, let active, let revision = active.model.snapshot.currentRevisionID else { return nil }
+        let snapshot = active.model.snapshot
+        let input = BatchViewModel.Input(name: active.title,
+            source: .init(sessionID: snapshot.sessionID, revisionID: revision), pages: snapshot.pageIDs)
+        return isPrintable(input) ? input : nil
+    }
+    var canShowPrintPreview: Bool {
+        printPreview == nil && !batch.visible && canUseBatchPanels && activePrintInput != nil
+    }
+    var canPrintBatch: Bool {
+        printPreview == nil && batch.visible && !batch.isBusy && !batch.hasResults && !batch.submissionFailed && batch.operation != .create
+            && canUseBatchPanels && !batch.inputs.isEmpty && batch.inputs.allSatisfy(isPrintable)
+    }
+    func isPrintable(_ input: BatchViewModel.Input) -> Bool {
+        guard let (_, document) = application.existing(session: input.source.sessionID), document.canRead else { return false }
+        let snapshot = document.model.snapshot
+        return snapshot.currentRevisionID == input.source.revisionID && snapshot.pageIDs == input.pages
+            && !input.pages.isEmpty && !snapshot.permissionSnapshot.encrypted
+            && (try? snapshot.permissionSnapshot.authorize(.print)) != nil
+    }
+    func showPrintPreview() {
+        if canPrintBatch {
+            let inputs = batch.operation == .split ? batch.inputs : batch.inputs.map(allPrintPages)
+            printPreview = PrintPreviewModel(inputs: inputs)
+        } else {
+            guard canShowPrintPreview, let input = activePrintInput else { return }
+            printPreview = PrintPreviewModel(inputs: [allPrintPages(input)])
+        }
+        printStatus = "Preview only"
+    }
+    private func allPrintPages(_ input: BatchViewModel.Input) -> BatchViewModel.Input {
+        var input = input
+        input.range = input.pages.count == 1 ? "1" : "1-\(input.pages.count)"
+        return input
+    }
+    func finishPrintPreview(_ status: String) {
+        printPreview = nil
+        printStatus = status
+    }
     func choosePagesInput() async -> ReaderDocumentState? {
+        do { return try await chooseAdditionalPDF(remember: true) }
+        catch { show(error); return nil }
+    }
+    private func chooseAdditionalPDF(remember: Bool) async throws -> ReaderDocumentState? {
         guard let service = application.service, let window = nativeWindow, application.beginCommand() else { return nil }
         defer { application.admission.end() }
         guard let url = await ReaderPanels.open(in: window) else { return nil }
-        do {
-            try Task.checkCancellation()
-            let snapshot = try await service.open(.init(id: UUID(), selectedURL: url, role: .sourceRead))
-            application.remember(url)
-            if let existing = application.existing(session: snapshot.sessionID) { return existing.1 }
-            let document = ReaderDocumentState(snapshot: snapshot, service: service, admission: application.admission)
-            documents.append(document)
-            await document.loadPresentation()
-            return document
-        } catch { show(error); return nil }
+        try Task.checkCancellation()
+        let snapshot = try await service.open(.init(id: UUID(), selectedURL: url, role: .sourceRead))
+        if remember { application.remember(url) }
+        if let existing = application.existing(session: snapshot.sessionID) { return existing.1 }
+        let document = ReaderDocumentState(snapshot: snapshot, service: service, admission: application.admission)
+        documents.append(document)
+        await document.loadPresentation()
+        return document
+    }
+    func chooseBatchInput() async throws -> BatchViewModel.Input? {
+        guard canUseBatchPanels, let document = try await chooseAdditionalPDF(remember: false) else { return nil }
+        let snapshot = document.model.snapshot
+        guard let revision = snapshot.currentRevisionID, snapshot.lockState == .unlocked else {
+            throw OperationError(code: .passwordRequired)
+        }
+        guard snapshot.sourceState == .source, !snapshot.permissionSnapshot.encrypted else {
+            throw OperationError(code: .unsupportedContent)
+        }
+        guard document.canRead else { throw OperationError(code: .verificationFailed) }
+        return .init(name: document.title, source: .init(sessionID: snapshot.sessionID, revisionID: revision),
+                     pages: snapshot.pageIDs)
+    }
+    func chooseBatchOutput(name: String) async -> FileAccessSelection? {
+        guard canUseBatchPanels, let window = nativeWindow, application.beginCommand() else { return nil }
+        defer { application.admission.end() }
+        return await ReaderPanels.save(in: window, title: name, outputName: name, report: { _ in })
+    }
+    func refreshBatchPageTarget(_ source: OperationSourceBinding) async {
+        guard let (owner, document) = application.existing(session: source.sessionID),
+              application.beginCommand() else { return }
+        defer { application.admission.end() }
+        // The batch caller can already be cancelled after a private page
+        // commit. Reconcile the reader without inheriting that cancellation.
+        await Task {
+            do {
+                try await document.model.refresh()
+                if document.model.snapshot.currentRevisionID != source.revisionID {
+                    document.editor.invalidateSelection()
+                    document.review.invalidateSelection()
+                    owner.pages.invalidate()
+                    owner.comparison.invalidate()
+                    if !application.requiresRecovery { await document.refreshAfterPagesCommit() }
+                }
+            } catch { owner.show(error) }
+        }.value
     }
     func choosePagesOutput(title: String, name: String? = nil, review: String? = nil) async -> FileAccessSelection? {
         guard let window = nativeWindow, application.beginCommand() else { return nil }

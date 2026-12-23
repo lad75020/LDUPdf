@@ -228,15 +228,17 @@ import Foundation
         return attempt
     }
 
-    func submit(_ job: BatchJob, selections: Selections) async throws -> BatchLedger {
+    func submit(_ job: BatchJob, selections: Selections,
+                onActiveInput: (@MainActor (UUID?) -> Void)? = nil) async throws -> BatchLedger {
         try beginSubmission()
         defer { application.admission.end() }
-        return try await dispatch(job, selections: selections)
+        return try await dispatch(job, selections: selections, onActiveInput: onActiveInput)
     }
 
     /// Called only with application command admission held.
     private func dispatch(_ job: BatchJob, selections: Selections,
-                          continuing prior: (jobID: UUID, inputID: UUID)? = nil) async throws -> BatchLedger {
+                          continuing prior: (jobID: UUID, inputID: UUID)? = nil,
+                          onActiveInput: (@MainActor (UUID?) -> Void)? = nil) async throws -> BatchLedger {
         let destinationIDs: [UUID]
         if job.intent.operation == .merge {
             destinationIDs = selections.mergeOutput.map { [$0.id] } ?? []
@@ -279,6 +281,8 @@ import Foundation
                         outcome: .skipped(reason, disposition: .notStarted)))
                     continue
                 }
+                onActiveInput?(input.inputID)
+                defer { onActiveInput?(nil) }
                 let attempt = await execute(input, in: job, target: target, selections: selections)
                 results.append(.init(jobID: job.jobID, inputID: input.inputID,
                     outcome: attempt.outcome, moveEvidence: attempt.move, htmlFolderResidue: attempt.htmlFolderResidue))

@@ -20,8 +20,20 @@ import SwiftUI
     var body: some View {
         HStack(spacing: 0) {
         VStack(spacing: 0) {
-            if !window.documents.isEmpty { tabs; Divider() }
-            if window.opening {
+            if !window.documents.isEmpty && !window.batch.visible && window.printPreview == nil {
+                HStack {
+                    tabs
+                    Button("Print Preview…") { window.showPrintPreview() }
+                        .disabled(!window.canShowPrintPreview)
+                        .padding(.trailing, 8)
+                }
+                Divider()
+            }
+            if let printPreview = window.printPreview {
+                PrintPreviewView(model: printPreview, window: window)
+            } else if window.batch.visible {
+                BatchView(model: window.batch, window: window)
+            } else if window.opening {
                 ProgressView("Opening selected PDF…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if window.selectionFailed {
                 failure(window.errorMessage ?? "The selected PDF could not be read.")
@@ -86,12 +98,18 @@ import SwiftUI
                 Text("Saved copy").padding(6)
                     .accessibilityIdentifier("reader.saveStatus").accessibilityValue("Saved copy")
             }
+            if let status = window.printStatus {
+                Text(status).padding(6)
+                    .accessibilityValue(status).accessibilityIdentifier("print.status")
+            }
             if application.requiresRecovery {
                 Button("Recover Worker") { window.recover() }.disabled(application.isBusy)
                     .padding(8).help("Recover explicitly without replaying the failed action")
             }
         }
-            if window.creation.visible {
+            if window.printPreview != nil {
+                EmptyView()
+            } else if window.creation.visible {
                 Divider()
                 ConvertView(window: window, model: window.creation)
             } else if window.conversion.operation.visible {
@@ -112,6 +130,11 @@ import SwiftUI
         .toolbar {
             ToolbarItem {
                 Button("Open…", systemImage: "folder") { window.openPanel() }.disabled(!window.canOpen)
+            }
+            ToolbarItem {
+                Button("Batch…", systemImage: "square.stack") { window.showBatch() }
+                    .accessibilityLabel("Batch…")
+                    .disabled(!window.canShowBatch)
             }
             ToolbarItem {
                 Button("Edit Text", systemImage: "pencil") { window.showEditor() }

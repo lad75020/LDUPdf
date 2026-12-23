@@ -428,11 +428,6 @@ struct ExportControls {
         syncOrder()
     }
 
-    func removeImage(_ image: HTMLImage, from item: Item) {
-        guard !busy, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].images.removeAll { $0.id == image.id }
-    }
-
     func update(_ item: Item, _ change: (inout Item) -> Void) {
         guard !busy, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         change(&items[index])
@@ -596,17 +591,22 @@ struct ExportControls {
     private func buildInputs() throws -> [(name: String, input: PDFCreationCoordinator.Input)] {
         switch source {
         case .blank:
-            guard let w = Double(width.trimmingCharacters(in: .whitespaces)), let h = Double(height.trimmingCharacters(in: .whitespaces)),
-                  w.isFinite, h.isFinite, (1...14400).contains(w), (1...14400).contains(h) else {
-                throw CreationInputError(message: "Enter a page width and height between 1 and 14400 points.")
-            }
-            return [("Blank page", .blank(width: w, height: h))]
+            return [("Blank page", try Self.blank(width: width, height: height))]
         case .clipboard:
             guard let paste else { throw CreationInputError(message: "Capture the clipboard first.") }
             return [("Clipboard", .paste(paste.kind, paste.bytes))]
         case .files:
-            return try orderedItems().map { item in (item.name, .selected(try selected(item))) }
+            return try orderedItems().map { item in (item.name, .selected(try Self.selected(item))) }
         }
+    }
+
+    static func blank(width: String, height: String) throws -> PDFCreationCoordinator.Input {
+        guard let w = Double(width.trimmingCharacters(in: .whitespaces)),
+              let h = Double(height.trimmingCharacters(in: .whitespaces)),
+              w.isFinite, h.isFinite, (1...14400).contains(w), (1...14400).contains(h) else {
+            throw CreationInputError(message: "Enter a page width and height between 1 and 14400 points.")
+        }
+        return .blank(width: w, height: h)
     }
 
     private func orderedItems() throws -> [Item] {
@@ -619,7 +619,7 @@ struct ExportControls {
         return names.compactMap { name in items.first { $0.name == name } }
     }
 
-    private func selected(_ item: Item) throws -> PDFCreationCoordinator.Selected {
+    static func selected(_ item: Item) throws -> PDFCreationCoordinator.Selected {
         var value = PDFCreationCoordinator.Selected(selection: item.selection, format: item.format)
         switch item.format {
         case .pdf:
@@ -756,7 +756,7 @@ struct ExportControls {
         if rmdir(root.path) == 0 { stageRoot = nil; coordinator = nil }
     }
 
-    private static func openPanel(in window: NSWindow, types: [UTType], multiple: Bool, title: String) async -> [URL] {
+    static func openPanel(in window: NSWindow, types: [UTType], multiple: Bool, title: String) async -> [URL] {
         let panel = NSOpenPanel()
         panel.title = title
         panel.allowedContentTypes = types
@@ -862,40 +862,10 @@ struct ExportControls {
                     .disabled(model.items.last?.id == item.id)
                 Button("Remove \(item.name)", systemImage: "minus.circle") { model.remove(item) }.labelStyle(.iconOnly)
             }
-            switch item.format {
-            case .pdf: option("Pages from \(item.name)", item, \.pages, prompt: "All pages, e.g. 3,1-2")
-            case .tiff, .gif: option("Frames from \(item.name)", item, \.frames, prompt: "e.g. 1,2")
-            case .pptx: option("Slides from \(item.name)", item, \.slides, prompt: "All slides, e.g. 2,1")
-            case .xlsx: option("Sheets from \(item.name)", item, \.sheets, prompt: "All sheets, e.g. 1:A1:C10; 2:A1:B4")
-            case .html: images(item)
-            default: EmptyView()
-            }
+            PDFCreationItemOptions(item: item, currentItem: { model.items.first { $0.id == item.id } },
+                update: { change in model.update(item, change) },
+                addImage: { model.addImage(to: item, window: window) })
         }
-    }
-
-    private func option(_ label: String, _ item: PDFCreationViewModel.Item,
-                        _ path: WritableKeyPath<PDFCreationViewModel.Item, String>, prompt: String) -> some View {
-        TextField(label, text: Binding(get: { model.items.first { $0.id == item.id }?[keyPath: path] ?? "" },
-                                       set: { value in model.update(item) { $0[keyPath: path] = value } }),
-                  prompt: Text(prompt))
-            .accessibilityLabel(label)
-    }
-
-    @ViewBuilder private func images(_ item: PDFCreationViewModel.Item) -> some View {
-        ForEach(item.images) { image in
-            HStack {
-                TextField("Reference for \(image.name)", text: Binding(
-                    get: { model.items.first { $0.id == item.id }?.images.first { $0.id == image.id }?.identifier ?? "" },
-                    set: { value in model.update(item) { row in
-                        if let i = row.images.firstIndex(where: { $0.id == image.id }) { row.images[i].identifier = value }
-                    } }))
-                    .accessibilityLabel("Reference for \(image.name)")
-                Button("Remove \(image.name)", systemImage: "minus.circle") { model.removeImage(image, from: item) }
-                    .labelStyle(.iconOnly)
-            }
-        }
-        Button("Add Image for \(item.name)…") { model.addImage(to: item, window: window) }
-            .help("Only images you choose here are available to the HTML; nearby files are never read.")
     }
 
     @ViewBuilder private var blank: some View {
@@ -917,5 +887,53 @@ struct ExportControls {
             Text(model.pasteDescription ?? "Copy text, a PNG image or a PDF, then paste it here. The clipboard is read only when you click.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Format-specific selection controls shared by standalone and Batch Create.
+@MainActor struct PDFCreationItemOptions: View {
+    let item: PDFCreationViewModel.Item
+    let currentItem: () -> PDFCreationViewModel.Item?
+    let update: ((inout PDFCreationViewModel.Item) -> Void) -> Void
+    let addImage: () -> Void
+
+    var body: some View {
+        switch item.format {
+        case .pdf: option("Pages from \(item.name)", \.pages, prompt: "All pages, e.g. 3,1-2")
+        case .tiff, .gif: option("Frames from \(item.name)", \.frames, prompt: "e.g. 1,2")
+        case .pptx: option("Slides from \(item.name)", \.slides, prompt: "All slides, e.g. 2,1")
+        case .xlsx: option("Sheets from \(item.name)", \.sheets, prompt: "All sheets, e.g. 1:A1:C10; 2:A1:B4")
+        case .html: images
+        default: EmptyView()
+        }
+    }
+
+    private func option(_ label: String, _ path: WritableKeyPath<PDFCreationViewModel.Item, String>,
+                        prompt: String) -> some View {
+        TextField(label, text: Binding(get: { currentItem()?[keyPath: path] ?? "" },
+                                       set: { value in update { $0[keyPath: path] = value } }),
+                  prompt: Text(prompt))
+            .accessibilityLabel(label)
+    }
+
+    @ViewBuilder private var images: some View {
+        ForEach(item.images) { image in
+            HStack {
+                TextField("Reference for \(image.name)", text: Binding(
+                    get: { currentItem()?.images.first { $0.id == image.id }?.identifier ?? "" },
+                    set: { value in update { row in
+                        if let index = row.images.firstIndex(where: { $0.id == image.id }) {
+                            row.images[index].identifier = value
+                        }
+                    } }))
+                    .accessibilityLabel("Reference for \(image.name)")
+                Button("Remove \(image.name)", systemImage: "minus.circle") {
+                    update { $0.images.removeAll { $0.id == image.id } }
+                }
+                .labelStyle(.iconOnly)
+            }
+        }
+        Button("Add Image for \(item.name)…", action: addImage)
+            .help("Only images you choose here are available to the HTML; nearby files are never read.")
     }
 }

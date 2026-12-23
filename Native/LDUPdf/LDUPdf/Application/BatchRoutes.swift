@@ -52,16 +52,21 @@ extension BatchCoordinator {
         case (.compress(let settings), _):
             let prepared = try await CompressionCoordinator(reader: reader).preview(input.source.sessionID,
                 revision: input.source.revisionID, settings: settings)
-            if case .lossy = settings {
-                guard let confirm = selections.confirmLossyCompression,
-                      await confirm(input, prepared.preview) else {
-                    throw OperationError(code: .fidelityRequiresReview)
-                }
-            }
             guard prepared.preview.request.revisionID == input.source.revisionID,
+                  prepared.preview.request.settings == settings,
                   prepared.preview.candidateBytes == prepared.pdfBytes.count else {
                 throw OperationError(code: .verificationFailed)
             }
+            if case .lossy = settings {
+                guard let confirm = selections.confirmLossyCompression else {
+                    throw OperationError(code: .fidelityRequiresReview)
+                }
+                try Task.checkCancellation()
+                let accepted = await confirm(input, prepared.preview)
+                try Task.checkCancellation()
+                guard accepted else { throw OperationError(code: .fidelityRequiresReview) }
+            }
+            // Consent covers this prepared candidate and this row's selected output.
             try Task.checkCancellation()
             try await publishVerified(prepared.pdfBytes, hash: prepared.preview.candidateSHA256, base: input.source,
                                       selected: output, job: job, inputs: [input], into: &attempt)
